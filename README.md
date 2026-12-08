@@ -26,3 +26,19 @@ None of the synthetic designs reproduces the drop to 0 features. Five tries: thr
 - **Before the pin move:** cadmpeg gave each such sketch an owner at the start of the history (`f3d/history.sketch-owner-assumed`), and Dutchman projected the design layer (`design-history/projected`).
 - **After `6bb5238959`:** these owners go into an unordered `f3d:design:container#sketches` group, as cadmpeg's test `unlisted_owners_precede_timeline_items_or_stay_in_a_root_group` describes.
 - **Where the history is lost:** Dutchman's projector (`crates/dutchman-core/src/design_history/timeline.rs`) accepts only timeline containers. It refuses the whole design: "the container f3d:design:container#sketches is not a timeline, and only timelines are projected". Every sketch is lost (`design-history/not-projected`).
+
+## reference-set/public-sources.tsv
+
+These are the public files of the corpus comparison in dutchman-cad/dutchman#1519, given as links to their original upstream locations; none of the files is re-hosted here. The list has 2,205 files, one row per unique sha256. The upstream trees hold 2,206 paths, because one Adafruit Learning System Guides pair is byte-identical. The other 62 files of the 2,267-file comparison are private and not listed.
+
+- **Columns:** `set`, `sha256`, `bytes`, `source_url`. Each `source_url` is a GitHub blob URL pinned to a commit. Append `?raw=true` to download; that also resolves Git LFS objects (maxmix-hardware and system76/launch use LFS).
+- **Sources:**
+  - adafruit/Adafruit_CAD_Parts @ 9f2a89f3d5c3
+  - adafruit/Adafruit_Learning_System_Guides @ a4f78c293ed2
+  - VEX-CAD/VEX-CAD-Fusion-360-Library @ 1cc328317131
+  - matthewlloyd/Voron-Parametric @ adabd6e2ffbc
+  - VoronDesign/VoronUsers @ 8e5067f4f645
+  - the VoronDesign Voron-2, Voron-0, Voron-Trident, Voron-Switchwire, Voron-Legacy and Voron-Stealthburner repositories, plus DraftShift/StealthChanger
+  - railcore/parts, railcore/toolchanger and railcore/railcore-mini
+  - t3knomanzer/maxmix-hardware, system76/launch, plenprojectcompany/plen-3DModel_Fusion360, occupycars/BORGI-WheelHubMotor, and AutodeskAILab/Fusion360GalleryDataset (`tools/testdata/common` only)
+- **Licences vary by source.** The VEX library states no licence, and the Fusion 360 Gallery Dataset is for non-commercial research only. Check each source's terms before a CI job downloads or caches its files.
