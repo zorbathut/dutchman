@@ -202,8 +202,30 @@ fn a_single_variable_assignment_binds_its_scope_variable() {
 }
 
 #[test]
+fn a_later_variable_assignment_gives_later_consumers_its_value() {
+    let bytes = edit(&fixture("plate-fillet"), |path, value| {
+        if !path.ends_with("features.json") {
+            return;
+        }
+        let features = value["features"].as_array_mut().unwrap();
+        parameter(&mut features[1], "depth")["expression"] = json!("#span");
+        features.insert(1, variable("span", "replacement", "LENGTH", "2 mm"));
+        features.insert(1, variable("span", "original", "LENGTH", "1 mm"));
+    });
+    let result = decode(&bytes);
+    let wire = wire(&result);
+    assert_eq!(kind(&wire, 3), "extrude");
+    assert_eq!(
+        wire["model"]["features"][3]["definition"]["value"]["value"]["extent"]["side"]
+            ["termination"]["length"],
+        2.0
+    );
+    validate(result);
+}
+
+#[test]
 fn latest_refused_variable_binding_blocks_later_consumers() {
-    for replacement in ["2 mm", "unsupported(2 mm)", "repeated-name", "missing-name"] {
+    for replacement in ["unsupported(2 mm)", "repeated-name", "missing-name"] {
         let bytes = edit(&fixture("plate-fillet"), |path, value| {
             if !path.ends_with("features.json") {
                 return;

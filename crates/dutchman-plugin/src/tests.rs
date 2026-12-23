@@ -65,6 +65,30 @@ fn native_options_and_structured_report() {
     assert!(serde_json::from_str::<Options>(r#"{"up_axis":"other"}"#).is_err());
     assert!(serde_json::from_str::<Options>(r#"{"extra":true}"#).is_err());
 }
+
+#[test]
+fn an_automatic_up_axis_stands_a_solidworks_part_up() {
+    const PART: &[u8] = include_bytes!("../../dutchman-core/tests/fixtures/solidworks_cube.sldprt");
+    let run = |params: &str| {
+        let (design, report) = convert(
+            "cube.sldprt",
+            serde_json::from_str::<Options>(params).unwrap(),
+            &|_, _| Ok(PART.into()),
+            &|_, _| None,
+            None,
+        )
+        .unwrap();
+        (document(&design), report)
+    };
+    // SolidWorks parts are Y-up, so the default is the design that standing up gives.
+    let (auto, report) = run("{}");
+    let (stood, _) = run(r#"{"up_axis":"stand_up"}"#);
+    let (kept, _) = run(r#"{"up_axis":"as_is"}"#);
+    assert_eq!(auto["occurrences"], stood["occurrences"]);
+    assert_eq!(auto["components"], stood["components"]);
+    assert_ne!(auto["occurrences"], kept["occurrences"]);
+    assert!(!report.contains("Stood up as asked"), "{report}");
+}
 #[test]
 fn member_lookup_stays_relative_and_handles_stored_windows_names() {
     assert_eq!(

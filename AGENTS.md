@@ -5,6 +5,8 @@ A task brief or issue that states its own rule for its work takes precedence ove
 
 Format-specific guides: [Onshape](docs/agents/onshape.md), [Solid Edge](docs/agents/solid-edge.md), [SolidWorks](docs/agents/solidworks.md).
 
+- eDrawings: [docs/edrawings.md](docs/edrawings.md).
+
 ## Build and test
 
 Rust 1.89 or newer.

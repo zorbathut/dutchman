@@ -59,6 +59,19 @@ A minor release, `0.X.0`, carries any of:
 Release notes get a "Breaking changes" section whenever there is a breaking change. Version
 1.0.0 is when Dutchman promises stability; until then the rule above applies.
 
+A patch release can come from its own branch, such as `release-0.6.x`. The next minor release comes
+from `main`, so a fix that only reaches the release branch would be lost there. Every pull request
+into a `release-*` branch therefore has one of these lines in its description:
+
+- `On main: #1234`, the open or merged pull request that brings the fix to `main`, or, until there
+  is one, an open issue with the next release's blocker label, such as `0.7-blocker`;
+- `Not needed on main: <reason>`, when `main` can't have the fault, or the change belongs to this
+  release only (a version bump, for example).
+
+CI checks the line with `scripts/check-release-line.py`. After editing the description, run the
+`release-notes` job again. Before the final release, go through the branch's commits since the last
+tag and check that each named pull request has merged or its issue still blocks the next release.
+
 Run `python3 scripts/check-version-claims.py` after changing SolidCraft versions or version
 claims. The release-notes CI job checks the README, format guides, installed skills, and
 pending changelog fragments against `NEWEST_SOLIDCRAFT` and `DEFAULT_SOLIDCRAFT` in
@@ -390,9 +403,10 @@ to match bit for bit first.
 
 ## Stable and nightly
 
-Dutchman pins cadmpeg at `dff3e1bcd79704881b7c6ce7dba216fca3323ab9`, cadmpeg 0.7.8 with fixes from our fork. Dutchman reads every
-design's history through cadmpeg's design layer, which replaced the history-body, spreadsheet and
-drawing-kind APIs the earlier tagged fork stacks (`dutchman-pin-2026-12-09` and before) were kept for
+Dutchman pins cadmpeg at `de2ca232ff7e2eb76a2e221b1bf1ca775a481300`, cadmpeg 0.7.11 with one
+fix from our fork. Dutchman reads every design's history through cadmpeg's design layer, which
+replaced the history-body, spreadsheet, and drawing-kind APIs the earlier tagged fork stacks
+(`dutchman-pin-2026-12-09` and before) were kept for
 (https://github.com/dutchman-cad/dutchman/issues/1271).
 
 A stable release depends on cadmpeg at one commit of its `main` branch, taken from cadmpeg's

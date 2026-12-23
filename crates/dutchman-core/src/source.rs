@@ -87,6 +87,7 @@ fn read_decoded(
     let mut model = assembly::read(format, name, report, decode, &finder, &mut Vec::new())?;
     crate::local_components(&mut model, 1, part_positions, report);
     report.note_part_positions(part_positions);
+    crate::record_format_up_axis(format, &model, report);
     Ok(model)
 }
 

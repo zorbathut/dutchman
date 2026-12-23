@@ -237,6 +237,7 @@ mod tests {
         let cpus = std::thread::available_parallelism().map_or(1, usize::from);
         let limit = READER_THREADS.min(cpus).to_string();
         for (set, expected) in [(None, limit.as_str()), (Some("3"), "3")] {
+            // visible: a test runs its own binary again, from the console running the tests.
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
             child
                 .args([

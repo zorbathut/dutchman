@@ -606,9 +606,16 @@ fn controls_that_ask_for_nothing_are_accepted() {
     op["sections"][0]["condition"] = json!({"kind":"free"});
     op["sections"][0]["flip"] = off.clone();
     op["sections"][0]["trim_support"] = off;
-    op["sections"][1]["condition"] = json!({"kind":"free","value":{"support":{"kind":"computed"}}});
+    op["sections"][1]["condition"] = json!({"kind":"free"});
     let row = operand(&doc).unwrap();
     assert_eq!(row["sections"], operand(&document()).unwrap()["sections"]);
+    // A free end that names a support asks for something after all.
+    let mut supported = document();
+    supported["design"]["features"][2]["definition"]["operation"]["value"]["sections"][1]
+        ["condition"] = json!({"kind":"free","value":{"support":{"kind":"computed"}}});
+    assert!(operand(&supported)
+        .unwrap_err()
+        .contains("section condition control (free)"));
     assert!(absent(
         &json!({"condition":{"kind":"sharp"}}),
         "point",
@@ -862,4 +869,60 @@ fn a_section_that_states_its_boundary_curves_takes_the_one_region_they_fit() {
     assert_eq!(run(rings.clone(), json!({"curves":[]})), Ok(None));
     let reason = run(rings, json!({"curves":[{"kind":"nurbs"}]})).unwrap_err();
     assert!(reason.contains("not all lines and circles"), "{reason}");
+}
+
+/// A lofted flange as the Solid Edge reader states it, after another one that made the part's
+/// only body: a join whose target is unread, a one-sided wall, round corners and two native
+/// options.
+#[test]
+fn a_lofted_flange_joins_the_only_body_before_it() {
+    let mut doc = document();
+    let mut flange = doc["design"]["features"][2]["definition"]["operation"]["value"].clone();
+    flange["output"] = json!({
+        "body":{"kind":"thin","thickness":one_side("right"),
+            "corner_round":{"kind":"round","value":length(3.0)}},
+        "boolean":{"kind":"apply","op":{"kind":"join"},
+            "targets":{"kind":"selected","at":{"kind":"input"},"picks":{"kind":"unread"}}}});
+    flange["native_options"] = json!({
+        "solidedge:neutral_factor":{"kind":"real","value":length(0.33)},
+        "solidedge:lofted_flange_option_code":{"kind":"integer","value":{"kind":"literal","value":57}}});
+    let literal = |state: bool| json!({"kind":"literal","value":state});
+    doc["design"]["features"][2]["suppressed"] = literal(false);
+    let mut first = doc["design"]["features"][2].clone();
+    first["id"] = json!("first");
+    first["definition"]["operation"]["value"] = flange.clone();
+    first["definition"]["operation"]["value"]["output"]["boolean"] = json!({"kind":"new_body"});
+    doc["design"]["features"][2]["definition"]["operation"]["value"] = flange.clone();
+    doc["design"]["features"]
+        .as_array_mut()
+        .unwrap()
+        .push(first);
+    doc["design"]["containers"][0]["value"]["members"] = json!([
+        {"kind":"feature","value":"a"},{"kind":"feature","value":"b"},
+        {"kind":"feature","value":"first"},{"kind":"feature","value":"loft"}]);
+    doc["design"]["evaluations"] = json!([]);
+    for (index, sketch) in [(0, 1), (1, 2)] {
+        doc["design"]["features"][index]["definition"]["operation"]["value"] =
+            json!(format!("test:design:sketch#{sketch}"));
+    }
+    let settled = |doc: &Value| {
+        let plan = Plan::new(&doc["design"]).unwrap();
+        let mut doc = doc.clone();
+        let output =
+            &mut doc["design"]["features"][2]["definition"]["operation"]["value"]["output"];
+        *output = settle_sole_body(output, "loft", &plan);
+        operand(&doc)
+    };
+    let row = settled(&doc).unwrap();
+    assert_eq!(row["op"], "join");
+    assert_eq!(row["solid"], true);
+    assert_eq!(
+        row["wall"],
+        json!({"thickness":2.0,"side":"right","inside_radius":3.0})
+    );
+    assert_eq!(row["native_option_names"].as_array().map(Vec::len), Some(2));
+    // With no body before it, the unread target stays refused.
+    doc["design"]["features"][3]["suppressed"] = literal(true);
+    let refusal = settled(&doc).unwrap_err();
+    assert!(refusal.contains("combination targets"), "{refusal}");
 }

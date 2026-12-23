@@ -271,6 +271,9 @@ const SWAPPED_ENDS: &str =
 const OFFSET_BEFORE_THROUGH_ALL: &str =
     "an extrude between an offset on one side and the whole part on the same side is not supported yet";
 
+const OFFSET_BESIDE_OBJECT: &str =
+    "an extrude that starts at an offset on the same side as its end at a plane, vertex, or face is not supported yet";
+
 const NO_VERTEX_POSITION: &str =
     "a to-vertex extrude needs a resolved input vertex position; the source states none";
 
@@ -330,6 +333,31 @@ pub(super) fn vertex_span(
         }
     }
     Ok((span, changed))
+}
+
+/// [`vertex_span`] for an extrusion that starts `offset` along the profile normal. Its lengths
+/// run from that start, so each vertex must lie ahead of the start on its own side.
+pub(super) fn vertex_span_from_offset(
+    span: &Value,
+    origin: [f64; 3],
+    normal: [f64; 3],
+    offset: f64,
+    reversed: bool,
+    binder: &Binder<'_>,
+) -> Result<(Value, bool), String> {
+    if kind(span) != Some("between") {
+        return Err("an extrude to both sides that ends at a vertex is not supported yet with a start away from its sketch".into());
+    }
+    for key in ["start", "end"] {
+        let Some(limit) = span.get(key) else { continue };
+        if kind(limit) == Some("amount") && binder.number(payload(limit))? <= 0.0 {
+            return Err(OFFSET_BESIDE_OBJECT.into());
+        }
+    }
+    let size = normal.into_iter().map(|x| x * x).sum::<f64>().sqrt();
+    let [x, y, z] = origin;
+    let [nx, ny, nz] = normal.map(|n| n / size * offset);
+    vertex_span(span, [x + nx, y + ny, z + nz], normal, reversed)
 }
 
 /// Whether one stored vertex limits both sides of a symmetric span.
@@ -1305,7 +1333,7 @@ pub(super) fn extrude_selected(
                 End::Amount(n) if n > 0.0 => Ok(blind(n)),
                 End::ThroughAll => Ok(through_all()),
                 End::Next => Ok(json!({"termination":{"kind":"through_next"}})),
-                _ => Err("an extrude that starts at an offset on the same side as its end at a plane, vertex, or face is not supported yet".into()),
+                _ => Err(OFFSET_BESIDE_OBJECT.into()),
             };
         }
         let body = payload(limit);
@@ -2687,6 +2715,61 @@ mod vertex_tests {
                 assert_eq!(mapped[key]["value"]["value"], 6.0);
             }
         }
+    }
+
+    #[test]
+    fn a_vertex_beyond_an_offset_start_is_measured_from_that_start() {
+        let design = json!({});
+        let binder = Binder::new(&design);
+        let origin = json!({"kind":"at_origin"});
+        // The profile plane is at 2 mm, and the normal is not a unit vector.
+        let run = |span: &Value, offset: f64, reversed: bool| {
+            vertex_span_from_offset(
+                span,
+                [0.0, 0.0, 2.0],
+                [0.0, 0.0, 2.0],
+                offset,
+                reversed,
+                &binder,
+            )
+        };
+        let between =
+            |start: &Value, end: &Value| json!({"kind":"between","start":start,"end":end});
+        for (key, z, offset, reversed, length) in [
+            ("end", 12.0, 3.0, false, Some(7.0)),
+            ("end", 12.0, -3.0, false, Some(13.0)),
+            ("end", -8.0, 3.0, true, Some(13.0)),
+            ("end", -8.0, -3.0, true, Some(7.0)),
+            ("start", -8.0, 3.0, false, Some(13.0)),
+            // Ahead of the sketch, but on or behind the start.
+            ("end", 5.0, 3.0, false, None),
+            ("end", 4.0, 3.0, false, None),
+            ("start", 12.0, 3.0, false, None),
+        ] {
+            let mut span = between(&origin, &origin);
+            span[key] = point(z);
+            match (run(&span, offset, reversed), length) {
+                (Ok((mapped, changed)), Some(length)) => {
+                    assert!(changed);
+                    let written = mapped[key]["value"]["value"].as_f64().unwrap();
+                    assert!((written - length).abs() < 1e-9, "{written} {length}");
+                }
+                (Err(why), None) => {
+                    assert!(why.contains("not along the selected extrude side"), "{why}");
+                }
+                (other, _) => panic!("{key} {z} {offset} {reversed}: {other:?}"),
+            }
+        }
+        let amount = |n: f64| json!({"kind":"amount","value":{"kind":"literal","value":n}});
+        assert!(run(&between(&amount(1.0), &point(12.0)), 3.0, false).is_ok());
+        for n in [0.0, -1.0] {
+            let why = run(&between(&amount(n), &point(12.0)), 3.0, false).unwrap_err();
+            assert_eq!(why, OFFSET_BESIDE_OBJECT);
+        }
+        let symmetric = json!({"kind":"symmetric","limit":point(12.0)});
+        let why = run(&symmetric, 3.0, false).unwrap_err();
+        assert!(why.contains("a start away from its sketch"), "{why}");
+        assert!(run(&between(&origin, &point(12.0)), f64::NAN, false).is_err());
     }
 
     #[test]

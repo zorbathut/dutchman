@@ -2310,7 +2310,10 @@ mod tests {
                 source: 1000.0,
                 from: dutchman_core::ShapeSource::DisplayMesh,
             }],
-            missing_bodies: Vec::new(),
+            missing_bodies: vec![dutchman_core::MissingBody {
+                name: "Base".into(),
+                reason: Some(dutchman_core::MissingReason::NotClosed),
+            }],
             source_file: None,
             unprefixed: None,
         });
@@ -4053,8 +4056,10 @@ mod plain_note_tests {
             .unwrap()
             .contains("match the ones the original stores"));
         let mut finished = compared.clone();
-        finished["verification"]["reason"] =
-            json!("the bodies they make match the original's finished bodies");
+        finished["verification"]["reason"] = json!(format!(
+            "{}; the bodies they make match the original's finished bodies",
+            replayed["verification"]["reason"].as_str().unwrap()
+        ));
         assert!(unverified_history(&finished, true)
             .unwrap()
             .contains("match the original's finished bodies"));

@@ -14,6 +14,8 @@ enum Shape {
     Empty,
     /// Not measured; its face list holds every face.
     Unmeasured,
+    /// With all its faces and a box that is a line.
+    Line,
 }
 
 /// Stands in for SolidCraft: how it shows the bodies of solids and of surface models.
@@ -21,6 +23,8 @@ enum Shape {
 struct Stub {
     solids: Shape,
     surfaces: Shape,
+    /// When set, only items with this many faces are shown as above; the others show.
+    only_faces: Option<usize>,
 }
 
 fn design_of(bytes: &[u8]) -> (Value, Vec<step::Item>) {
@@ -48,7 +52,9 @@ impl SolidCraftEvaluator for Stub {
             .1
             .iter()
             .map(|item| {
-                let shape = if item.solid {
+                let shape = if self.only_faces.is_some_and(|faces| faces != item.faces) {
+                    Shape::Shows
+                } else if item.solid {
                     self.solids
                 } else {
                     self.surfaces
@@ -59,6 +65,8 @@ impl SolidCraftEvaluator for Stub {
                         "bbox": {"min": [0, 0, 0], "max": [1, 1, 1]}}),
                     Shape::Empty => json!({"name": item.name, "faces": 0,
                         "error": "nonpositive mass or volume"}),
+                    Shape::Line => json!({"name": item.name, "faces": item.faces,
+                        "bbox": {"min": [0, 0, 0], "max": [1, 0, 0]}}),
                     Shape::Unmeasured => {
                         json!({"name": item.name, "error": "nonpositive mass or volume"})
                     }
@@ -117,6 +125,7 @@ fn unmeasured_design_is_kept_and_named(solid: bool) {
     let writer = SolidCraftWriter::new().evaluator(std::sync::Arc::new(Stub {
         solids: Shape::Unmeasured,
         surfaces: Shape::Unmeasured,
+        only_faces: None,
     }));
     let mut report = Report::default();
     let written = writer
@@ -138,8 +147,8 @@ fn a_surface_model_that_gains_nothing_stays_as_written_and_is_named() {
     unmeasured_design_is_kept_and_named(false);
 }
 
-fn convert(surfaces: Shape) -> (Vec<u8>, Report) {
-    let model = Model {
+fn cube_model() -> Model {
+    Model {
         preview: None,
         ir: cadmpeg_ir::examples::unit_cube().unwrap().into(),
         fidelity: None,
@@ -151,17 +160,67 @@ fn convert(surfaces: Shape) -> (Vec<u8>, Report) {
         linked_copies: Default::default(),
         merge_bodies: false,
         openscad: None,
-    };
+    }
+}
+
+fn convert(model: &Model, stub: Stub) -> (Result<(), dutchman_core::Error>, Vec<u8>, Report) {
     let writer = SolidCraftWriter::new()
         .import_only(true)
-        .evaluator(std::sync::Arc::new(Stub {
-            solids: Shape::Empty,
-            surfaces,
-        }));
+        .evaluator(std::sync::Arc::new(stub));
     let mut bytes = Vec::new();
     let mut report = Report::default();
-    writer.write(&model, &mut bytes, &mut report).unwrap();
-    (bytes, report)
+    let written = writer.write(model, &mut bytes, &mut report);
+    (written, bytes, report)
+}
+
+/// Solids show nothing, and surfaces show as given.
+fn empty_solids(surfaces: Shape) -> Stub {
+    Stub {
+        solids: Shape::Empty,
+        surfaces,
+        only_faces: None,
+    }
+}
+
+/// The cube with a second solid of one face, or of none, in the same STEP.
+fn two_solids(face: bool) -> String {
+    let text = step::restate(&crate::testing::cube(), &mut Report::default()).unwrap();
+    let shell = if face {
+        let first = text
+            .lines()
+            .find(|line| line.contains("ADVANCED_FACE("))
+            .unwrap();
+        let (_, definition) = first.split_once('=').unwrap();
+        format!("#900000 ={definition}\n#900001 = CLOSED_SHELL('',(#900000));")
+    } else {
+        "#900001 = CLOSED_SHELL('',());".to_owned()
+    };
+    let data = text.rfind("ENDSEC;").unwrap();
+    format!(
+        "{}{shell}\n#900002 = MANIFOLD_SOLID_BREP('Shim',#900001);\n{}",
+        &text[..data],
+        &text[data..]
+    )
+}
+
+fn design_importing(text: &str) -> Vec<u8> {
+    let container = Container::new(text.as_bytes()).unwrap();
+    let blob = container.step_blob().to_owned();
+    container
+        .finish(
+            &json!({"format": crate::FORMAT, "name": "Parts", "units": "mm", "next_id": 2,
+            "params": [], "features": [{"id": 1, "type": "import", "name": "Parts",
+            "file": "parts.step", "step": "", "step_blob": blob, "suppressed": false}]}),
+        )
+        .unwrap()
+}
+
+/// The check of a written design, with no SolidCraft.
+fn without_solidcraft(design: &[u8]) -> (Result<Vec<u8>, dutchman_core::Error>, Report) {
+    let writer = SolidCraftWriter::new().verification(crate::Verification::Off);
+    let mut report = Report::default();
+    let written = writer.check_opening(design.to_vec(), &mut report, None);
+    (written, report)
 }
 
 fn coded<'a>(report: &'a Report, code: &str) -> Vec<&'a str> {
@@ -175,7 +234,8 @@ fn coded<'a>(report: &'a Report, code: &str) -> Vec<&'a str> {
 
 #[test]
 fn a_solid_that_opens_empty_is_written_as_surfaces_and_stays_partial() {
-    let (bytes, report) = convert(Shape::Shows);
+    let (written, bytes, report) = convert(&cube_model(), empty_solids(Shape::Shows));
+    written.unwrap();
     let (_, items) = design_of(&bytes);
     assert_eq!(items.len(), 1);
     assert!(!items[0].solid, "the empty solid is still written");
@@ -183,6 +243,7 @@ fn a_solid_that_opens_empty_is_written_as_surfaces_and_stays_partial() {
     let said = coded(&report, "geometry/empty-body-surfaces");
     assert_eq!(said.len(), 1);
     assert!(said[0].contains("6 of its 6 faces") && said[0].contains("not a solid"));
+    assert!(said[0].contains("export STEP from the source program and convert that"));
     assert!(report
         .incomplete_message()
         .unwrap()
@@ -194,13 +255,101 @@ fn a_solid_that_opens_empty_is_written_as_surfaces_and_stays_partial() {
 }
 
 #[test]
-fn a_body_that_shows_nothing_as_surfaces_either_is_left_out_and_named() {
-    let (bytes, report) = convert(Shape::Empty);
-    let (doc, items) = design_of(&bytes);
-    assert!(items.is_empty());
-    assert_eq!(rows(&doc, "features").count(), 0);
+fn a_design_whose_only_body_is_empty_is_refused() {
+    let (written, bytes, report) = convert(&cube_model(), empty_solids(Shape::Empty));
+    let why = written.unwrap_err();
+    assert!(
+        matches!(why, dutchman_core::Error::NoGeometry(_)),
+        "{why:?}"
+    );
+    assert!(why
+        .to_string()
+        .contains("export STEP from the source program and convert that"));
+    assert!(bytes.is_empty());
     assert_eq!(coded(&report, "geometry/empty-body-left-out").len(), 1);
-    assert!(report.incomplete_message().unwrap().contains("missing"));
+}
+
+#[test]
+fn one_empty_body_among_good_ones_is_left_out_and_named() {
+    let writer = SolidCraftWriter::new().evaluator(std::sync::Arc::new(Stub {
+        only_faces: Some(1),
+        ..empty_solids(Shape::Empty)
+    }));
+    let mut report = Report::default();
+    let written = writer
+        .check_opening(design_importing(&two_solids(true)), &mut report, None)
+        .unwrap();
+    let (_, items) = design_of(&written);
+    assert_eq!(items.len(), 1);
+    assert!(items[0].solid);
+    assert_eq!(items[0].faces, 6);
+    let said = coded(&report, "geometry/empty-body-left-out");
+    assert_eq!(said.len(), 1);
+    assert!(said[0].contains("\"Shim\"") && said[0].contains("export STEP"));
+    assert!(report.incomplete_message().is_some());
+}
+
+#[test]
+fn a_good_design_stays_exactly_the_same() {
+    let design = imported_cube(true);
+    let writer = SolidCraftWriter::new().evaluator(std::sync::Arc::new(Stub::default()));
+    let mut report = Report::default();
+    let written = writer
+        .check_opening(design.clone(), &mut report, None)
+        .unwrap();
+    assert_eq!(written, design);
+    assert!(report.losses().is_empty(), "{:?}", report.losses());
+    let (written, report) = without_solidcraft(&design);
+    assert_eq!(written.unwrap(), design);
+    assert!(report.losses().is_empty(), "{:?}", report.losses());
+}
+
+#[test]
+fn a_body_without_faces_is_left_out_without_solidcraft() {
+    let (written, report) = without_solidcraft(&design_importing(&two_solids(false)));
+    let (_, items) = design_of(&written.unwrap());
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].faces, 6);
+    let said = coded(&report, "geometry/empty-body-left-out");
+    assert_eq!(said.len(), 1);
+    assert!(said[0].contains("it has no faces"));
+    assert!(report.incomplete_message().is_some());
+}
+
+#[test]
+fn a_design_of_one_body_without_faces_is_refused_without_solidcraft() {
+    let text = "ISO-10303-21;\nDATA;\n#1 = CLOSED_SHELL('',());\n\
+#2 = MANIFOLD_SOLID_BREP('Shim',#1);\nENDSEC;\nEND-ISO-10303-21;\n";
+    let (written, _) = without_solidcraft(&design_importing(text));
+    let why = written.unwrap_err().to_string();
+    assert!(
+        why.contains("\"Shim\"") && why.contains("export STEP"),
+        "{why}"
+    );
+}
+
+#[test]
+fn a_box_that_is_a_point_or_a_line_is_empty_and_a_flat_one_is_not() {
+    let listed =
+        |max: [u8; 3]| json!({"bodies": [{"faces": 1, "bbox": {"min": [0, 0, 0], "max": max}}]});
+    assert!(any_suspect(&listed([0, 0, 0])));
+    assert!(any_suspect(&listed([5, 0, 0])));
+    assert!(!any_suspect(&listed([5, 5, 0])));
+}
+
+#[test]
+fn a_solid_whose_box_is_a_line_is_written_as_surfaces() {
+    let (written, bytes, report) = convert(
+        &cube_model(),
+        Stub {
+            solids: Shape::Line,
+            surfaces: Shape::Shows,
+            only_faces: None,
+        },
+    );
+    written.unwrap();
+    assert!(!design_of(&bytes).1[0].solid);
+    assert_eq!(coded(&report, "geometry/empty-body-surfaces").len(), 1);
 }
 
 /// A cylinder's faces as one surface model with one cap's closed edge reversed: SolidCraft
@@ -295,4 +444,210 @@ fn solidcraft_shows_every_face_of_the_rewritten_body() {
     let after = measure(&cli, limit, &filled.bytes.unwrap(), "after").unwrap();
     assert!(!any_suspect(&after), "{after}");
     assert_eq!(after["bodies"][0]["faces"], 3, "{after}");
+}
+
+/// A cube, a one-face solid and a faceless one in one import, and a part that is only faceless.
+fn assembly_with_empty_bodies() -> Vec<u8> {
+    let text = two_solids(true);
+    let data = text.rfind("ENDSEC;").unwrap();
+    let three = format!(
+        "{}#900003 = CLOSED_SHELL('',());\n#900004 = MANIFOLD_SOLID_BREP('Gap',#900003);\n{}",
+        &text[..data],
+        &text[data..]
+    );
+    let empty = "ISO-10303-21;\nDATA;\n#1 = CLOSED_SHELL('',());\n\
+#2 = MANIFOLD_SOLID_BREP('Lid',#1);\nENDSEC;\nEND-ISO-10303-21;\n";
+    let mut container = Container::empty();
+    let first = container.add_step(three.as_bytes()).unwrap();
+    let second = container.add_step(empty.as_bytes()).unwrap();
+    let import = |id: u64, component: u64, blob: &str, names: Value| {
+        json!({"id": id, "type": "import", "name": "Part", "component": component,
+            "file": "part.step", "step": "", "step_blob": blob, "body_names": names,
+            "suppressed": false})
+    };
+    container
+        .finish(
+            &json!({"format": crate::FORMAT, "name": "Box", "units": "mm", "next_id": 20,
+            "params": [],
+            "components": [{"id": 1, "name": "Base", "parent": 0},
+                {"id": 2, "name": "Cover", "parent": 0}],
+            "features": [
+                import(3, 1, &first, json!(["Cube", "Shim", "Gap"])),
+                {"id": 4, "type": "combine", "name": "One", "component": 1, "target": "Gap",
+                    "tools": ["Cube", "Shim"]},
+                {"id": 5, "type": "combine", "name": "Two", "component": 1, "target": "Cube",
+                    "tools": ["Gap"]},
+                {"id": 8, "type": "combine", "name": "Three", "component": 1,
+                    "operation": "cut", "target": "Gap", "tools": ["Cube"]},
+                import(6, 2, &second, json!(["Lid"]))],
+            "timeline_groups": [{"id": 7, "name": "Cover", "features": [6], "parent": null}],
+            "appearances": {"bodies": {"Gap": "red", "Lid": "blue"},
+                "faces": [{"body": "Lid"}, {"body": "Cube"}]},
+            "visibility": {"hidden_bodies": ["Lid", "Lid (Cover:2)", "Cube"]}}),
+        )
+        .unwrap()
+}
+
+#[test]
+fn a_left_out_body_is_taken_out_of_everything_that_names_it() {
+    let (written, report) = without_solidcraft(&assembly_with_empty_bodies());
+    let (doc, items) = design_of(&written.unwrap());
+    assert_eq!(items.len(), 2);
+    let ids: Vec<u64> = rows(&doc, "features")
+        .filter_map(|feature| feature["id"].as_u64())
+        .collect();
+    assert_eq!(ids, [3, 4, 8]);
+    // Only a join goes on without one of its bodies.
+    assert_eq!(doc["features"][2]["target"], "Gap");
+    assert_eq!(doc["features"][0]["body_names"], json!(["Cube", "Shim"]));
+    assert_eq!(doc["features"][1]["target"], "Cube");
+    assert_eq!(doc["features"][1]["tools"], json!(["Shim"]));
+    assert_eq!(doc["timeline_groups"], json!([]));
+    assert_eq!(doc["appearances"]["bodies"], json!({"Cube": "red"}));
+    assert_eq!(doc["appearances"]["faces"], json!([{"body": "Cube"}]));
+    // Another placement's entry names nothing now, and does no harm.
+    assert_eq!(
+        doc["visibility"]["hidden_bodies"],
+        json!(["Lid (Cover:2)", "Cube"])
+    );
+    assert_eq!(coded(&report, "geometry/empty-body-left-out").len(), 2);
+}
+
+#[test]
+fn an_import_with_other_geometry_is_kept_and_its_empty_solid_named() {
+    for other in [
+        "#3 = TESSELLATED_SOLID('',(#9),$);",
+        "#3 = FACE_BASED_SURFACE_MODEL('',(#9));",
+        "#3 = GEOMETRIC_CURVE_SET('',(#9));",
+    ] {
+        let text = format!(
+            "ISO-10303-21;\nDATA;\n#1 = CLOSED_SHELL('',());\n\
+#2 = MANIFOLD_SOLID_BREP('Shim',#1);\n{other}\nENDSEC;\nEND-ISO-10303-21;\n"
+        );
+        let (written, report) = without_solidcraft(&design_importing(&text));
+        let (doc, items) = design_of(&written.unwrap());
+        assert!(items.is_empty());
+        assert_eq!(rows(&doc, "features").count(), 1, "{other}");
+        assert_eq!(coded(&report, "geometry/empty-body-left-out").len(), 1);
+    }
+}
+
+#[test]
+fn sketches_alone_do_not_make_up_for_an_empty_solid() {
+    let text = "ISO-10303-21;\nDATA;\n#1 = CLOSED_SHELL('',());\n\
+#2 = MANIFOLD_SOLID_BREP('Shim',#1);\nENDSEC;\nEND-ISO-10303-21;\n";
+    let container = Container::new(text.as_bytes()).unwrap();
+    let blob = container.step_blob().to_owned();
+    let design = container
+        .finish(
+            &json!({"format": crate::FORMAT, "name": "Parts", "units": "mm", "next_id": 3,
+            "params": [], "features": [{"id": 1, "type": "import", "name": "Parts",
+            "file": "parts.step", "step": "", "step_blob": blob, "suppressed": false},
+            {"id": 2, "type": "sketch", "name": "Profile"}]}),
+        )
+        .unwrap();
+    assert!(without_solidcraft(&design).0.is_err());
+}
+
+#[test]
+fn only_the_imports_that_may_hold_a_suspect_are_searched() {
+    let imports = [
+        (BTreeSet::from(["Good".to_owned()]), false),
+        (BTreeSet::from(["Odd".to_owned()]), false),
+        (BTreeSet::new(), true),
+    ];
+    let unmeasured = [("Odd (2)".to_owned(), false)];
+    assert_eq!(candidates(&imports, &unmeasured), [1, 2]);
+    // A proven empty body that no import names may be in any of them.
+    let lost = [("Elsewhere".to_owned(), true)];
+    assert_eq!(candidates(&imports, &lost), [2, 0, 1]);
+}
+
+#[test]
+fn a_search_that_stops_early_is_said() {
+    let stub = empty_solids(Shape::Shows);
+    let filled = fill(&stub, Duration::ZERO, &imported_cube(true)).unwrap();
+    let mut report = Report::default();
+    filled.report(&mut report);
+    assert_eq!(
+        coded(&report, "geometry/empty-body-search-stopped").len(),
+        1
+    );
+}
+
+#[test]
+fn a_body_is_recorded_though_another_part_already_is() {
+    let filled = drop_bare(&design_importing(&two_solids(false))).unwrap();
+    let mut report = Report::default();
+    report.record_missing_geometry(MissingGeometry {
+        name: "Another part".to_owned(),
+        faces: 4,
+        faces_missing: 1,
+        ..MissingGeometry::default()
+    });
+    filled.record_missing(&mut report);
+    filled.record_missing(&mut report);
+    assert_eq!(report.missing_geometry().count(), 2);
+}
+
+#[test]
+fn a_good_body_keeps_its_look_when_an_unnamed_one_is_left_out() {
+    // Neither solid is named, so both go by the import's name.
+    let text = "ISO-10303-21;\nDATA;\n#1 = CLOSED_SHELL('',());\n\
+#2 = MANIFOLD_SOLID_BREP('',#1);\n#3 = ADVANCED_FACE('',(),#9,.T.);\n\
+#4 = CLOSED_SHELL('',(#3));\n#5 = MANIFOLD_SOLID_BREP('',#4);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+    let container = Container::new(text.as_bytes()).unwrap();
+    let blob = container.step_blob().to_owned();
+    let design = container
+        .finish(
+            &json!({"format": crate::FORMAT, "name": "box", "units": "mm", "next_id": 2,
+            "params": [], "features": [{"id": 1, "type": "import", "name": "box",
+            "file": "box.step", "step": "", "step_blob": blob, "suppressed": false}],
+            "appearances": {"bodies": {"box": "red"}, "faces": [{"body": "box"}]},
+            "visibility": {"hidden_bodies": ["box"]}}),
+        )
+        .unwrap();
+    let (written, report) = without_solidcraft(&design);
+    let (doc, items) = design_of(&written.unwrap());
+    assert_eq!(items.len(), 1);
+    assert_eq!(doc["appearances"]["bodies"], json!({"box": "red"}));
+    assert_eq!(doc["appearances"]["faces"], json!([{"body": "box"}]));
+    assert_eq!(doc["visibility"]["hidden_bodies"], json!(["box"]));
+    assert_eq!(coded(&report, "geometry/empty-body-left-out").len(), 1);
+}
+
+/// SolidCraft, but opening an import alone takes too long.
+#[derive(Debug)]
+struct SlowProbes(Stub);
+
+impl SolidCraftEvaluator for SlowProbes {
+    fn evaluate(&self, design: &[u8], limit: Duration, label: &str) -> Result<Value, String> {
+        if label == "empty-body" {
+            return Err("SolidCraft timed out".to_owned());
+        }
+        self.0.evaluate(design, limit, label)
+    }
+
+    fn run(
+        &self,
+        design: &[u8],
+        commands: &[Value],
+        limit: Duration,
+        label: &str,
+    ) -> Result<Vec<Value>, String> {
+        self.0.run(design, commands, limit, label)
+    }
+}
+
+#[test]
+fn a_probe_that_times_out_counts_as_a_search_stopped_early() {
+    let slow = SlowProbes(empty_solids(Shape::Shows));
+    let filled = fill(&slow, Duration::from_secs(60), &imported_cube(true)).unwrap();
+    let mut report = Report::default();
+    filled.report(&mut report);
+    assert_eq!(
+        coded(&report, "geometry/empty-body-search-stopped").len(),
+        1
+    );
 }

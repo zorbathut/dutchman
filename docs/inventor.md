@@ -286,7 +286,8 @@ for a square, for example.
   Dutchman tries the circle section as a periodic spline, in its own sketch, through at least 32
   equally spaced points with one at every corner's angle. It is kept only when the check then
   passes. The circle sketch stays, but the loft no longer follows its diameter dimension; change
-  the spline sketch too.
+  the spline sketch too. This retry needs a SolidCraft 0.69 or newer target; an older one keeps
+  the imported geometry and the reason says so.
 
 This applies to a solid loft with two sections and no rails, from a regular polygon to a circle
 centered on it in a parallel plane. Other polygons, such as a rectangle that is not a square,

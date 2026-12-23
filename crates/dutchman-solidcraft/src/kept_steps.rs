@@ -6,6 +6,9 @@
 //! A body that a left-out step changes can't be compared: the original holds it only as that
 //! later step left it. Its steps are left out too, unless the body already matches one of the
 //! original's: then the later step was meant for another body.
+//!
+//! A replay that makes fewer bodies than the original keeps every step when each body it makes
+//! is one of the original's: nothing in the history is wrong about the bodies it has.
 use super::*;
 use crate::verify::finished::{self, Body};
 use std::collections::{BTreeMap, BTreeSet};
@@ -78,16 +81,8 @@ impl SolidCraftWriter {
             evaluator: cli.as_ref(),
             work: &work,
         };
-        let measure = |history: &history::History, live: Live| -> Result<Vec<Body>, String> {
-            if let Some(why) = self.memory_refusal() {
-                return Err(why);
-            }
-            let design = self
-                .history_design(model, history, step, live, false)
-                .map_err(|_| "the steps could not be prepared for the comparison".to_owned())?;
-            let rebuilt = live != Live::Original;
-            let label = if rebuilt { "prefix" } else { "original" };
-            finished::bodies(&cli, self.timeout, label, &design, rebuilt)
+        let measure = |history: &history::History, live: Live| {
+            self.finished_bodies(&cli, model, history, step, live)
         };
 
         let before = before(history, source);
@@ -167,6 +162,93 @@ impl SolidCraftWriter {
     }
 }
 
+impl SolidCraftWriter {
+    /// The bodies of one side of the history's design, `live`.
+    fn finished_bodies(
+        &self,
+        cli: &(impl SolidCraftEvaluator + ?Sized),
+        model: &Model,
+        history: &history::History,
+        step: &str,
+        live: Live,
+    ) -> Result<Vec<Body>, String> {
+        if let Some(why) = self.memory_refusal() {
+            return Err(why);
+        }
+        let design = self
+            .history_design(model, history, step, live, false)
+            .map_err(|_| "the steps could not be prepared for the comparison".to_owned())?;
+        let rebuilt = live != Live::Original;
+        let label = if rebuilt { "prefix" } else { "original" };
+        finished::bodies(cli, self.timeout, label, &design, rebuilt)
+    }
+
+    /// Whether the whole `history` rebuilds only some of the original's bodies, and each of them
+    /// rightly: then what to say of the bodies it lacks. That confirms no step, since one of
+    /// them may have made nothing where the original has a body. `None` when a
+    /// body is no finished one, when a step may have taken a body away that the source didn't
+    /// say it takes, and where the source stores body states or a step rests on an assumption:
+    /// those have checks of their own.
+    pub(crate) fn some_bodies(
+        &self,
+        model: &Model,
+        history: &history::History,
+        step: &str,
+    ) -> Option<String> {
+        if !history.stored_bodies.is_empty()
+            || !history.stored_results.is_empty()
+            || !history.stored_states.is_empty()
+            || !history.unsided.is_empty()
+            || history.timeline_marker().is_some()
+            || history.first_unconfirmed(&Default::default()).is_some()
+            || history.first_unproven_holes(&Default::default()).is_some()
+        {
+            return None;
+        }
+        let cli = self.selected_evaluator(&self.verification).ok()?;
+        let work = work::Budget::calls(self.timeout, "comparison with the finished bodies");
+        let cli = evaluator::Counted {
+            evaluator: cli.as_ref(),
+            work: &work,
+        };
+        let measure = |history: &history::History, live: Live| {
+            self.finished_bodies(&cli, model, history, step, live).ok()
+        };
+        let made = measure(history, Live::History)?;
+        let original = measure(history, Live::Original)?;
+        if made.is_empty() || made.len() >= original.len() {
+            return None;
+        }
+        finished::all_match(&made, &original).ok()?;
+        // A body that a step erased is missing from the replay like one the history never made.
+        let rows = body_rows(history);
+        if rows.len() > STEP_LAUNCHES {
+            return None;
+        }
+        let mut earlier = BTreeSet::new();
+        for (at, row) in rows.iter().enumerate() {
+            let now = if at.saturating_add(1) == rows.len() {
+                named(made.clone())
+            } else {
+                named(measure(&through_row(history, *row), Live::History)?)
+            };
+            let now: BTreeSet<String> = now.into_keys().collect();
+            if !earlier.is_subset(&now) && !takes_bodies(history, *row) {
+                return None;
+            }
+            earlier = now;
+        }
+        let missing = original.len().saturating_sub(made.len());
+        Some(format!(
+            "the history makes {} of the original's {} bodies, each the same as one of them; \
+             {} only with the imported final shape",
+            made.len(),
+            original.len(),
+            count(missing, "other body comes", "other bodies come")
+        ))
+    }
+}
+
 fn row_of(history: &history::History, feature: &Value) -> Option<usize> {
     history.sources.get(&feature.get("id")?.as_u64()?).copied()
 }
@@ -229,6 +311,20 @@ fn joins(history: &history::History, row: usize) -> bool {
         .iter()
         .filter(|feature| !is_sketch(feature) && row_of(history, feature) == Some(row))
         .all(|feature| feature.get("operation").and_then(Value::as_str) == Some("join"))
+}
+
+/// Whether source row `row` is stated to leave fewer bodies: it removes, combines or joins.
+fn takes_bodies(history: &history::History, row: usize) -> bool {
+    history
+        .features
+        .iter()
+        .filter(|feature| !is_sketch(feature) && row_of(history, feature) == Some(row))
+        .all(|feature| {
+            matches!(
+                feature.get("type").and_then(Value::as_str),
+                Some("remove" | "combine")
+            ) || feature.get("operation").and_then(Value::as_str) == Some("join")
+        })
 }
 
 fn named(bodies: Vec<Body>) -> Bodies {

@@ -170,7 +170,7 @@ fn driver(feature: &Value, ctx: &Context, value: f64) -> Option<String> {
         .filter(|name| ctx.params.values().any(|written| written == name))
 }
 
-/// Reads an open section: lines that run head to tail, whatever order the sketch lists them in.
+/// Reads an open section: lines that form one chain, whatever order the sketch lists them in.
 fn read(section: &Value, ctx: &Context) -> Result<Section, String> {
     let reference = super::profile::planar(
         section
@@ -256,33 +256,52 @@ fn read(section: &Value, ctx: &Context) -> Result<Section, String> {
     })
 }
 
-/// The points of an open chain in its direction of travel, from its lines' start and end points.
+/// The points of an open chain, from its lines' start and end points, in the direction in which
+/// the first line the sketch lists runs from its start to its end. The side of the wall is given
+/// relative to that line, as for a contour flange; the other lines may be stored either way.
 fn walk(mut lines: Vec<(usize, usize)>) -> Result<Vec<usize>, String> {
-    const BROKEN: &str = "the lines of a thin loft section do not run head to tail in one open \
-                          chain, so the side of its wall is not known";
-    let mut heads = lines
-        .iter()
-        .map(|(start, _)| *start)
-        .filter(|start| lines.iter().all(|(_, end)| end != start));
-    let mut at = heads.next().ok_or(if lines.is_empty() {
-        "a thin loft section has no lines"
-    } else {
-        "a thin loft with a closed section is not supported yet"
-    })?;
-    if heads.next().is_some() {
+    const BROKEN: &str = "the lines of a thin loft section do not form one open chain, so the \
+                          side of its wall is not known";
+    if lines.is_empty() {
+        return Err("a thin loft section has no lines".to_owned());
+    }
+    let (start, end) = lines.remove(0);
+    if start == end {
         return Err(BROKEN.to_owned());
     }
-    let mut points = vec![at];
-    while !lines.is_empty() {
-        let next = lines
-            .iter()
-            .position(|(start, _)| *start == at)
-            .ok_or(BROKEN)?;
-        (_, at) = lines.swap_remove(next);
-        if points.contains(&at) {
-            return Err(BROKEN.to_owned());
+    let mut points = vec![start, end];
+    // Once past the end of the first line, and once past its start.
+    for _ in 0..2 {
+        while let Some(&at) = points.last() {
+            let mut touching = lines.iter().enumerate().filter_map(|(index, &(a, b))| {
+                if a == at {
+                    Some((index, b))
+                } else if b == at {
+                    Some((index, a))
+                } else {
+                    None
+                }
+            });
+            let Some((index, next)) = touching.next() else {
+                break;
+            };
+            if touching.next().is_some() {
+                return Err(BROKEN.to_owned());
+            }
+            if points.contains(&next) {
+                return Err(if points.first() == Some(&next) {
+                    "a thin loft with a closed section is not supported yet".to_owned()
+                } else {
+                    BROKEN.to_owned()
+                });
+            }
+            lines.swap_remove(index);
+            points.push(next);
         }
-        points.push(at);
+        points.reverse();
+    }
+    if !lines.is_empty() {
+        return Err(BROKEN.to_owned());
     }
     Ok(points)
 }

@@ -443,6 +443,12 @@ jobs:
             BASE=HEAD
           fi
           python3 scripts/check-version-gates.py --base "$BASE"
+      - name: Check that main has a release branch's fix
+        if: github.event_name == 'pull_request' && startsWith(github.base_ref, 'release-')
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PULL: ${{ github.event.pull_request.number }}
+        run: python3 scripts/check-release-line.py --pull "$PULL"
       - run: python3 scripts/check-version-claims.py
       - run: python3 scripts/check-test-accept.py
       - run: python3 scripts/check-doc-anchors.py
@@ -1333,6 +1339,7 @@ jobs:
         with:
           path: solidcraft-cache
           key: solidcraft-${{ matrix.solidcraft.version }}-${{ hashFiles('crates/dutchman-solidcraft/src/verify.rs') }}
+      # eDrawings fixtures include repeated bodies and hidden instances.
       # Part fixtures hold a 10 mm cube; the assembly places two of those cubes. SolidWorks
       # designs stand up by convention (+90° about +X), so their boxes span -10..0 in Y.
       - name: Check converted geometry in SolidCraft
@@ -1343,7 +1350,10 @@ jobs:
             "$fixtures/generated_unit_cube.f3d=$cube" \
             "$fixtures/synthetic_cube.ipt=$cube" \
             "$fixtures/solidworks_cube.sldprt=1000:6:0,-10,0:10,0,10" \
-            "$fixtures/placed_cubes.sldasm=2000:12:0,-10,0:30,0,10"
+            "$fixtures/placed_cubes.sldasm=2000:12:0,-10,0:30,0,10" \
+            "$fixtures/synthetic_cube.eprt=$cube" \
+            "$fixtures/synthetic_assembly.easm=3000:18:0,0,0:50,40,15" \
+            "$fixtures/synthetic_sw_assembly.easm=9000:48:0,0,0:110.0000013,39.9999991,80.0000001"
       - name: Replay histories in SolidCraft
         run: |
           export SOLIDCRAFT_CLI="$PWD/solidcraft-${SOLIDCRAFT_VERSION}-linux-x86_64/bin/solidcraft-cli"
@@ -1418,7 +1428,7 @@ jobs:
         run: python3 scripts/ci-needed-jobs.py check
 
   main-ci-signal:
-    needs: [changes, test, test-arm, test-arm-again, test-macos, wasm, msrv, solidcraft-roundtrip, placements, docker]
+    needs: [changes, fmt, release-notes, clippy, docs, plugin-size, plugin-host, test, test-arm, test-arm-again, test-macos, wasm, msrv, solidcraft-roundtrip, placements, docker]
     if: (github.event_name != 'schedule' || vars.RELEASE_WINDOW != '1') && (always() && github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: ${{ vars.FLYER_LIGHT == '1' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.type != 'Bot')) && fromJSON('["self-hosted", "flyer-light"]') || 'ubuntu-latest' }}
     timeout-minutes: 5

@@ -3,12 +3,17 @@
 //! A linear pattern (in one or two directions) maps to a rectangular one. A circular pattern
 //! uses the same total span and instance count: partial spans include both ends, while a
 //! full turn spaces the instances around the circle without repeating the original.
+//!
+//! SolidCraft has no layout for picked points, so a point pattern becomes one two-instance
+//! pattern per point. Each runs along a construction line of the points' own sketch, from the
+//! seed's reference to the point, as far as a driven dimension measures the line, so moving a
+//! point in the sketch moves its instance.
 
 use std::f64::consts::TAU;
 
 use serde_json::{json, Value};
 
-use super::sketch::{cross, dot, number, unit, v3};
+use super::sketch::{cross, dot, number, unit, v3, Shape, V3};
 use super::{name, Context};
 
 /// How far from a full turn (radians) a circular pattern may be and still be one.
@@ -18,6 +23,10 @@ const FULL_TURN: f64 = 1e-9;
 const MAX_INSTANCES: u64 = 10_000;
 /// Bound feature/body seed lists, including blends expanded after replay.
 pub(super) const MAX_SEEDS: usize = 10_000;
+/// The most picked points a pattern may have: each one becomes a timeline feature.
+const MAX_POINTS: usize = 256;
+/// How far apart (mm) two places may be and still be one.
+const SAME_PLACE: f64 = 1e-6;
 
 /// A one-slot rectangular pattern makes no copies, regardless of compute mode.
 pub(super) fn adjust_is_identity(definition: &Value) -> bool {
@@ -174,6 +183,11 @@ pub(crate) fn map(
             "plane": plane,
         }));
     }
+    if let Some(pattern) =
+        pattern.filter(|p| p.get("kind").and_then(Value::as_str) == Some("points"))
+    {
+        return at_points(feature, pattern, &features, &bodies, ctx, preceding);
+    }
     let layout = mapped_layout(pattern, ctx)?;
     if repeated_endpoint(pattern) {
         ctx.pattern_replay_required = true;
@@ -293,6 +307,235 @@ fn chain(
     ctx.builds = true;
     ctx.pattern_replay_required = true;
     Ok(last)
+}
+
+/// One instance at each picked sketch point: the seed moved from its reference to the point,
+/// keeping its orientation. A point the seed's reference lies on is the seed itself.
+fn at_points(
+    feature: &Value,
+    pattern: &Value,
+    features: &[String],
+    bodies: &[String],
+    ctx: &mut Context,
+    preceding: &mut Vec<Value>,
+) -> Result<Value, String> {
+    if !crate::VersionGate::MeasuredDimension.supported(ctx.target_version) {
+        return Err(format!(
+            "patterns at picked points need SolidCraft 0.69 or newer (target {})",
+            ctx.target_version.minor()
+        ));
+    }
+    let reference = v3(pattern.get("reference"))
+        .ok_or("its reference point on the seed has no stated position; not supported yet")?;
+    let (sketch, locations) = super::hole::picked_locations(pattern, ctx)
+        .map_err(|reason| reason.replace("hole locations", "points"))?;
+    // The lookup leaves out a picked curve without a center; a pattern would lose an instance.
+    let picks = pattern
+        .pointer("/profile/value/entities")
+        .and_then(Value::as_array);
+    if picks.into_iter().flatten().any(|id| {
+        !id.as_str()
+            .and_then(|id| sketch.shapes.get(id))
+            .is_some_and(|shape| match shape {
+                Shape::Point(_) => true,
+                Shape::Curve(curve) => curve.center.is_some(),
+                Shape::Collapsed(_) | Shape::Center(_) => false,
+            })
+    }) {
+        return Err(
+            "one of its picked points is not a point of its sketch; not supported yet".to_owned(),
+        );
+    }
+    let from =
+        |to: V3| [0, 1, 2].map(|i| to.get(i).zip(reference.get(i)).map_or(0.0, |(a, b)| a - b));
+    let mut seed_point = None;
+    let mut places: Vec<(String, V3)> = Vec::new();
+    for (id, at) in locations {
+        let delta = from(sketch.world(at));
+        let near = |other: V3| {
+            let gap = [0, 1, 2].map(|i| delta.get(i).zip(other.get(i)).map_or(0.0, |(a, b)| a - b));
+            dot(gap, gap).sqrt() <= SAME_PLACE
+        };
+        if !delta.iter().all(|c| c.is_finite()) {
+            return Err("one of its picked points has no position; not supported yet".to_owned());
+        }
+        if near([0.0; 3]) {
+            seed_point.get_or_insert(id);
+        } else if !places.iter().any(|(_, other)| near(*other)) {
+            places.push((id, delta));
+        }
+        if places.len() > MAX_POINTS {
+            return Err(format!(
+                "patterns at more than {MAX_POINTS} picked points are not supported yet"
+            ));
+        }
+    }
+    if places.is_empty() {
+        return Err(
+            "it adds no instance: every picked point is where the seed already is".to_owned(),
+        );
+    }
+    let away = from(sketch.origin).map(|c| -c);
+    let sketch_id = sketch.feature;
+    let start = match seed_point {
+        Some(id) => Some(Start::Point(id)),
+        // Off the sketch plane there is no line of the sketch to follow.
+        None if dot(away, sketch.normal).abs() > SAME_PLACE => None,
+        None => Some(Start::At([
+            dot(away, sketch.x_dir),
+            dot(away, sketch.y_dir),
+        ])),
+    };
+    let base = name(feature).map_or_else(|| "Pattern".to_owned(), str::to_owned);
+    let layouts = match start {
+        Some(start) => follow_points(sketch_id, &start, &places, &base, ctx, preceding)?,
+        None => places
+            .iter()
+            .map(|(_, delta)| {
+                let dir =
+                    unit(*delta).ok_or("one of its picked points is too close to the seed")?;
+                Ok(json!({"type": "rectangular", "dir1": dir, "count1": "2",
+                    "spacing1": format!("{} mm", dot(*delta, *delta).sqrt())}))
+            })
+            .collect::<Result<Vec<_>, String>>()?,
+    };
+    let mut mapped: Vec<Value> = Vec::with_capacity(layouts.len());
+    let mut names = Vec::with_capacity(layouts.len());
+    let last = layouts.len();
+    for (index, layout) in (1..).zip(layouts) {
+        let mut out = json!({"id": ctx.id(), "type": "pattern", "suppressed": false,
+            "name": if index == last { base.clone() } else { format!("{base} point {index}") },
+            "features": features, "pattern": layout});
+        let unique = ctx.unique_name(&out, preceding.iter().chain(mapped.iter()));
+        if let Some(fields) = out.as_object_mut() {
+            fields.insert("name".to_owned(), json!(unique));
+            if !bodies.is_empty() {
+                fields.insert("bodies".to_owned(), json!(bodies));
+            }
+        }
+        names.push(unique);
+        mapped.push(out);
+    }
+    let out = mapped.pop().ok_or("it adds no instance")?;
+    if let Some(id) = feature.get("id").and_then(Value::as_str) {
+        ctx.pattern_features.insert(id.to_owned(), names);
+    }
+    preceding.extend(mapped);
+    ctx.builds = true;
+    ctx.pattern_replay_required = true;
+    Ok(out)
+}
+
+/// Where the lines to the picked points start.
+enum Start {
+    /// At the sketch point of this id, which the seed's reference lies on.
+    Point(String),
+    /// At these coordinates of the sketch, where it has no point.
+    At([f64; 2]),
+}
+
+/// Adds a construction line from `start` to each of `places` to their sketch, each measured by
+/// a driven dimension, and returns the layout that follows each line.
+fn follow_points(
+    sketch_id: u64,
+    start: &Start,
+    places: &[(String, V3)],
+    base: &str,
+    ctx: &Context,
+    preceding: &mut [Value],
+) -> Result<Vec<Value>, String> {
+    let mut taken: std::collections::BTreeSet<String> = ctx.params.values().cloned().collect();
+    taken.extend(measured_names(preceding));
+    let sketch = preceding
+        .iter_mut()
+        .find(|row| row.get("id").and_then(Value::as_u64) == Some(sketch_id))
+        .and_then(|row| row.get_mut("sketch"))
+        .ok_or("its sketch is not an earlier mapped sketch")?;
+    let rows = |key: &str| {
+        sketch
+            .get(key)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let (mut points, mut curves, mut constraints) =
+        (rows("points"), rows("curves"), rows("constraints"));
+    let mut next = [("p", &points), ("l", &curves), ("k", &constraints)].map(|(prefix, rows)| {
+        let counted = sketch
+            .pointer(&format!("/counters/{prefix}"))
+            .and_then(Value::as_u64);
+        rows.iter()
+            .filter_map(|row| {
+                let id = row.get("id")?.as_str()?;
+                id.strip_prefix(prefix)?.parse::<u64>().ok()
+            })
+            .chain(counted)
+            .max()
+            .unwrap_or(0)
+    });
+    let mut fresh = |kind: usize, prefix: &str| {
+        let n = next.get_mut(kind).map_or(0, |n| {
+            *n = n.saturating_add(1);
+            *n
+        });
+        format!("{prefix}{n}")
+    };
+    let index = |points: &[Value], id: &str| {
+        points
+            .iter()
+            .position(|point| point.get("id").and_then(Value::as_str) == Some(id))
+            .ok_or("its sketch does not carry one of its picked points")
+    };
+    let a = match start {
+        Start::Point(id) => index(&points, id)?,
+        Start::At(at) => {
+            points.push(json!({"id": fresh(0, "p"), "pos": at, "fixed": true}));
+            points.len().saturating_sub(1)
+        }
+    };
+    let mut layouts = Vec::with_capacity(places.len());
+    for (id, delta) in places {
+        let b = index(&points, id)?;
+        let line = fresh(1, "l");
+        let reach = super::params::usable_name(&format!("{base}_reach"), &taken);
+        taken.insert(reach.clone());
+        constraints.push(
+            json!({"id": fresh(2, "k"), "type": "length", "l": curves.len(),
+            "value": dot(*delta, *delta).sqrt(), "driven": true, "driven_param": reach}),
+        );
+        curves.push(json!({"id": line, "type": "line", "a": a, "b": b, "construction": true}));
+        layouts.push(
+            json!({"type": "path", "path_sketch": sketch_id, "path": [line],
+            "count": "2", "spacing": reach}),
+        );
+    }
+    let fields = sketch
+        .as_object_mut()
+        .ok_or("its sketch is not an earlier mapped sketch")?;
+    if let Some(counters) = fields.get_mut("counters").and_then(Value::as_object_mut) {
+        for (prefix, n) in ["p", "l", "k"].into_iter().zip(next) {
+            if counters.contains_key(prefix) {
+                counters.insert(prefix.to_owned(), json!(n));
+            }
+        }
+    }
+    fields.insert("points".to_owned(), Value::Array(points));
+    fields.insert("curves".to_owned(), Value::Array(curves));
+    fields.insert("constraints".to_owned(), Value::Array(constraints));
+    Ok(layouts)
+}
+
+/// The names the driven dimensions of `features`' sketches publish their lengths under.
+pub(super) fn measured_names(features: &[Value]) -> Vec<String> {
+    features
+        .iter()
+        .filter_map(|feature| feature.pointer("/sketch/constraints"))
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(|constraint| constraint.get("driven_param"))
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
 }
 
 fn require_chain_version(ctx: &Context) -> Result<(), String> {
@@ -784,6 +1027,222 @@ mod tests {
         }
     }
 
+    /// A sketch turned about Y (its x axis is (0.8, 0, 0.6)) and 20 mm up, holding `points` and
+    /// a line `edge` between its first two, as the context knows it and as the history holds it.
+    fn picked_sketch(points: &[[f64; 2]]) -> (super::super::sketch::Mapped, Value) {
+        use super::super::sketch::{Curve, Mapped};
+        let ids = || (1..=points.len()).map(|n| format!("p{n}"));
+        let mut shapes: std::collections::BTreeMap<String, Shape> = (1..=points.len())
+            .map(|n| (format!("point{n}"), Shape::Point(n)))
+            .collect();
+        shapes.insert(
+            "edge".to_owned(),
+            Shape::Curve(Curve {
+                pieces: Vec::new(),
+                index: 0,
+                id: "l1".to_owned(),
+                kind: "line",
+                start: Some(1),
+                end: Some(2),
+                center: None,
+            }),
+        );
+        let origin = || std::iter::once(("origin".to_owned(), [0.0, 0.0]));
+        let mapped = Mapped {
+            feature: 7,
+            normal: [-0.6, 0.0, 0.8],
+            origin: [0.0, 0.0, 20.0],
+            x_dir: [0.8, 0.0, 0.6],
+            y_dir: [0.0, 1.0, 0.0],
+            points: origin().chain(ids().zip(points.iter().copied())).collect(),
+            point_displacement: 0.0,
+            shapes,
+        };
+        let rows: Vec<Value> = mapped
+            .points
+            .iter()
+            .map(|(id, at)| json!({"id": id, "pos": at, "fixed": id == "origin"}))
+            .collect();
+        let feature = json!({"id": 7, "name": "Places", "type": "sketch", "sketch": {
+            "points": rows, "constraints": [],
+            "curves": [{"id": "l1", "type": "line", "a": 1, "b": 2, "construction": false}]}});
+        (mapped, feature)
+    }
+
+    fn picking(entities: &[&str], reference: [f64; 3]) -> Value {
+        json!({"kind": "points", "profile_filter": "all",
+            "reference": {"x": reference[0], "y": reference[1], "z": reference[2]},
+            "profile": {"kind": "sketch_entities",
+                "value": {"sketch": "places", "entities": entities}}})
+    }
+
+    /// The features a pattern of `Block` laid out by `pattern` becomes, and its sketch after.
+    fn at_picked(points: &[[f64; 2]], pattern: &Value) -> Result<(Vec<Value>, Value), String> {
+        let model = json!({});
+        let mut ctx = Context::testing(&model);
+        ctx.next_id = 20;
+        ctx.feature_names
+            .insert("block".to_owned(), "Block".to_owned());
+        let (mapped, feature) = picked_sketch(points);
+        ctx.sketches.insert("places".to_owned(), mapped);
+        let mut preceding = vec![feature.clone()];
+        let made = map(
+            &json!({"id": "copies", "name": "Copies"}),
+            &json!({"seeds": [{"kind": "feature", "value": "block"}], "pattern": pattern}),
+            &mut ctx,
+            &mut preceding,
+        );
+        let last = match made {
+            Ok(last) => last,
+            Err(reason) => {
+                assert_eq!(preceding, vec![feature], "a refusal changes nothing");
+                return Err(reason);
+            }
+        };
+        let sketch = preceding.remove(0);
+        preceding.push(last);
+        Ok((preceding, sketch["sketch"].clone()))
+    }
+
+    const FOUR: [[f64; 2]; 4] = [[5.0, 5.0], [90.0, 0.0], [90.0, 70.0], [-20.0, 80.0]];
+    /// The first of `FOUR` in model space.
+    const FIRST: [f64; 3] = [4.0, 5.0, 23.0];
+
+    #[test]
+    fn two_points_follow_one_measured_line_of_their_sketch() {
+        let pattern = picking(&["point1", "point2"], FIRST);
+        let (made, sketch) = at_picked(&FOUR[..2], &pattern).unwrap();
+        assert_eq!(made.len(), 1, "the place on the seed is the seed");
+        assert_eq!(made[0]["name"], "Copies");
+        assert_eq!(made[0]["features"], json!(["Block"]));
+        assert_eq!(
+            made[0]["pattern"],
+            json!({"type": "path", "path_sketch": 7, "path": ["l2"], "count": "2",
+                "spacing": "Copies_reach"})
+        );
+        assert_eq!(
+            sketch["curves"][1],
+            json!({"id": "l2", "type": "line", "a": 1, "b": 2, "construction": true})
+        );
+        let measure = &sketch["constraints"][0];
+        assert_eq!(measure["driven_param"], "Copies_reach");
+        assert_eq!(
+            (&measure["driven"], &measure["l"]),
+            (&json!(true), &json!(1))
+        );
+        let length = measure["value"].as_f64().unwrap();
+        assert!((length - 85.0_f64.hypot(5.0)).abs() < 1e-9, "{length}");
+        assert_eq!(
+            sketch["points"].as_array().unwrap().len(),
+            3,
+            "no point is added"
+        );
+    }
+
+    #[test]
+    fn four_points_make_a_copy_each_apart_from_the_one_on_the_seed() {
+        let picks = ["point1", "point2", "point3", "point4"];
+        let (made, sketch) = at_picked(&FOUR, &picking(&picks, FIRST)).unwrap();
+        let names: Vec<_> = made.iter().map(|row| row["name"].clone()).collect();
+        assert_eq!(names, ["Copies point 1", "Copies point 2", "Copies"]);
+        let spacings: Vec<_> = made
+            .iter()
+            .map(|row| row["pattern"]["spacing"].clone())
+            .collect();
+        assert_eq!(
+            spacings,
+            ["Copies_reach", "Copies_reach_2", "Copies_reach_3"]
+        );
+        let ends: Vec<_> = sketch["curves"].as_array().unwrap()[1..]
+            .iter()
+            .map(|line| (line["a"].clone(), line["b"].clone()))
+            .collect();
+        assert_eq!(ends, [2, 3, 4].map(|end| (json!(1), json!(end))));
+    }
+
+    #[test]
+    fn a_reference_off_every_point_starts_the_lines_at_a_fixed_point() {
+        // (-15, 0) in the sketch.
+        let pattern = picking(&["point1", "point2"], [-12.0, 0.0, 11.0]);
+        let (made, sketch) = at_picked(&FOUR[..2], &pattern).unwrap();
+        assert_eq!(made.len(), 2, "the seed stays and every point gets a copy");
+        let start = &sketch["points"][3];
+        assert_eq!(
+            (&start["id"], &start["fixed"]),
+            (&json!("p3"), &json!(true))
+        );
+        assert!((start["pos"][0].as_f64().unwrap() + 15.0).abs() < 1e-9);
+        assert!(start["pos"][1].as_f64().unwrap().abs() < 1e-9);
+        assert!(sketch["curves"].as_array().unwrap()[1..]
+            .iter()
+            .all(|line| line["a"] == 3));
+    }
+
+    #[test]
+    fn a_reference_off_the_sketch_plane_keeps_fixed_offsets() {
+        let pattern = picking(&["point1"], [4.0, 5.0, 20.0]);
+        let (made, sketch) = at_picked(&FOUR[..1], &pattern).unwrap();
+        assert_eq!(
+            made[0]["pattern"],
+            json!({"type": "rectangular", "dir1": [0.0, 0.0, 1.0], "count1": "2",
+                "spacing1": "3 mm"})
+        );
+        assert_eq!(sketch["constraints"], json!([]));
+    }
+
+    #[test]
+    fn places_that_coincide_count_once() {
+        let points = [[5.0, 5.0], [90.0, 0.0], [90.0, 0.0]];
+        let pattern = picking(&["point1", "point2", "point3"], FIRST);
+        assert_eq!(at_picked(&points, &pattern).unwrap().0.len(), 1);
+    }
+
+    #[test]
+    fn point_patterns_that_cannot_be_placed_say_why() {
+        let mut unplaced = picking(&["point1", "point2"], FIRST);
+        unplaced["reference"] = Value::Null;
+        for (pattern, reason) in [
+            (unplaced, "no stated position"),
+            (
+                picking(&["point1", "edge"], FIRST),
+                "not a point of its sketch",
+            ),
+            (
+                picking(&["point1", "absent"], FIRST),
+                "are not in its sketch",
+            ),
+            (picking(&["point1"], FIRST), "adds no instance"),
+        ] {
+            let refused = at_picked(&FOUR, &pattern).unwrap_err();
+            assert!(refused.contains(reason), "{reason}: {refused}");
+            assert!(!refused.contains("hole"), "{refused}");
+        }
+        let many: Vec<[f64; 2]> = (0..300).map(|n| [f64::from(n), 0.0]).collect();
+        let ids: Vec<String> = (1..=many.len()).map(|n| format!("point{n}")).collect();
+        let picks: Vec<&str> = ids.iter().map(String::as_str).collect();
+        assert!(at_picked(&many, &picking(&picks, FIRST))
+            .unwrap_err()
+            .contains("more than 256 picked points"));
+
+        let model = json!({});
+        let mut ctx = Context::testing(&model);
+        ctx.target_version = crate::SolidCraftVersion::V0_54_0;
+        ctx.feature_names
+            .insert("block".to_owned(), "Block".to_owned());
+        let refused = map(
+            &json!({"id": "copies"}),
+            &json!({"seeds": [{"kind": "feature", "value": "block"}],
+                "pattern": picking(&["point1"], FIRST)}),
+            &mut ctx,
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert!(
+            refused.contains("need SolidCraft 0.69 or newer"),
+            "{refused}"
+        );
+    }
+
     #[test]
     fn a_pattern_of_a_split_extrude_repeats_both_halves() {
         let wire = Value::Null;
@@ -926,6 +1385,28 @@ mod tests {
         assert!(layout(Some(&circular(TAU / 4.0, 0))).is_err());
         assert!(layout(Some(&json!({"kind": "linear", "spacing": 1.0, "count": 2, "omitted_instances": [], "symmetric": false}))).is_err());
     }
+    #[test]
+    fn a_whole_turn_keeps_every_instance_and_a_first_to_last_turn_repeats_the_seed() {
+        let axis = json!({"x": 0.0, "y": 0.0, "z": 1.0});
+        let origin = json!({"x": 0.0, "y": 0.0, "z": 0.0});
+        // Six instances spread over the whole turn are 60 degrees apart.
+        let spread = json!({"kind": "circular", "axis_origin": origin, "axis_dir": axis,
+            "angle": TAU, "count": 6});
+        assert!(!repeated_endpoint(Some(&spread)));
+        let mapped = layout(Some(&spread)).unwrap();
+        assert_eq!(mapped["count"], "6");
+        assert_eq!(mapped["angle"], "360 deg");
+        // Six from the first to the last over a turn are 72 degrees apart, and the sixth is
+        // on the seed. A source that means the spread above must not state this.
+        let angles: Vec<f64> = (0..6_u32).map(|i| TAU / 5.0 * f64::from(i)).collect();
+        let ends = json!({"kind": "circular_angles", "axis_origin": origin, "axis_dir": axis,
+            "angles": angles});
+        assert!(repeated_endpoint(Some(&ends)));
+        let mapped = layout(Some(&ends)).unwrap();
+        assert_eq!(mapped["count"], "5");
+        assert_eq!(mapped["angle"], "360 deg");
+    }
+
     #[test]
     fn patterns_cadmpeg_does_not_decode_say_so() {
         let model = json!({});

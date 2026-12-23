@@ -340,13 +340,18 @@ mod splines {
     }
     #[test]
     fn a_hull_over_an_extension_is_split_until_the_spline_is_proven_clear() {
-        // The middle pole is above the second chain; the curve itself stops below it.
+        // The middle pole is above the last line and its extension; the curve stops below them.
         let curved = spline(&[[-3.0, 0.0], [0.0, 2.0], [3.0, 0.0]]);
+        let turned = |height: f64| {
+            [
+                curved.clone(),
+                line([3.0, 0.0], [3.0, height], 1).row,
+                line([3.0, height], [0.2, height], 2).row,
+            ]
+        };
         for side in ["left", "right"] {
-            let over = line([-0.2, 1.5], [0.2, 1.5], 1).row;
-            assert!(enclose(&[curved.clone(), over], BOX, Some(side)).is_ok());
-            let through = line([-0.2, 0.5], [0.2, 0.5], 1).row;
-            assert!(enclose(&[curved.clone(), through], BOX, Some(side))
+            assert!(enclose(&turned(1.5), BOX, Some(side)).is_ok());
+            assert!(enclose(&turned(0.5), BOX, Some(side))
                 .unwrap_err()
                 .contains("spline cannot be proven clear"));
         }
@@ -430,6 +435,6 @@ mod refusals {
         ];
         assert!(enclose(&chains, bounds, Some("left"))
             .unwrap_err()
-            .contains("more chains"));
+            .contains("several separate chains"));
     }
 }

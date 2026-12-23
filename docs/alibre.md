@@ -9,11 +9,11 @@ part's ACIS binary body in `SAB_DATA` and is written as geometry in the output d
 geometry. cadmpeg attempts to read and project that model into its design layer;
 it reports a history-stream loss when the model cannot be read or projected.
 Where cadmpeg projects it, Dutchman writes the features it can map as editable history:
-the origin point, axes, and principal planes and extrusions, including one whose depth is
-driven by a parameter (the parameter's name is kept on the feature as a source property).
-The history stops at the first feature it can't map, and the rest of the part comes across
-as geometry, with a loss for each feature that stopped it. When no history rows are written
-because the model can't be read at all, the report names this output loss as
+the origin point, axes, and principal planes, extrusions, and revolves, including an extrusion
+whose depth is driven by a parameter (the parameter's name is kept on the feature as a source
+property). The history stops at the first feature it can't map, and the rest of the part comes
+across as geometry, with a loss for each feature that stopped it. When no history rows are
+written because the model can't be read at all, the report names this output loss as
 `alibre/history.not-supported`; it is not reported when rows are written. Keep the original Alibre file for history edits; the
 converted geometry can be edited in SolidCraft.
 
@@ -31,8 +31,9 @@ and its configurations as design configurations.
 
 A component file that is not beside the assembly is not read. The component stays placed
 as an empty reference, and the report names it with
-`alibre/assembly.member-unavailable` and the reason. The parts' own sketches and
-extrusions are written as editable history where they map, as for a part.
+`alibre/assembly.member-unavailable` and the reason. The parts' own feature history follows the
+same rules as a part's: Dutchman writes the features it can map. When no feature model can be
+read at all, the report names it with `alibre/history.not-supported`.
 A diagnostic bundle for an assembly includes the component files beside it.
 
 Whole, hole-free profile boundaries use the existing sketch profile nesting proof,

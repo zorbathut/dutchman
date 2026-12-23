@@ -1025,93 +1025,24 @@ pub(crate) fn prepare_history(
         own = DesignStates::new(part, source_losses, false);
         &own
     };
-    let losses = own_losses(&part.name, source_losses);
-    let linked = writer.try_linked_copies(part, step, progress, stored, &losses)?;
-    let mut confirmed = false;
-    let (mut mapping, mut part_report) = if let crate::linked_copy::Trial::Confirmed(trial) = linked
-    {
-        confirmed = true;
-        *trial
-    } else {
-        let mut part_report = Report::default();
-        let mut mapping = history::map_with_source_profile_check(
-            part,
-            &mut part_report,
-            writer.resolved_version(),
-            writer.sketches,
-            &mut crate::Measuring {
-                writer,
-                model: part,
-                step,
-                progress,
-                stored,
-                search: None,
-            },
-            progress,
-            &losses,
-            linked.refusal(),
-        );
-        if let Ok(history) = &mut mapping.result {
-            if let Err(why) = history::base::restate(history, part) {
-                mapping.result = Err(why);
-            }
-        }
-        writer.prove_blends(part, &mut mapping, step, progress)?;
-        (mapping, part_report)
-    };
-    let mut checked = if confirmed {
-        Some(verify::Outcome::Matches)
-    } else if let Ok(history) = &mut mapping.result {
-        if history.stop.is_some() {
-            None
-        } else {
-            let written = writer.history_design(part, history, step, Live::History, false)?;
-            Some(writer.check_replay(part, history, step, &written, progress, &mut part_report)?)
-        }
-    } else {
-        None
-    };
-    if checked.is_none() || matches!(&checked, Some(verify::Outcome::Differs(_))) {
-        if let Some((confirmed, notes)) = writer.confirm_historical_profile(
-            part,
-            step,
-            progress,
-            &own_losses(&part.name, source_losses),
-        ) {
-            mapping = confirmed;
-            part_report = notes;
-            checked = Some(verify::Outcome::Matches);
-        }
-    }
-    if writer.stop_unverified_holes(part, &mut mapping, checked.as_ref(), stored, step) {
-        checked = None;
-    }
-    writer.measure_states(&mut mapping, checked.as_ref(), stored, part);
     // The check of the kept steps and the import check share an evaluation of the same bytes.
     let evaluator = writer.final_evaluator();
-    let partial_check = if let Some(verify::Outcome::Differs(why)) = &checked {
-        Some(writer.partial(
-            part,
-            &mut mapping,
-            step,
-            Some(format!("replay differs ({why})")),
-            &mut part_report,
-            progress,
-            evaluator.as_ref(),
-        )?)
-    } else if mapping.result.as_ref().is_ok_and(|h| h.stop.is_some()) {
-        Some(writer.partial(
-            part,
-            &mut mapping,
-            step,
-            None,
-            &mut part_report,
-            progress,
-            evaluator.as_ref(),
-        )?)
-    } else {
-        None
-    };
+    let crate::BuiltHistory {
+        mut mapping,
+        notes: mut part_report,
+        checks,
+        checked,
+        partial: partial_check,
+    } = writer.build_history(
+        part,
+        step,
+        stored,
+        &own_losses(&part.name, source_losses),
+        true,
+        progress,
+        evaluator.as_ref(),
+    )?;
+    part_report.append(checks);
 
     part_report.append(std::mem::take(&mut mapping.notes));
     crate::note_circle_lofts(part, &mapping, checked.as_ref(), &mut part_report);

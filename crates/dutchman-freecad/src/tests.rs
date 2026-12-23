@@ -221,7 +221,8 @@ fn a_tapered_helix_is_left_out_and_named() {
         .unwrap()
         .features
         .iter()
-        .find(|feature| feature.kind == "helical_sweep")
+        // Named by the source: a refused step may be listed as `native`, not by its operation.
+        .find(|feature| feature.name.as_deref() == Some("Solid"))
         .unwrap();
     assert_ne!(helix.status, FeatureStatus::Mapped);
     assert!(helix.reason.is_some());

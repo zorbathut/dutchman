@@ -25,6 +25,9 @@ const TURN: usize = 256;
 /// How far (mm) a face's plane may be from the extrude's end plane.
 const PLANE: f64 = crate::tolerances::CAP_PLANE_MM;
 
+/// How the reason starts when the end cap shows that another region was swept.
+pub(super) const MISMATCH: &str = "its profile region doesn't match the source";
+
 /// The sketch frame and the far end of the sweep, all in model space.
 #[derive(Clone, Copy)]
 pub(super) struct End {
@@ -53,8 +56,7 @@ pub(super) fn check(profile: Option<&Value>, ctx: &Context, end: &End) -> Result
             .max(crate::tolerances::CAP_AREA.1 * cap)
     {
         return Err(format!(
-            "its profile region doesn't match the source (swept {swept:.1} mm², the source \
-             {cap:.1} mm²)"
+            "{MISMATCH} (swept {swept:.1} mm², the source {cap:.1} mm²)"
         ));
     }
     Ok(true)

@@ -2,6 +2,7 @@
 import importlib.util
 import json
 from pathlib import Path
+import re
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -94,6 +95,29 @@ class MainSignalTests(unittest.TestCase):
         # A main push that does not touch the image's inputs skips the image build.
         self.assertEqual(self.report(docker="skipped"), [])
         self.assertEqual(len(self.report(docker="failure")), 1)
+
+    def workflow_needs(self, job):
+        text = (ROOT / ".github/workflows/ci.yml").read_text()
+        block = re.search(rf"(?ms)^  {job}:$(.+?)(?=^  [a-z][a-z-]*:$|\Z)", text)[1]
+        return {name.strip() for name in re.search(r"(?m)^    needs: \[(.+)\]$", block)[1].split(",")}
+
+    def test_watches_every_job_that_can_turn_main_red(self):
+        # These two never run on a push to main.
+        self.assertEqual(self.workflow_needs("ci-result") - self.workflow_needs("main-ci-signal"),
+                         {"pin-corpus", "release-build"})
+
+    def test_a_failed_plugin_build_is_reported_and_a_skipped_one_is_not(self):
+        for result, reported in (("failure", True), ("cancelled", True), ("skipped", False)):
+            calls = []
+            def api(path, payload=None, paginate=False):
+                calls.append(payload)
+                return [] if paginate else {}
+            signal.update({"test": {"result": "success"}, "plugin-host": {"result": result}},
+                          "owner/repo", "abc", "100", request=api)
+            sent = [payload for payload in calls if payload is not None]
+            self.assertEqual(bool(sent), reported, result)
+            if reported:
+                self.assertIn("Failing checks: plugin-host", sent[0]["body"])
 
     def test_successful_arm_retry_is_green(self):
         for arm_result in ("failure", "cancelled"):

@@ -175,7 +175,14 @@ pub(super) fn project(
     };
     match kind(positions) {
         Some("points") => {
-            let carrier = points(payload(positions), feature, plan, sketches, &mut row)?;
+            let carrier = points(
+                payload(positions),
+                feature,
+                plan,
+                sketches,
+                &mut row,
+                "a hole placed without resolved points is not mapped yet",
+            )?;
             dependencies.push(carrier);
             if let Some(direction) = direction {
                 row.insert("direction".to_owned(), xyz(direction));
@@ -678,14 +685,16 @@ fn into_start_face(face: &Value, feature: &str, plan: &Plan) -> Result<[f64; 3],
         .ok_or_else(|| UNPROVEN.to_owned())
 }
 
-/// The sketch locations of picked points: a whole sketch, or entities of one sketch. Returns
-/// the feature row that carries the sketch.
-fn points(
+/// The sketch locations of picked points: a whole sketch, or entities of one sketch, written to
+/// `row` as its `profile` and `profile_filter`. Returns the feature row that carries the sketch.
+/// `unresolved` is the reason for a pick that names no sketch geometry.
+pub(super) fn points(
     positions: &Value,
     feature: &str,
     plan: &Plan,
     sketches: &Sketches<'_>,
     row: &mut Map<String, Value>,
+    unresolved: &str,
 ) -> Result<String, String> {
     let selection = positions.get("points").ok_or("it states no points")?;
     if selection.pointer("/at/kind").and_then(Value::as_str) != Some("input") {
@@ -716,6 +725,9 @@ fn points(
             ));
         }
         let target = pick.get("target").unwrap_or(&Value::Null);
+        if !matches!(kind(target), Some("sketch" | "sketch_entity")) {
+            return Err(unresolved.to_owned());
+        }
         let id = payload(target)
             .as_str()
             .ok_or("a point pick is malformed")?;
@@ -730,7 +742,7 @@ fn points(
                     .sketch_of(id)
                     .ok_or_else(|| format!("its point {id} is not an entity of a stated sketch"))?
             }
-            _ => return Err("a hole placed without resolved points is not mapped yet".to_owned()),
+            _ => return Err(unresolved.to_owned()),
         };
         if sketch.is_some_and(|first| first != owner) {
             return Err(

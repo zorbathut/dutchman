@@ -59,6 +59,12 @@ pub fn converts(format: Format) -> &'static str {
         Format::SolidEdgeAssembly => {
             "placed parts and sub-assemblies, read from their files beside the assembly or in the project; assembly relationships aren't supported yet, so no joints are written"
         }
+        Format::EdrawingsPart => {
+            "flat-faceted solids rebuilt from the display mesh; no exact curved surfaces, no feature history"
+        }
+        Format::EdrawingsAssembly => {
+            "flat-faceted solids rebuilt from the display mesh, with part placements and names from the one file; no exact curved surfaces, no feature history"
+        }
         _ => "geometry through STEP; solids and surfaces SolidCraft can import",
     }
 }

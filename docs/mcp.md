@@ -76,6 +76,14 @@ source-confirmed inference in that case; otherwise it preserves the final shape
 and reference sketches instead of rebuilding extra regions. A later fillet may
 therefore be reported behind the earlier unresolved profile.
 
+An extrude or cut that names only its sketch, when that sketch has several separate profiles, is
+first written with all of them. When SolidCraft's check rejects that, Dutchman rebuilds the step
+with each profile alone (with its holes) and with all but one, in at most 32 trials. It compares
+each with the exact bodies the source stores right after the step, or with the final shape when no
+later step changes the geometry. Exactly one matching solid keeps the step editable, and the note
+`history/sketch-profiles-measured` names the sketch and how many profiles were taken. No match,
+several, an unmeasured trial, or nothing to compare with keeps the refusal.
+
 A trimmed profile region, including a revolve's, is selected by a point inside its boundary. A
 region whose boundary is pinched where a hole touches it from inside, such as a circle tangent to a
 side of the square it lies in, is selected the same way when the target is SolidCraft 0.54 or
@@ -579,7 +587,7 @@ be carried through STEP. Compare the named part with the source design when revi
 `formats` lists all recognized formats, their status `words`,
 and what Dutchman converts. Inputs without geometry support or a codec in this build
 return a failure describing the reader's current capability. Creo and NX `.prt` inputs
-are distinguished by contents. CATIA, Creo, NX, Creo View, Alibre Design, Rhino, ACIS, and STEP use the geometry
+are distinguished by contents. CATIA, Creo, NX, Creo View, eDrawings, Alibre Design, Rhino, ACIS, and STEP use the geometry
 path. Each conversion report's `input` also carries `words`, `program`, and `extension`.
 Status words are `reads geometry`, `opens, no geometry yet`, `recognized, not read yet`,
 or `open it in SolidCraft directly` for IGES (`.igs`, `.iges`). IGES is recognized and
@@ -1179,7 +1187,7 @@ JSON, logs, the journal, the key, and the salt private. Do not attach design fil
 
 Sketch history uses the same conic and constraint mappings as the CLI. Bounded parabolas,
 hyperbolas, elliptical arcs up to one turn, and rational quadratic Béziers retain editable
-geometry. Periodic sketch B-splines retain their exact shape through endpoint knot insertion.
+geometry. Periodic and unclamped sketch B-splines retain their exact shape through endpoint knot insertion.
 Clamped uniform splines stay one spline; other spacing and repeated interior knots become
 chains of exact spline pieces with shared endpoints (up to 200 pieces). Unequal weights
 remain unsupported except for the rational quadratic Béziers above. Constraints that cannot

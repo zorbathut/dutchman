@@ -11,6 +11,7 @@ mod separate;
 #[path = "spline_cuts.rs"]
 mod spline_cuts;
 pub(super) use outlined::follow;
+pub(super) use separate::chains;
 use spline_cuts::{meet, Path, BUDGET};
 const EPS: f64 = 1e-7;
 /// Curves whose carriers overlap by no more than this touch in one point. The root of a
@@ -726,9 +727,13 @@ fn without_intervals(mut ring: Value) -> Value {
 
 fn whole_result(ring: Value, selected: &BTreeMap<String, Value>, hole: bool) -> Value {
     let mut result = without_intervals(ring);
+    // Several picked curves can resolve to one edge, so the resolved edges are counted.
+    let alone = match result.as_array().map(Vec::as_slice) {
+        Some([edge]) => text(edge, "entity").and_then(|id| selected.get(id)),
+        _ => None,
+    };
     let closed_hole = hole
-        && selected.len() == 1
-        && selected.values().next().is_some_and(|g| {
+        && alone.is_some_and(|g| {
             text(g, "kind") == Some("circle")
                 || (text(g, "kind") == Some("ellipse") && g.get("bounds").is_none())
         });
@@ -2039,6 +2044,12 @@ mod tests {
         assert_eq!(resolved[0]["interval"], json!([0., TAU]));
         let both = json!([edge("a", 0, 1), edge("b", 0, 1)]);
         assert_eq!(ring(&both, &curves).unwrap().as_array().unwrap().len(), 1);
+        // One circle is left, so as a hole it still runs against the outline.
+        let whole = json!([{"entity":"a"},{"entity":"b"}]);
+        assert_eq!(
+            whole_ring(&whole, &curves, true).unwrap(),
+            json!([{"entity":"a","reversed":true}])
+        );
     }
 
     #[test]

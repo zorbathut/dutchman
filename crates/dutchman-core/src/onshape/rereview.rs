@@ -649,7 +649,7 @@ fn ambiguous_topology_producers_remain_native_instead_of_selecting_the_previous_
 }
 
 #[test]
-fn repeated_feature_ids_refuse_ambiguous_consumers_and_keep_independent_records() {
+fn an_identical_repeated_feature_record_is_kept_once() {
     let bytes = bundle(
         vec![
             sketch("profile"),
@@ -673,7 +673,7 @@ fn repeated_feature_ids_refuse_ambiguous_consumers_and_keep_independent_records(
             .iter()
             .find(|feature| feature["id"] == super::id("feature", "round"))
             .unwrap()["definition"]["value"]["kind"],
-        "native",
+        "fillet",
         "decoded boundary: {}",
         decoded_boundary(&result)
     );
@@ -684,8 +684,8 @@ fn repeated_feature_ids_refuse_ambiguous_consumers_and_keep_independent_records(
             .unwrap()["definition"]["value"]["kind"],
         "extrude"
     );
-    // An identical repeated record is deduplicated, so subsequent ordinals move.
-    // This is not a contradictory second definition of the same producer.
+    // An identical repeated record is one feature, not a contradictory second definition of
+    // the producer, so the step that names it stays; the repeat is still reported.
     assert!(loss(&result, "onshape/record.malformed"));
     assert!(result.report().losses().iter().any(|loss| {
         loss.code.as_deref() == Some("onshape/record.malformed")

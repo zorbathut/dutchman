@@ -1,3 +1,4 @@
 ### History
 
-- Carry point-on-curve sketch coincidences projected from the design layer into editable history.
+- Keep sketch coincidences between two points, and between a point and a curve, when their
+  operands are resolved. See docs/guide.md for the refusals.

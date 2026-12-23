@@ -1,3 +1,5 @@
 ### History
-- Resolve native edge, face, and body picks against their feature's input state before projecting history.
-- Restore sketch-generated blend selections while retaining replay proofs and geometry verification.
+
+- Inventor edge, face, and body picks are found on the body as it was before their step, so
+  more blends on edges made from sketches are kept. Rebuilt shapes are still compared with the
+  original.

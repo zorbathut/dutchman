@@ -65,19 +65,27 @@ fn part(cuts: &[bool], state: bool) -> Model {
     let (mut sketches, mut entities) = (Vec::new(), Vec::new());
     for n in 1..=cuts.len() {
         let id = format!("test:design:sketch#{n}");
-        sketches.push(
-            json!({"id": id, "owner": feature_id(n), "name": format!("Sketch {n}"),
-            "plane": {"kind": "placed", "inputs": [], "after": [], "resolved_in": {},
-                "resolved": {"origin": xyz(0.0, 0.0, 0.0), "x_axis": xyz(1.0, 0.0, 0.0),
-                    "y_axis": xyz(0.0, 1.0, 0.0), "z_axis": xyz(0.0, 0.0, 1.0)}},
-            "solve": {"status": "current"}, "loops": [], "native_options": {},
-            "source_settings": {}}),
-        );
         let squares: &[f64] = if n == cuts.len() {
             &[0.0, 20.0]
         } else {
             &[0.0]
         };
+        let loops: Vec<_> = (0..squares.len())
+            .map(|square| {
+                let uses: Vec<_> = (0..4)
+                    .map(|k| json!({"entity": format!("test:design:sketch-entity#{n}{square}{k}")}))
+                    .collect();
+                json!({"kind": "boundary", "value": uses})
+            })
+            .collect();
+        sketches.push(
+            json!({"id": id, "owner": feature_id(n), "name": format!("Sketch {n}"),
+            "plane": {"kind": "placed", "inputs": [], "after": [], "resolved_in": {},
+                "resolved": {"origin": xyz(0.0, 0.0, 0.0), "x_axis": xyz(1.0, 0.0, 0.0),
+                    "y_axis": xyz(0.0, 1.0, 0.0), "z_axis": xyz(0.0, 0.0, 1.0)}},
+            "solve": {"status": "current"}, "loops": loops, "native_options": {},
+            "source_settings": {}}),
+        );
         for (square, x) in squares.iter().enumerate() {
             let corners = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
             for k in 0..4 {

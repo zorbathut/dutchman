@@ -853,7 +853,8 @@ fn a_bend_stored_as_one_change_with_its_plate_takes_the_plates_edges() {
         "target":{"kind":"native","value":{}},
         "native":{"codec":"inventor","value":{"kind":"integers","value":[1]}},
         "witness":{"point":point(2.0),"direction":{"x":1.0,"y":0.0,"z":0.0},
-            "endpoints":[point(0.0),point(4.0)],"curves":[]}}]}});
+            "endpoints":[point(0.0),point(4.0)],"curves":[]},
+        "resolved":[{"kind":"edge","value":"test:edge#joined"}]}]}});
     let plate = sheet(
         "attached_plate",
         json!({"profile":selection(json!({"kind":"sketch","value":sketch_id(1)})),
@@ -908,7 +909,7 @@ fn a_bend_stored_as_one_change_with_its_plate_takes_the_plates_edges() {
 
     // A plate that states another edge, one with a step between, and one whose own state does
     // not hold the edge prove nothing about the bend.
-    let reason = "its flange does not select whole named input edges";
+    let reason = "its selected flange edge does not belong to its input body";
     let mut other = plate.clone();
     other["kind"]["value"]["attachment"]["picks"]["value"][0]["native"]["value"]["value"] =
         json!([2]);
@@ -1045,6 +1046,50 @@ fn wall_inherits_only_one_preceding_rule_in_its_scope() {
         governing_sheet(&value, &feature_id(1), &plan, &Binder::new(&d)).unwrap(),
         value
     );
+}
+
+/// The SolidWorks reader keeps the step's own dimensions in its options map.
+#[test]
+fn unread_options_of_an_applied_rule_reach_the_steps_it_governs() {
+    let options = json!({"sldprt:D1":{"kind":"length","value":{"kind":"literal","value":3.0}}});
+    let mut application = sheet(
+        "apply_rule",
+        json!({"rule":{
+        "thickness":{"kind":"literal","value":2.0},
+        "bend_radius":{"kind":"literal","value":3.0},
+        "k_factor":{"kind":"literal","value":0.4}}}),
+    );
+    let mut d = design();
+    d["features"][0]["definition"]["operation"] =
+        json!({"kind":"sheet_metal","value":application.clone()});
+    let wall = sheet("wall", json!({}));
+    let unread = |d: &Value| {
+        governed(
+            &wall,
+            &feature_id(2),
+            &Plan::new(d).unwrap(),
+            &Binder::new(d),
+        )
+        .unwrap()
+        .1
+    };
+    assert!(!unread(&d));
+    application["native_options"] = options;
+    assert_eq!(
+        run(application.clone()).unwrap().0["value"]["unread_sheet_options"],
+        true
+    );
+    d["features"][0]["definition"]["operation"] = json!({"kind":"sheet_metal","value":application});
+    assert!(unread(&d));
+    d["features"][0]["component"] = json!("other");
+    assert!(governed(
+        &wall,
+        &feature_id(2),
+        &Plan::new(&d).unwrap(),
+        &Binder::new(&d)
+    )
+    .unwrap_err()
+    .contains("another component"));
 }
 
 #[test]
@@ -1426,7 +1471,9 @@ fn freecad_wall(edit: impl FnOnce(&mut Value)) -> Result<Value, String> {
     let literal = |value: f64| json!({"kind":"literal","value":value});
     let mut value = sheet(
         "flange",
-        json!({"edges":selection(json!({"kind":"edge","value":"test:geometry:edge#e"})),
+        json!({"edges":{"at":{"kind":"input"},"picks":{"kind":"named","value":[{
+            "target":{"kind":"native","value":{}},
+            "resolved":[{"kind":"edge","value":"test:geometry:edge#e"}]}]}},
         "height":{"kind":"distance","value":literal(20.0)},
         "angle":literal(1.5),"width":{"kind":"full"},
         "bend":{"radius":literal(1.0),"radius_side":"inside","relief":{

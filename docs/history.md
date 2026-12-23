@@ -93,11 +93,13 @@ subset is imported.
     drill points on plain drilled holes, and on counterbores and countersinks for SolidCraft
     0.22.1 and newer; a hole whose entry face the source merged into a larger coplanar face,
     when that face contains the hole's boundary and placements;
-    a hole that names only some of the bodies, on SolidCraft 0.69 or newer;
+    a hole that names only some of the bodies, on SolidCraft 0.69 or newer (an older target
+    keeps the final shape from that step on, and the report names the release); and a hole the
+    source drills through every body of the part;
   - sweeps, lofts, and coils; a coil of hollow round section that makes a new body becomes two
     features, the outer coil and a cut along its center line, on SolidCraft 0.60 or newer;
-  - linear, circular, and path patterns of features or bodies, body mirrors, and body
-    booleans;
+  - linear, circular, and path patterns of features or bodies, patterns at picked sketch
+    points, body mirrors, and body booleans;
   - sheet-metal base flanges, edge flanges, and square attached plates with their bends;
   - delete face, for faces cadmpeg resolves in the feature's own input topology: planar faces and
     cylindrical faces, each written as a point inside the face, with the heal setting kept. A
@@ -561,9 +563,13 @@ curvature-continuous and weighted fillets that stop the history carry the Degrad
 
 Solid Edge stores every edge a round or chamfer takes. When SolidCraft refuses such a blend
 because its tangent chains reach past those edges, the blend is tried again with only its listed
-edges (`tangent_chain: false`, targets 0.69 or newer) and reported with the Degraded loss
+edges (`tangent_chain: false`, SolidCraft 0.69 or newer) and reported with the Degraded loss
 `history/blend-listed-edges`. This needs more than one edge, and does not apply to a
-variable-radius fillet.
+variable-radius fillet. The other blends of the same source step, one for each further body,
+take their listed edges only too. The replays that prove an earlier step, such as an outside cut
+or a cut to the next face, make the same retry. If the replay still differs after the retry and
+nothing names the step that differs, the history stops at the refused blend and keeps the steps
+before it.
 
 For targets 0.44 and newer, a sweep path can name connected topological edges from its
 own input state. Resolved edges are preserved only from one hidden earlier dependency
@@ -731,7 +737,7 @@ inside divide it), so it is written as the ring around them plus the disc of eac
 material, in regions SolidCraft knows.
 
 Some readers state the curves of a sketch and no profile loops. Where those curves are closed
-rings of lines, arcs and circles and one ring lies inside another, Dutchman states the rings, so
+rings of lines, arcs, and circles, and one ring lies inside another, Dutchman states the rings, so
 the rules above apply.
 
 A whole-sketch selection needs a curve that can bound a profile. When a sketch holds only
@@ -805,6 +811,17 @@ stop editable body-building history with a specific reason. This CADIR version h
 or extent fields, so Dutchman cannot recover those settings independently of the decoded
 spacing and locations.
 
+A pattern that puts one instance on each picked sketch point becomes one two-instance
+SolidCraft pattern per point, because SolidCraft has no pattern over points. Each follows a
+construction line that Dutchman adds to the points' own sketch, from the seed's reference point
+to the picked point, for as long as a driven dimension measures the line. Moving a point in
+that sketch moves its instance. Every instance keeps the seed's orientation, and a point where
+the seed already is adds none. When the reference point is not in the sketch's plane, the
+instances keep fixed distances instead and do not follow the sketch. These patterns need
+SolidCraft 0.69 or newer and take up to 256 points. A reference point without a stated position
+(the seed's centroid, for example), a pick that is not a point of its sketch, points of several
+sketches, and skipped instances stop the history there with a reason that names them.
+
 Sketches retain bounded parabolas and hyperbolas, elliptical arcs up to one turn,
 and rational quadratic Béziers as editable conics. Equal-weight rational splines become
 polynomial control splines. Unclamped non-periodic and periodic (closed) polynomial B-splines keep their exact shape
@@ -837,17 +854,28 @@ differ slightly in volume in SolidCraft, which matches points around a circle di
 [Inventor page](inventor.md).
 A loft of a thin wall between two open sections, such as a Solid Edge lofted flange, rebuilds as a
 loft between two closed section sketches that Dutchman writes just before it. Each sketch is the
-outline of the wall: the section's lines, their copies one thickness to the stated side, and
-rounded corners with the inside radius on the inner face and that radius plus the thickness on the
-outer face. The thickness and the inside radius are dimensions in each of the two sketches, so
-change both sketches to edit the wall; they don't follow later edits of the source's own sketches.
-Sections can have any number of corners up to 50 lines, but both need the same number, lie in
-parallel planes, and run in the same directions line by line. Other thin lofts keep the original
-geometry with the reason. The thickness is laid out in the section planes, so the rebuilt body must
-match the original; without that check the original stays visible. This needs SolidCraft 0.69 or
-newer.
-Selected multi-piece elliptical arcs, unbounded conics, other weighted splines,
-and text without solved outlines still prevent history replay.
+outline of the wall: the section's lines, their copies one thickness to the stated side, and rounded
+corners with the inside radius on the inner face and that radius plus the thickness on the outer
+face. The stated side is relative to the direction of the first line the section lists; the other
+lines may be stored in either direction. The wall joins the part's only body where the source
+doesn't say which body it joins; with more bodies it stays as final geometry. The thickness and the
+inside radius are dimensions in each of the two sketches, so change both sketches to edit the wall;
+they don't follow later edits of the source's own sketches. Sections can have any number of corners
+up to 50 lines, but both need the same number, lie in parallel planes, and run in the same
+directions line by line. Other thin lofts keep the original geometry with the reason. The thickness
+is laid out in the section planes, so the rebuilt body must match the original; without that check
+the original stays visible. This needs SolidCraft 0.69 or newer.
+Selected multi-piece elliptical arcs, unbounded conics, and other weighted splines still
+prevent history replay.
+Sketch text stays editable: SolidCraft sets the letters from the content, font, height,
+position, and angle the source states. A text that states no content, font, height, or position
+is left out of its sketch with a Degraded note that names the missing field, and a step that
+takes its letters is refused for the same reason. A step can take the letters when they are all
+its sketch draws. It is refused when it takes letters together with other curves, because the
+check against the original could miss missing letters, and when the letters would differ, as with
+width scaling or a medium weight. An extrude of a region picked beside a text uses a copy of the
+sketch without the text; other steps with such a pick are not supported yet. When the source
+draws the letters as curves, those curves are used in place of the text.
 Additional coordinate, intersection, tangency, curvature, symmetry, and repeated-dimension
 relations carry across. Static sketch patterns retain point and radius associations;
 driving count or span parameters are not supported yet. Constraints that cannot carry
@@ -939,6 +967,8 @@ to each side is one sweep from a copy of the profile at the far side; editing th
 sketch doesn't change the copy, and such a flange stays editable only when it rebuilds the
 original shape. When the file states no thickness side, or no side of the profile for it, the
 flange keeps the geometry and reports why; a source side code alone is not read.
+Before SolidCraft 0.69, a flange whose edge and bend position are both unread is not tried with its
+material outside the edge, and the refusal says so.
 A through-all cut can follow a contour flange when that flange made the only body so far.
 
 A contour flange attached to edges of a base sheet becomes one SolidCraft edge flange for each bend
@@ -1012,6 +1042,13 @@ sketches remain available; a successfully replayed body cannot stay merely becau
 its features run without errors. SolidCraft's numerical eval includes hidden bodies
 as well as the visible final shape.
 
+A replay that makes fewer bodies than the original keeps every step when each body it makes is
+one of the original's, no two the same one, and no step took a body away without the source
+saying so. A missing body means that some step is wrong, so none of the steps counts as
+confirmed. The part then shows the imported final shape, and the report says how many bodies
+only that shape holds. An original that opens as an open shell proves nothing against a replay:
+the steps stay as not checked, and the part shows the imported shape.
+
 Each kept step comes after what it uses. A sketch that a kept step uses for its profile, path,
 guide rail, loft section, hole points, or pattern path stays before that step; when it would come
 later, Dutchman moves it to right before the first step that uses it. Steps keep their names, and
@@ -1071,14 +1108,25 @@ history is written that way, inside the part's own component.
 
 Fusion profile picks on different line or circle carriers can share one complete stretch.
 When both ends and the path between them agree, reconstruction keeps one boundary edge,
-including a shared whole circle; separate hole boundaries remain separate. Picked lines or
-arcs on one line or circle that overlap only partly are divided where each other ends, and each
-stretch is used once when the result is one closed outline. A gap or more than one outline is
-refused by name, as are such picks on different carriers that state
+including a shared whole circle; separate hole boundaries remain separate. A hole picked as
+two coinciding circles is one circle and runs against its outline. Picked lines or arcs on one
+line or circle that overlap only partly are divided where each other ends, and each stretch is
+used once when the result is one closed outline. A gap or more than one outline is refused by
+name, as are such picks on different carriers that state
 opposite directions; a direction stated by only one of them is kept. Complementary arcs of one
 circle stay two edges. Identical whole ellipses give one edge, but ellipses that coincide where
 intersections are needed are refused. The existing native selection
 proof still applies; no tolerance or budget changes.
+
+An extrude or cut that names only its sketch, when that sketch has several separate profiles, is
+first written with all of them. When SolidCraft's check rejects that, Dutchman rebuilds the step
+with each profile alone (with its holes) and with all but one, in at most 32 trials. It compares
+each with the exact bodies the source stores right after the step, or with the final shape when no
+later step changes the geometry. Exactly one matching solid keeps the step editable, and the note
+`history/sketch-profiles-measured` names the sketch and how many profiles were taken. No match,
+several, an unmeasured trial, or nothing to compare with keeps the refusal. All such steps of one
+design, or of one part in an assembly, share two minutes from the first one measured; nothing new
+is started after that, and a step still unmeasured keeps the refusal.
 
 A trimmed profile region, including a revolve's, is selected by a point inside its boundary. A
 region whose boundary is pinched where a hole touches it from inside, such as a circle tangent to a
@@ -1459,6 +1507,11 @@ keeps the original geometry and the report names the release.
 
 Through-next profile bounds can use stored spline control points when the knot domain is resolved and every rational weight is positive. Projected curves and text without resolved bounded geometry remain unsupported. Existing profile enclosures and next-face proofs are preserved.
 
+The faces before an up-to-next extrude can include plain round walls: whole cylinders, and parts
+of one between two arcs and two straight edges, as on bores and rounded corners. A wall along
+the extrude never stops it. SolidCraft's check must find every stored face in the rebuilt body.
+Other curved faces stop the step, and the reason names the kind of face when the source states it.
+
 An extrusion along the axis of its selected terminal cylinder can retain an exact
 length when a unique body captured immediately after the step proves one new cap
 plane perpendicular to travel. That plane must also agree with a stored input
@@ -1468,10 +1521,10 @@ end. Missing, stale, or failed captures, multiple cap heights, and unclassified
 new curved or slanted faces remain unsupported.
 
 An extrusion that ends at a vertex becomes a fixed length, measured from the
-profile plane to the stored point, and the report says so. It is not rebuilt
-when the point lies on the profile plane or on the other side of it, when the
-limit names more than one point, or when the limit has an offset or a taper. An
-extrusion can run to the next face on one side or on both.
+profile plane, or from a stated offset start, to the stored point, and the report
+says so. It is not rebuilt when the point lies on that start or on the other side
+of it, when the limit names more than one point, or when the limit has an offset
+or a taper. An extrusion can run to the next face on one side or on both.
 
 An extrusion that ends at a plane made from other geometry or placement steps uses the
 plane's stored position. The report then carries the Info code
@@ -1514,6 +1567,12 @@ Dutchman replays the step a second time as SolidCraft's To Next. To Next refuses
 the next face covers only in part. It removes a part of what through all removes, so equal
 volumes are equal bodies. The cut is then written as To Next and keeps its link to the next face.
 This applies to a cut on one side only, over one sketch or several.
+
+A cut that removes what lies outside its profile can also end where the source's stored faces
+before it show. When one flat face comes first across the whole region and more of the body lies
+behind it, through all would cut too much. The cut then gets the distance to that face, and
+SolidCraft's check must find every stored face before the cut. The profile must be separate
+closed loops of lines, arcs, and circles.
 
 The history stops at the cut, with the reason, when nothing proves it: other material lies behind
 the first face, To Next can't be built there, or nothing can be compared. A join to the next face without a stored body before it is never written

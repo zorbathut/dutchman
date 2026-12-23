@@ -1,2 +1,3 @@
 ### History
-- Report unsupported typed thin extrusion profiles and curves by name when history projection refuses them.
+
+- A thin extrude with a profile or curve that isn't supported yet now says which one.

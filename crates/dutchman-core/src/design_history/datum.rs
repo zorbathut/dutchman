@@ -1014,7 +1014,10 @@ pub(super) mod tests {
             json!({"kind":"datum_point","value":{"positions":[
                 {"x":0.0,"y":0.0,"z":0.0},{"x":20.0,"y":0.0,"z":0.0}]}})
         );
-        wire["definition"]["operation"]["value"]["element"]["value"][1]["resolved"] = Value::Null;
+        wire["definition"]["operation"]["value"]["element"]["value"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("resolved");
         assert_eq!(
             project(&wire).unwrap_err(),
             "its datum point is not resolved"

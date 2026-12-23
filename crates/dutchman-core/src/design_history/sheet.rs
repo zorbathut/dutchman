@@ -34,10 +34,10 @@ pub(super) fn project(
     {
         return Err("Inventor corner seams aren't supported yet".into());
     }
-    let inherited = governing_sheet(sheet, feature, plan, binder)?;
-    let sheet = &inherited;
+    let (governed, inherited_unread) = governed(sheet, feature, plan, binder)?;
+    let sheet = &governed;
     let source_settings = unread_source_settings(sheet, plan);
-    if source_settings > 0 && !checked_construction(sheet) {
+    if source_settings > 0 && !defers_options(sheet) {
         return Err("sheet-metal source_settings are not supported yet; their construction has no established SolidCraft equivalent".into());
     }
     let mut row = if sheet.pointer("/kind/kind").and_then(Value::as_str) == Some("flange") {
@@ -56,7 +56,7 @@ pub(super) fn project(
         .and_then(Value::as_object_mut)
         .and_then(|fields| fields.get(READ_OPTIONS).cloned())
         .unwrap_or(Value::Null);
-    if unread_options(sheet, &read, plan) || source_settings > 0 {
+    if inherited_unread || unread_options(sheet, &read, plan) || source_settings > 0 {
         if let Some(fields) = row.get_mut("value").and_then(Value::as_object_mut) {
             fields.insert("unread_sheet_options".into(), json!(true));
             if source_settings > 0 {
@@ -153,6 +153,50 @@ pub(super) fn checked_attachment_options(sheet: &Value) -> Result<Value, String>
     Ok(checked)
 }
 
+/// `sheet` with the rule that governs it (`governing_sheet`), and whether applying that rule
+/// left options unread. The rule is copied as values, so what it left unread is found here.
+fn governed(
+    sheet: &Value,
+    feature: &str,
+    plan: &Plan,
+    binder: &Binder<'_>,
+) -> Result<(Value, bool), String> {
+    let governed = governing_sheet(sheet, feature, plan, binder)?;
+    if governed == *sheet {
+        return Ok((governed, false));
+    }
+    // `governing_sheet` passes at most one application before this step.
+    let mut unread = false;
+    for id in plan
+        .order
+        .scopes
+        .iter()
+        .find(|scope| scope.members.iter().any(|id| id == feature))
+        .into_iter()
+        .flat_map(|scope| scope.members.iter().take_while(|id| id.as_str() != feature))
+    {
+        let Some(record) = plan.features.get(id) else {
+            continue;
+        };
+        let Some(application) = record
+            .pointer("/definition/operation")
+            .filter(|operation| kind(operation) == Some("sheet_metal"))
+            .map(payload)
+            .filter(|sheet| {
+                sheet.pointer("/kind/kind").and_then(Value::as_str) == Some("apply_rule")
+            })
+        else {
+            continue;
+        };
+        if super::suppressed(record)? == Some(true) {
+            continue;
+        }
+        unread |= unread_options(application, &Value::Null, plan)
+            || unread_source_settings(application, plan) > 0;
+    }
+    Ok((governed, unread))
+}
+
 // A rule applies only within its own ordered scope. Multiple preceding applications
 // cannot be assigned to a body without an explicit rule reference.
 fn governing_sheet(
@@ -195,6 +239,9 @@ fn governing_sheet(
                     .and_then(Value::as_str)
                     == Some("apply_rule")
             {
+                if plan.owners.get(id) != plan.owners.get(feature) {
+                    return Err("a sheet-metal rule is applied in another component, and the file does not state whether it governs this step".into());
+                }
                 candidates.push((id, payload(operation)));
             }
         }
@@ -288,6 +335,14 @@ pub(super) const READ_OPTIONS: &str = "read_sheet_options";
 pub(super) fn is_read(read: &Value, key: &str) -> bool {
     read.as_array()
         .is_some_and(|read| read.iter().any(|used| used.as_str() == Some(key)))
+}
+
+/// Whether options that are not read can wait. A step that only applies a rule builds nothing
+/// itself: the SolidWorks reader keeps its own dimensions there, and they reach every step the
+/// rule governs.
+fn defers_options(sheet: &Value) -> bool {
+    checked_construction(sheet)
+        || sheet.pointer("/kind/kind").and_then(Value::as_str) == Some("apply_rule")
 }
 
 // Only constructions whose rebuilt geometry can be checked may defer option maps.
@@ -498,7 +553,7 @@ fn operation(
 ) -> Result<Value, String> {
     super::ops::refuse_stated(sheet, &["kind", "native_options", "source_settings"], &[])?;
     for key in ["native_options", "source_settings"] {
-        if checked_construction(sheet) && sheet.get(key).is_some_and(Value::is_object) {
+        if defers_options(sheet) && sheet.get(key).is_some_and(Value::is_object) {
             continue;
         }
         if sheet
@@ -1119,7 +1174,13 @@ fn historical_edges(picks: &[Value], feature: &str, plan: &Plan) -> Result<Value
         return Err("its selected flange edge does not belong to its input body".into());
     }
     for (pick, edge) in picks.iter().zip(&edges) {
-        if pick.get("target").and_then(kind) == Some("native")
+        // An Onshape pick without a stated identity was placed by its witness alone; its
+        // native id names no producing feature and can't be compared.
+        let witnessed_only = feature.starts_with("onshape:")
+            && pick.get("resolved").is_none()
+            && pick.pointer("/native/codec").and_then(Value::as_str) == Some("onshape");
+        if !witnessed_only
+            && pick.get("target").and_then(kind) == Some("native")
             && super::native_picks::resolve(pick, state, Some("edge"))
                 != Some(json!({"kind":"edge","value":edge}))
         {
@@ -1183,7 +1244,7 @@ fn sheet_edges(selection: &Value, feature: &str, plan: &Plan) -> Result<Value, S
 fn flange(sheet: &Value, feature: &str, plan: &Plan, binder: &Binder<'_>) -> Result<Value, String> {
     super::ops::refuse_stated(sheet, &["kind", "native_options", "source_settings"], &[])?;
     for key in ["native_options", "source_settings"] {
-        if checked_construction(sheet) && sheet.get(key).is_some_and(Value::is_object) {
+        if defers_options(sheet) && sheet.get(key).is_some_and(Value::is_object) {
             continue;
         }
         if sheet

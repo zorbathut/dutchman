@@ -16,9 +16,10 @@ fn lit(value: impl Into<Value>) -> Value {
 fn picks(bodies: &[&str]) -> Value {
     let picks: Vec<Value> = bodies
         .iter()
-        .map(|body| {
+        .zip(1..)
+        .map(|(body, name): (_, u32)| {
             json!({"target": {"kind": "native", "value": {}},
-                "native": {"codec": "test", "value": {"kind": "integers", "value": [1]}},
+                "native": {"codec": "test", "value": {"kind": "integers", "value": [name]}},
                 "resolved": [{"kind": "body", "value": body}]})
         })
         .collect();
@@ -187,7 +188,7 @@ fn a_body_the_input_does_not_hold_is_refused() {
         for named in [&[UNKNOWN][..], &[A, UNKNOWN]] {
             let reason = run(family, &operation, output("cut", picks(named)), &[A, B]).unwrap_err();
             assert!(
-                reason.contains("its body is not resolved in this feature's earlier input"),
+                reason.contains("names a body that this step's input does not hold"),
                 "{operation}: {reason}"
             );
         }
@@ -227,6 +228,13 @@ fn a_sheet_sweep_keeps_its_own_refusal() {
     let (family, _, sweep) = operations.first().unwrap();
     let mut sheet = output("cut", picks(&[A]));
     sheet["body"] = json!({"kind": "sheet"});
-    let reason = run(family, sweep, sheet, &[A]).unwrap_err();
-    assert!(reason.contains("sweep target"), "{reason}");
+    // The row keeps its list and no scope is read into it, so the writer refuses it: a surface
+    // sweep takes no targets.
+    let row = run(family, sweep, sheet, &[A]).unwrap();
+    assert_eq!(row["value"]["shape"]["kind"], "surface", "{row}");
+    assert_eq!(
+        row["value"]["targets"],
+        json!({"kind": "bodies", "value": [A]}),
+        "{row}"
+    );
 }

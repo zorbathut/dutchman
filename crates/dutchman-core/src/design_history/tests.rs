@@ -15,7 +15,7 @@ use super::{
 use crate::Report;
 
 /// Projects the design's history; the rows themselves are read back through the document view.
-fn project(ir: &mut CadIr, report: &mut Report) -> Option<Projected> {
+pub(crate) fn project(ir: &mut CadIr, report: &mut Report) -> Option<Projected> {
     super::project(ir, report).map(|(_, projected)| projected)
 }
 
@@ -201,7 +201,7 @@ pub(crate) fn design_with_parameters(
 }
 
 /// State the synthetic cube as the final output of its single producing feature.
-fn with_final_cube(ir: CadIr) -> CadIr {
+pub(crate) fn with_final_cube(ir: CadIr) -> CadIr {
     let geometry = serde_json::to_value(&ir.geometry).unwrap();
     let mut wire = crate::ir_wire::to_value(&ir).unwrap();
     wire["design"]["evaluations"] = json!([{
@@ -2365,6 +2365,36 @@ fn freecad_imported_roots_keep_independent_sketch_owners() {
 }
 
 #[test]
+fn a_freecad_root_that_only_extrudes_a_new_body_keeps_its_history() {
+    let pad = "fcstd:design:feature#Pad001";
+    let extrude = |boolean: &str| {
+        json!({"id":pad,"definition":{"operation":{"kind":"extrude","value":{
+            "output":{"body":{"kind":"solid"},"boolean":{"kind":boolean}}}}}})
+    };
+    let with = |boolean: &str| {
+        let mut wire = independent_modeling_roots();
+        let features = wire["design"]["features"].as_array_mut().unwrap();
+        features.retain(|row| row["id"] != feature_id(2));
+        features.push(extrude(boolean));
+        wire["design"]["containers"][1]["value"]["members"] =
+            json!([{"kind":"feature","value":pad}]);
+        wire
+    };
+    let order = super::timeline::order(&with("new_body")["design"]).unwrap();
+    assert!(order.refusals.is_empty(), "{:?}", order.refusals);
+
+    // A join could reach the first root's body.
+    let order = super::timeline::order(&with("apply")["design"]).unwrap();
+    assert!(order.refusals.contains_key(pad));
+
+    // A moved body would be built in the wrong place.
+    let mut moved = with("new_body");
+    moved["design"]["containers"][1]["value"]["placement"] = json!({"inputs":[],"after":[]});
+    let order = super::timeline::order(&moved["design"]).unwrap();
+    assert!(order.refusals.contains_key(pad));
+}
+
+#[test]
 fn independent_shape_binder_planes_do_not_join_solid_timelines() {
     let mut wire = independent_modeling_roots();
     let plane = feature_id(3);
@@ -2483,7 +2513,7 @@ fn defined_entity(n: u32, form: Value, solved: Option<Value>) -> Value {
 }
 
 #[test]
-fn a_sketch_without_its_text_is_kept_only_when_no_step_can_use_the_letters() {
+fn a_sketch_whose_text_cannot_be_written_keeps_its_curves() {
     let read = |picks: Option<Value>| {
         let (sketch, mut entities) = square_sketch(1, 1);
         entities.push(sketch_text(9, 1));
@@ -2500,11 +2530,12 @@ fn a_sketch_without_its_text_is_kept_only_when_no_step_can_use_the_letters() {
         let mut ir = design_only(features, vec![(sketch, entities)], None);
         let mut report = Report::default();
         project(&mut ir, &mut report).unwrap();
-        (operation(&rows(&ir)[0]).clone(), ir, report)
+        let steps: Vec<Value> = rows(&ir).iter().map(|row| operation(row).clone()).collect();
+        (steps, ir, report)
     };
     // Nothing uses the sketch: its four lines stay, and the report names the missing text.
-    let (label, ir, report) = read(None);
-    assert_eq!(label["kind"], "sketch");
+    let (steps, ir, report) = read(None);
+    assert_eq!(steps[0]["kind"], "sketch");
     let wire = crate::ir_wire::to_value(&ir).unwrap();
     assert_eq!(
         wire["model"]["sketch_entities"].as_array().unwrap().len(),
@@ -2513,17 +2544,55 @@ fn a_sketch_without_its_text_is_kept_only_when_no_step_can_use_the_letters() {
     assert!(codes(&report).contains(&super::CODE_TEXT_LEFT_OUT.to_owned()));
     assert!(!codes(&report).contains(&super::CODE_NO_GEOMETRY.to_owned()));
 
-    // A step that takes the whole sketch, or the text itself, can take the letters too.
+    // A step that takes the whole sketch, or the text itself, would take the letters: that step
+    // alone is refused.
     for target in [
         json!({"kind": "sketch", "value": sketch_id(1)}),
         json!({"kind": "sketch_entity", "value": "test:design:sketch-entity#text9"}),
     ] {
-        let (label, _, report) = read(Some(target));
-        assert_eq!(label["kind"], "native", "{label}");
-        let reason = label["value"]["projection_reason"].as_str().unwrap();
-        assert!(reason.contains("defined by a text"), "{reason}");
-        assert!(!codes(&report).contains(&super::CODE_TEXT_LEFT_OUT.to_owned()));
+        let (steps, _, report) = read(Some(target));
+        assert_eq!(steps[0]["kind"], "sketch");
+        assert_eq!(steps[1]["kind"], "native", "{}", steps[1]);
+        let reason = steps[1]["value"]["projection_reason"].as_str().unwrap();
+        assert!(
+            reason.contains("the letters of the sketch text"),
+            "{reason}"
+        );
+        assert!(codes(&report).contains(&super::CODE_TEXT_LEFT_OUT.to_owned()));
     }
+}
+
+#[test]
+fn a_text_that_cannot_be_written_leaves_the_other_curves_and_the_later_steps() {
+    let (sketch, mut entities) = square_sketch(1, 1);
+    let boundary: Vec<Value> = entities
+        .iter()
+        .map(|edge| json!({"entity": edge["id"], "reversed": false}))
+        .collect();
+    entities.push(sketch_text(9, 1));
+    // The later step takes the square beside the text.
+    let mut raised = extrude(1, Some(blind(5.0)), new_body());
+    raised["value"]["profile"]["picks"]["value"] = json!([{"target": {"kind": "sketch_region",
+        "value": {"sketch": sketch_id(1), "region": {"outer": boundary, "holes": []}}}}]);
+    let mut ir = design_only(
+        vec![
+            feature(1, "Label", json!({"kind": "sketch", "value": sketch_id(1)})),
+            feature(2, "Raised", raised),
+        ],
+        vec![(sketch, entities)],
+        None,
+    );
+    let mut report = Report::default();
+    project(&mut ir, &mut report).unwrap();
+    let steps: Vec<Value> = rows(&ir).iter().map(|row| operation(row).clone()).collect();
+    assert_eq!(steps[0]["kind"], "sketch");
+    assert_eq!(steps[1]["kind"], "extrude", "{:?}", report.losses());
+    let wire = crate::ir_wire::to_value(&ir).unwrap();
+    assert_eq!(
+        wire["model"]["sketch_entities"].as_array().unwrap().len(),
+        4
+    );
+    assert!(codes(&report).contains(&super::CODE_TEXT_LEFT_OUT.to_owned()));
 }
 
 #[test]
@@ -3268,6 +3337,29 @@ fn opaque_fusion_without_result_leaves_later_extrude_projectable() {
 }
 
 #[test]
+fn several_unidentified_fusion_operations_leave_independent_features_projectable() {
+    let mut ir = design_only(
+        vec![
+            feature(1, "", native("f3d:opaque")),
+            feature(2, "", native("f3d:opaque")),
+            feature(
+                3,
+                "Independent solid",
+                extrude(1, Some(blind(7.0)), new_body()),
+            ),
+        ],
+        vec![square_sketch(1, 3)],
+        None,
+    );
+    project(&mut ir, &mut Report::default()).unwrap();
+    let rows = rows(&ir);
+    for row in rows.iter().take(2) {
+        assert_eq!(row["source_properties"]["skipped_opaque_fusion"], "true");
+    }
+    assert_eq!(operation(rows.last().unwrap())["kind"], "extrude");
+}
+
+#[test]
 fn opaque_fusion_with_after_evaluation_stays_a_blocker() {
     let mut ir = with_final_cube(design_only(
         vec![feature(1, "", native("f3d:opaque"))],
@@ -3950,6 +4042,28 @@ fn a_freecad_pads_taper_runs_from_the_drawn_profile() {
         let pad = tapered_row("fcstd:design:feature#Pad", draft(end));
         assert_eq!(pad["kind"], "extrude", "{pad}");
         assert_eq!(pad["value"]["extent"]["side"]["draft"], -end);
+        // A pocket's neutral plane is not proven.
+        let mut op = extrude(1, Some(blind(3.0)), cut());
+        op["value"]["draft"] = draft(end);
+        let ir = design_only(
+            vec![
+                feature(1, "Base", json!({"kind":"sketch","value":sketch_id(1)})),
+                json!({"id":"fcstd:design:feature#Pocket","name":"Pocket",
+                    "definition":{"operation":op}}),
+            ],
+            vec![square_sketch(1, 1)],
+            None,
+        );
+        let rows = rows(&ir);
+        let pocket = rows
+            .iter()
+            .find(|row| row["id"] == "fcstd:design:feature#Pocket")
+            .unwrap();
+        assert_eq!(operation(pocket)["kind"], "native");
+        assert!(operation(pocket)["value"]["projection_reason"]
+            .as_str()
+            .unwrap()
+            .contains("neutral plane"));
         // Another format that leaves the neutral plane out proves nothing about it.
         let other = tapered_row("onshape:model:feature#Tapered", draft(end));
         assert_eq!(other["kind"], "native");
@@ -6149,6 +6263,28 @@ fn solidworks_imported_uses_ordinal_state_or_safe_final_body() {
     }
 }
 
+/// The reader states some imports as a stored solid that names no body.
+#[test]
+fn solidworks_unbound_import_takes_the_final_body_unless_it_is_off() {
+    let stored = json!({"kind":"stored","value":{
+        "tessellations":[], "origin":{"kind":"imported"},
+        "native_options":{}, "source_settings":{}}});
+    let mut ir = design_only(vec![feature(1, "Imported", stored)], vec![], None);
+    let id = "sldprt:design:feature#1".to_owned();
+    let renamed = serde_json::to_string(&ir.design)
+        .unwrap()
+        .replace(&format!("\"{}\"", feature_id(1)), &format!("\"{id}\""));
+    let mut design: Value = serde_json::from_str(&renamed).unwrap();
+    ir.design = serde_json::from_value(design.clone()).unwrap();
+    let mut plan = super::Plan::new(&design).unwrap();
+    super::imported::prepare(&mut plan, &ir, &super::states::StateIndex::new(&ir));
+    assert_eq!(plan.imported[&id].as_ref().unwrap()["kind"], "base_feature");
+    design["features"][0]["suppressed"] = json!({"kind":"literal","value":true});
+    let mut plan = super::Plan::new(&design).unwrap();
+    super::imported::prepare(&mut plan, &ir, &super::states::StateIndex::new(&ir));
+    assert!(plan.imported.is_empty());
+}
+
 #[test]
 fn solidworks_imported_refuses_a_changed_final_body() {
     let ir = design_only(
@@ -6777,4 +6913,216 @@ fn a_partly_read_primitive_without_a_sweep_angle_is_named() {
             report.losses()
         );
     }
+}
+
+/// What a reader states for a text outline: one loop region for each face, lines and quadratic
+/// splines, a hole in one of them.
+#[test]
+fn a_sketch_of_letter_shaped_regions_keeps_each_outline_and_its_hole() {
+    let entity = |n: usize| format!("test:design:sketch-entity#{n}");
+    // A ringed shape with one curved side, its hole, and a separate shape beside it.
+    let squares = [(0.0, 10.0), (3.0, 4.0), (20.0, 5.0)];
+    let mut entities = Vec::new();
+    let mut loops = Vec::new();
+    for (at, size) in squares {
+        let corners = [
+            [at, at % 20.0],
+            [at + size, at % 20.0],
+            [at + size, at % 20.0 + size],
+            [at, at % 20.0 + size],
+        ];
+        let mut boundary = Vec::new();
+        for k in 0..4 {
+            let (a, b) = (corners[k], corners[(k + 1) % 4]);
+            let (a, b) = (json!({"u": a[0], "v": a[1]}), json!({"u": b[0], "v": b[1]}));
+            let curve = if entities.len() == 1 {
+                json!({"kind": "nurbs", "value": {"degree": 2,
+                    "knots": [0.0, 0.0, 0.0, 1.0, 1.0, 1.0], "periodic": false,
+                    "poles": {"kind": "polynomial",
+                        "points": [a, {"u": 12.0, "v": 5.0}, b]}}})
+            } else {
+                json!({"kind": "line", "value": {"start": a, "end": b}})
+            };
+            boundary.push(json!({"entity": entity(entities.len()), "reversed": false}));
+            entities.push(json!({"id": entity(entities.len()), "sketch": sketch_id(1),
+                "definition": {"kind": "free", "value": curve},
+                "roles": [], "native_options": {}, "source_settings": {}}));
+        }
+        loops.push(json!({"kind": "boundary", "value": boundary}));
+    }
+    let (mut sketch, _) = square_sketch(1, 1);
+    sketch["loops"] = json!(loops);
+    let region = |outer: u32, holes: Value| {
+        json!({"target": {"kind": "sketch_loop_region",
+            "value": {"sketch": sketch_id(1), "outer": outer, "holes": holes}}})
+    };
+    let mut pad = extrude(1, Some(blind(2.0)), new_body());
+    pad["value"]["profile"]["picks"]["value"] =
+        json!([region(0, json!([1])), region(2, json!([]))]);
+    let mut ir = design_only(
+        vec![
+            feature(1, "Label", json!({"kind": "sketch", "value": sketch_id(1)})),
+            feature(2, "Raised", pad),
+        ],
+        vec![(sketch, entities)],
+        None,
+    );
+    let mut report = Report::default();
+    let written = project(&mut ir, &mut report).unwrap();
+    assert_eq!(written.unprojected, 0, "{report:?}");
+    let wire = crate::ir_wire::to_value(&ir).unwrap();
+    assert_eq!(
+        wire["model"]["sketch_entities"].as_array().unwrap().len(),
+        12
+    );
+    let extrude = rows(&ir)[1].to_string();
+    assert!(extrude.contains("sketch_regions"), "{extrude}");
+    assert!(extrude.contains(r#""holes":[1]"#), "{extrude}");
+    assert!(extrude.contains(r#""outer":2"#), "{extrude}");
+}
+
+/// The design an Alibre part states for a loft between two whole sketches that makes the
+/// part's first solid.
+#[test]
+fn a_loft_between_two_whole_sketches_is_projected() {
+    let (base, base_entities) = square_sketch(1, 1);
+    let (mut top, top_entities) = square_sketch(2, 2);
+    top["plane"] = frame([0.0, 0.0, 20.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let section = |n| {
+        let mut form = whole_sketch(n);
+        form["kind"] = json!("profile");
+        json!({"form": form})
+    };
+    let mut ir = design_only(
+        vec![
+            feature(1, "Base", json!({"kind": "sketch", "value": sketch_id(1)})),
+            feature(2, "Top", json!({"kind": "sketch", "value": sketch_id(2)})),
+            feature(
+                3,
+                "Transition",
+                json!({"kind": "loft", "value": {
+                    "sections": [section(1), section(2)], "cross": [], "guides": [],
+                    "shape": {}, "output": output(new_body()),
+                    "native_options": {}, "source_settings": {}}}),
+            ),
+        ],
+        vec![(base, base_entities), (top, top_entities)],
+        None,
+    );
+    let mut report = Report::default();
+    let written = project(&mut ir, &mut report).unwrap();
+    assert_eq!(written.unprojected, 0, "{report:?}");
+    let rows = rows(&ir);
+    let loft = operation(rows.last().unwrap());
+    assert_eq!(loft["kind"], "loft");
+    assert_eq!(loft["value"]["op"], "new_body");
+    assert_eq!(loft["value"]["solid"], true);
+    assert_eq!(loft["value"]["sections"].as_array().unwrap().len(), 2);
+}
+
+/// A sweep of a whole sketch along the two lines of a 3D sketch, as an Alibre part states
+/// it, with `output` as the sweep's output.
+fn sweep_along_a_3d_sketch(output: Value) -> CadIr {
+    let (profile, entities) = square_sketch(1, 1);
+    let spatial = "test:design:spatial-sketch#1";
+    let line = |n: u32| format!("test:design:spatial-sketch-entity#{n}");
+    let ir = design_only(
+        vec![
+            feature(
+                1,
+                "Section",
+                json!({"kind": "sketch", "value": sketch_id(1)}),
+            ),
+            feature(
+                2,
+                "Path",
+                json!({"kind": "spatial_sketch", "value": spatial}),
+            ),
+            feature(3, "Sweep", native("test:placeholder")),
+        ],
+        vec![(profile, entities)],
+        None,
+    );
+    let mut wire = crate::ir_wire::to_value(&ir).unwrap();
+    let mut section = whole_sketch(1);
+    section["kind"] = json!("profile");
+    wire["design"]["features"][2]["definition"]["operation"] = json!({"kind": "sweep", "value": {
+        "section": section,
+        "path": {"at": {"kind": "input"}, "picks": {"kind": "named", "value": [
+            {"target": {"kind": "spatial_sketch_entity", "value": line(1)}},
+            {"target": {"kind": "spatial_sketch_entity", "value": line(2)}}]}},
+        "controls": {}, "guides": [], "limits": {}, "output": output,
+        "native_options": {}, "source_settings": {}}});
+    wire["design"]["spatial_sketches"] = json!([{"id": spatial, "owner": feature_id(2),
+        "solve": {"status": "current"}, "native_options": {}, "source_settings": {}}]);
+    let entity = |n, origin: [f64; 3], direction: [f64; 3]| {
+        let xyz = |v: [f64; 3]| json!({"x": v[0], "y": v[1], "z": v[2]});
+        json!({"id": line(n), "sketch": spatial, "roles": [],
+            "native_options": {}, "source_settings": {},
+            "definition": {"kind": "free", "value": {"kind": "bounded", "value": {
+                "carrier": {"kind": "line", "origin": xyz(origin), "direction": xyz(direction)},
+                "range": [0.0, 10.0]}}}})
+    };
+    wire["design"]["spatial_sketch_entities"] = json!([
+        entity(1, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+        entity(2, [0.0, 0.0, 10.0], [1.0, 0.0, 0.0]),
+    ]);
+    crate::ir_wire::from_value(wire).unwrap()
+}
+
+#[test]
+fn a_sweep_along_the_lines_of_a_3d_sketch_is_projected() {
+    let mut ir = sweep_along_a_3d_sketch(output(new_body()));
+    let mut report = Report::default();
+    let written = project(&mut ir, &mut report).unwrap();
+    assert_eq!(written.unprojected, 0, "{report:?}");
+    let rows = rows(&ir);
+    let sweep = operation(rows.last().unwrap());
+    assert_eq!(sweep["kind"], "sweep");
+    assert_eq!(sweep["value"]["shape"]["op"], "new_body");
+    assert_eq!(sweep["value"]["path"]["kind"], "spatial_sketch_curves");
+    assert_eq!(
+        sweep["value"]["path"]["value"]["curves"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn a_sweep_along_a_3d_sketch_without_a_stated_combination_is_refused() {
+    let mut ir = sweep_along_a_3d_sketch(json!({"body": {"kind": "solid"}}));
+    let mut report = Report::default();
+    let written = project(&mut ir, &mut report).unwrap();
+    assert_eq!(written.unprojected, 1, "{report:?}");
+    assert!(
+        report.losses().iter().any(|loss| loss
+            .detail
+            .contains("its sweep combination is not resolved")),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn a_block_definition_is_a_step_that_draws_nothing() {
+    let (mut block, square) = square_sketch(1, 1);
+    block["plane"] = json!({"kind": "block"});
+    let ir = design_only(
+        vec![feature(
+            1,
+            "Block1",
+            json!({"kind": "sketch", "value": sketch_id(1)}),
+        )],
+        vec![(block, square)],
+        None,
+    );
+    let mut report = Report::default();
+    let (rows, written) = super::project(&ir, &mut report).unwrap();
+    assert_eq!(written.unprojected, 0, "{:?}", report.losses());
+    assert_eq!(
+        rows["features"][0]["definition"]["value"]["kind"],
+        "sketch_block_definition"
+    );
+    assert!(rows["sketch_entities"].as_array().is_none_or(Vec::is_empty));
 }

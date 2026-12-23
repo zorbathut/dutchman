@@ -44,13 +44,17 @@ Question: How do directed source curves and `flipWall` establish wall sides and 
 
 Known: `midplane` selects a symmetric thickness. `thickness1` and `thickness2` carry two offsets. Open curves require directed left and right sides. A design feature belongs to one container in a product scope.
 
-Implemented: Stored MODEL domain, midplane/flipWall/thickness/oppositeDirection controls, explicit directed sketch-curve references and sole input-body scope selections emit typed designs. Curve normalization preserves the stored side.
+Implemented: Typed thin extrudes that cadmpeg reads are written on SolidCraft 0.44 or newer
+with symmetric, one-sided, or two-offset walls when they name no target body. The earlier
+reader refuses every thin extrude.
 
-Need: Multiple body scopes and mixed curve directions that cannot share one neutral side.
+Need: Named target bodies, in one or several body scopes, and mixed curve directions that
+cannot share one neutral side.
 
 Conflict: Inside and outside require a closed material boundary.
 
-Note: Missing or contradictory domain, side, thickness, direction, or scope facts retain the feature as Native with `extrude.thin-not-supported`.
+Note: The earlier reader retains the feature as Native with `extrude.thin-not-supported`; other
+refusals name the unsupported part of the record.
 
 ## ONSHAPE-005 — Omitted hole construction facts
 

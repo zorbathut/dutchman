@@ -790,6 +790,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cadmpeg-codec-edrawings"
+version = "0.7.12"
+source = "git+https://github.com/raykholo/cadmpeg?rev=3fe3f525a2c2addb2fca7df5d200540e7107ea0e#3fe3f525a2c2addb2fca7df5d200540e7107ea0e"
+dependencies = [
+ "cadmpeg-container",
+ "cadmpeg-core",
+ "cadmpeg-ir",
+]
+
+[[package]]
 name = "cadmpeg-codec-f3d"
 version = "0.7.12"
 source = "git+https://github.com/raykholo/cadmpeg?rev=3fe3f525a2c2addb2fca7df5d200540e7107ea0e#3fe3f525a2c2addb2fca7df5d200540e7107ea0e"
@@ -1075,6 +1085,7 @@ dependencies = [
  "cadmpeg-codec-alibre",
  "cadmpeg-codec-catia",
  "cadmpeg-codec-creo",
+ "cadmpeg-codec-edrawings",
  "cadmpeg-codec-f3d",
  "cadmpeg-codec-freecad",
  "cadmpeg-codec-iges",

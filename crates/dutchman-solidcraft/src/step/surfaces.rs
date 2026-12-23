@@ -147,6 +147,101 @@ pub(crate) fn items(text: &str) -> Option<Vec<Item>> {
     )
 }
 
+/// Whether `text` holds an empty list closing a record, as a shell or surface model without
+/// faces does.
+fn closes_an_empty_list(text: &str) -> bool {
+    text.match_indices('(').any(|(at, _)| {
+        text.get(at..)
+            .and_then(|rest| rest.strip_prefix('('))
+            .and_then(|rest| rest.trim_start().strip_prefix(')'))
+            .is_some_and(|rest| rest.trim_start().starts_with(')'))
+    })
+}
+
+/// The solids and surface models of `text` that hold no face: each of their shells is there and
+/// lists nothing. A face of a kind this module does not know still counts as one.
+pub(crate) fn bare_items(text: &str) -> BTreeSet<u64> {
+    // Most files have no empty list at all, and need no parsing.
+    if !closes_an_empty_list(text) {
+        return BTreeSet::new();
+    }
+    let Some(step) = parse(text) else {
+        return BTreeSet::new();
+    };
+    let bare_shell = |id: &u64| {
+        step.records.get(id).is_some_and(|shell| {
+            ["CLOSED_SHELL", "OPEN_SHELL"].contains(&shell.kind())
+                && shell.refs().is_empty()
+                && closes_an_empty_list(shell.text)
+        })
+    };
+    step.records
+        .iter()
+        .filter(|(_, record)| record.is_item())
+        .filter(|(_, record)| {
+            let shells = record.refs();
+            if shells.is_empty() {
+                return closes_an_empty_list(record.text);
+            }
+            shells.iter().all(|shell| match step.records.get(shell) {
+                Some(oriented) if oriented.kind() == "ORIENTED_CLOSED_SHELL" => {
+                    oriented.refs().iter().all(bare_shell)
+                }
+                _ => bare_shell(shell),
+            })
+        })
+        .map(|(id, _)| *id)
+        .collect()
+}
+
+/// Records that carry a shape without being a solid or a surface model of [`items`].
+const OTHER_GEOMETRY: [&str; 10] = [
+    "TESSELLATED_",
+    "TRIANGULATED_",
+    "COMPLEX_TRIANGULATED",
+    "CUBIC_BEZIER_TRIANGULATED",
+    "FACE_BASED_SURFACE_MODEL",
+    "GEOMETRIC_SET",
+    "GEOMETRIC_CURVE_SET",
+    "EDGE_BASED_WIREFRAME_MODEL",
+    "SHELL_BASED_WIREFRAME_MODEL",
+    "MAPPED_ITEM",
+];
+
+/// Whether `text` may hold a shape: an item, another kind of geometry, or anything but
+/// placements listed by a shape representation. In doubt it does.
+pub(crate) fn holds_geometry(text: &str) -> bool {
+    let Some(step) = parse(text) else {
+        return true;
+    };
+    let places = |id: &u64| {
+        step.records.get(id).is_some_and(|record| {
+            ["AXIS2_PLACEMENT_3D", "CARTESIAN_POINT", "DIRECTION"].contains(&record.kind())
+        })
+    };
+    step.records.values().any(|record| {
+        let kind = record.kind();
+        if record.is_item() || OTHER_GEOMETRY.iter().any(|other| kind.starts_with(other)) {
+            return true;
+        }
+        // A complex instance has no one kind.
+        if kind.is_empty() {
+            return record.text.contains("SHAPE_REPRESENTATION(");
+        }
+        // A context dependent one places a component: it lists a relationship, no geometry.
+        if !kind.ends_with("SHAPE_REPRESENTATION")
+            || kind == "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION"
+        {
+            return false;
+        }
+        // The last reference is the context, not an item.
+        let listed = record.refs();
+        listed
+            .split_last()
+            .is_some_and(|(_, items)| !items.iter().all(places))
+    })
+}
+
 /// The inside of the first string of `definition`.
 fn quoted(definition: &str) -> Option<Range<usize>> {
     let start = definition.find('\'')?.checked_add(1)?;
@@ -336,6 +431,37 @@ mod tests {
         assert_eq!(surfaces.matches("= EDGE_CURVE('',#").count(), 2);
         assert_eq!(surfaces.matches("= VERTEX_POINT('',#20)").count(), 2);
         assert_eq!(items(&surfaces).unwrap()[0].faces, 2);
+    }
+
+    #[test]
+    fn only_an_item_whose_shells_list_nothing_is_bare() {
+        assert!(bare_items(TWO_FACES).is_empty());
+        let text = TWO_FACES.replace(
+            "ENDSEC;END",
+            "#30=CLOSED_SHELL('',());#31=MANIFOLD_SOLID_BREP('None',#30);\
+#32=SHELL_BASED_SURFACE_MODEL('Nothing',( ));#33=OPEN_SHELL('',(#40));\
+#34=SHELL_BASED_SURFACE_MODEL('Unknown face',(#33));#35=MANIFOLD_SOLID_BREP('Gone',#99);\
+ENDSEC;END",
+        );
+        assert_eq!(bare_items(&text), BTreeSet::from([31, 32]));
+    }
+
+    #[test]
+    fn tessellated_surface_and_curve_geometry_count_as_geometry() {
+        let empty = "DATA;#1=AXIS2_PLACEMENT_3D('',#2,$,$);\
+#3=SHAPE_REPRESENTATION('',(#1),#9);#6=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#7,#8);ENDSEC;";
+        assert!(!holds_geometry(empty));
+        for other in [
+            "#4=TESSELLATED_SOLID('',(#5),$);",
+            "#4=FACE_BASED_SURFACE_MODEL('',(#5));",
+            "#4=GEOMETRIC_CURVE_SET('',(#5));",
+            "#4=SHAPE_REPRESENTATION('',(#1,#5),#9);",
+        ] {
+            assert!(
+                holds_geometry(&empty.replace("ENDSEC", &format!("{other}ENDSEC"))),
+                "{other}"
+            );
+        }
     }
 
     #[test]

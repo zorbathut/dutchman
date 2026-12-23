@@ -385,7 +385,8 @@ fn sweep_along_the_curve() -> Value {
     section["kind"] = json!("profile");
     let edge = json!({"target": {"kind": "native",
             "value": {"within": {"kind": "feature", "value": feature_id(4)}}},
-        "witness": {"endpoints": [{"x": 0.0, "y": 0.0, "z": 0.0}, {"x": 0.0, "y": 0.0, "z": 8.0}]}});
+        "witness": {"curves": [],
+            "endpoints": [{"x": 0.0, "y": 0.0, "z": 0.0}, {"x": 0.0, "y": 0.0, "z": 8.0}]}});
     json!({"kind": "sweep", "value": {
         "section": section,
         "path": {"at": {"kind": "input"}, "picks": {"kind": "named", "value": [edge]}},

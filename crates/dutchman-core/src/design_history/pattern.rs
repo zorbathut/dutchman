@@ -41,16 +41,24 @@ pub(super) fn project(
     binder: &Binder<'_>,
 ) -> Projection {
     refuse_stated(operation, KEYS, &[])?;
-    let (seeds, dependencies) = seeds(operation.get("seeds"), feature, plan)?;
+    let (seeds, mut dependencies) = seeds(operation.get("seeds"), feature, plan)?;
     let omitted = instances(operation.get("instances"))?;
-    let pattern = layout(
-        operation.get("layout").ok_or("it states no layout")?,
-        omitted,
-        feature,
-        plan,
-        sketches,
-        binder,
-    )?;
+    let stated = operation.get("layout").ok_or("it states no layout")?;
+    let pattern = if kind(stated) == Some("points") {
+        if !omitted.is_empty() {
+            return Err(
+                "it skips some of its picked points, which is not projected yet".to_owned(),
+            );
+        }
+        unread_skips(operation)?;
+        let (pattern, carrier) = points(payload(stated), feature, plan, sketches)?;
+        if !dependencies.contains(&carrier) {
+            dependencies.push(carrier);
+        }
+        pattern
+    } else {
+        layout(stated, omitted, feature, plan, sketches, binder)?
+    };
     let seed_operand = operation.get("seeds");
     let producers = seed_operand.and_then(|seeds| result_picks(seeds.get("bodies")?));
     if let Some(producers) = producers {
@@ -538,9 +546,7 @@ fn layout(
         }
         // The mapper refuses each by name.
         Some("scale") => Ok(json!({"kind": "scale"})),
-        Some(other @ ("points" | "dimensions" | "table" | "follow" | "chain")) => {
-            Ok(json!({"kind": other}))
-        }
+        Some(other @ ("dimensions" | "table" | "follow" | "chain")) => Ok(json!({"kind": other})),
         Some("native") => Ok(json!({"kind": "unresolved", "form": payload(layout)})),
         _ => Err("its layout is malformed".to_owned()),
     }
@@ -1259,6 +1265,67 @@ fn picked_plane(plane: &Value, feature: &str, plan: &Plan) -> Result<([f64; 3], 
     native_picks::plane(surface).ok_or_else(|| "its mirror face is not placed".to_owned())
 }
 
+/// Refuses a pattern whose reader kept its skipped instances as a source option, which says
+/// that some are left out without saying which.
+fn unread_skips(operation: &Value) -> Result<(), String> {
+    let unread = operation
+        .get("native_options")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .any(|(key, _)| {
+            key.rsplit(':')
+                .next()
+                .is_some_and(|name| name.split('_').any(|word| word.starts_with("skip")))
+        });
+    if unread {
+        return Err("it skips instances that were not read, so which picked points get one is not known; not supported yet".to_owned());
+    }
+    Ok(())
+}
+
+/// One instance at each picked sketch point: the picks as a hole states its locations, and the
+/// position of the seed's point that lands on each. Also the feature row carrying the sketch.
+fn points(
+    layout: &Value,
+    feature: &str,
+    plan: &Plan,
+    sketches: &Sketches<'_>,
+) -> Result<(Value, String), String> {
+    refuse_stated(layout, &["points", "reference"], &[])?;
+    let reference = layout
+        .get("reference")
+        .filter(|value| !value.is_null())
+        .ok_or(
+        "it does not state which point of the seed lands on each picked point; not supported yet",
+    )?;
+    let reference = match kind(reference) {
+        Some("point") => reference
+            .get("resolved")
+            .and_then(vector)
+            .ok_or("its reference point on the seed has no stated position; not supported yet")?,
+        Some("centroid") => return Err(
+            "its reference is the seed's centroid, whose position is not stated; not supported yet"
+                .to_owned(),
+        ),
+        _ => return Err("its reference point is malformed".to_owned()),
+    };
+    // A whole sketch stands for its points; its circles and arcs are not picked points.
+    let positions = json!({"points": layout.get("points"), "centers": ["points"]});
+    let mut row = Map::new();
+    let carrier = super::hole::points(
+        &positions,
+        feature,
+        plan,
+        sketches,
+        &mut row,
+        "one of its picked points is not a resolved sketch point; not supported yet",
+    )?;
+    row.insert("kind".to_owned(), json!("points"));
+    row.insert("reference".to_owned(), xyz(reference));
+    Ok((Value::Object(row), carrier))
+}
+
 fn mirror(layout: &Value, feature: &str, plan: &Plan) -> Result<Value, String> {
     refuse_stated(layout, &["plane", "stitch_tolerance", "native"], &[])?;
     let plane = layout.get("plane");
@@ -1680,6 +1747,125 @@ mod tests {
         assert!(project(follow).unwrap_err().contains("turn with the path"));
     }
 
+    fn entity_picks(entities: &[&str]) -> Value {
+        let picks: Vec<Value> = entities
+            .iter()
+            .map(|id| json!({"target": {"kind": "sketch_entity", "value": id}}))
+            .collect();
+        json!({"at": {"kind": "input"}, "picks": {"kind": "named", "value": picks}})
+    }
+
+    fn at_points(points: Value, reference: Value) -> Value {
+        json!({"kind": "points", "value": {"points": points, "reference": reference}})
+    }
+
+    fn reference_at(position: [f64; 3]) -> Value {
+        let mut reference = construction(xyz(position));
+        reference["kind"] = json!("point");
+        reference
+    }
+
+    #[test]
+    fn a_point_pattern_names_its_picks_and_the_seeds_reference() {
+        let picked = [
+            "test:design:sketch-entity#20",
+            "test:design:sketch-entity#21",
+        ];
+        let layout = at_points(entity_picks(&picked), reference_at([1.0, 2.0, 3.0]));
+        assert_eq!(
+            project(layout).unwrap()["pattern"],
+            json!({"kind": "points", "profile_filter": "all", "reference": xyz([1.0, 2.0, 3.0]),
+                "profile": {"kind": "sketch_entities",
+                    "value": {"sketch": sketch_id(2), "entities": picked}}})
+        );
+        let whole = json!({"at": {"kind": "input"}, "picks": {"kind": "named",
+            "value": [{"target": {"kind": "sketch", "value": sketch_id(2)}}]}});
+        let pattern = project(at_points(whole, reference_at([0.0; 3]))).unwrap()["pattern"].clone();
+        assert_eq!(
+            pattern["profile"],
+            json!({"kind": "sketch", "value": sketch_id(2)})
+        );
+        assert_eq!(pattern["profile_filter"], "points");
+    }
+
+    #[test]
+    fn a_point_pattern_without_its_operands_is_refused_by_name() {
+        let picked = || entity_picks(&["test:design:sketch-entity#20"]);
+        let mut unplaced = reference_at([0.0; 3]);
+        unplaced.as_object_mut().unwrap().remove("resolved");
+        let mut unstated = at_points(picked(), Value::Null);
+        unstated["value"]
+            .as_object_mut()
+            .unwrap()
+            .remove("reference");
+        for (layout, reason) in [
+            (unstated, "does not state which point of the seed"),
+            (
+                at_points(picked(), json!({"kind": "centroid"})),
+                "the seed's centroid",
+            ),
+            (at_points(picked(), unplaced), "has no stated position"),
+            (
+                at_points(
+                    json!({"at": {"kind": "input"}, "picks": {"kind": "named",
+                        "value": [{"target": {"kind": "feature_result", "value": feature_id(1)}}]}}),
+                    reference_at([0.0; 3]),
+                ),
+                "is not a resolved sketch point",
+            ),
+            (
+                at_points(
+                    json!({"at": {"kind": "input"}, "picks": {"kind": "unread"}}),
+                    reference_at([0.0; 3]),
+                ),
+                "not a named pick",
+            ),
+            (
+                at_points(
+                    entity_picks(&[
+                        "test:design:sketch-entity#10",
+                        "test:design:sketch-entity#20",
+                    ]),
+                    reference_at([0.0; 3]),
+                ),
+                "several sketches",
+            ),
+        ] {
+            let refused = project(layout).unwrap_err();
+            assert!(refused.contains(reason), "{reason}: {refused}");
+        }
+    }
+
+    #[test]
+    fn a_point_pattern_that_skips_instances_is_refused_by_name() {
+        let layout = at_points(
+            entity_picks(&["test:design:sketch-entity#20"]),
+            reference_at([1.0, 2.0, 3.0]),
+        );
+        let mut skipping = pattern(of_features(&[1]), layout);
+        let mut unread = skipping.clone();
+        skipping["value"]["instances"] =
+            json!({"kind": "implicit", "value": [{"index": [1], "change": {"kind": "skipped"}}]});
+        let detail = history(skipping).1;
+        assert!(
+            detail
+                .as_str()
+                .unwrap()
+                .contains("skips some of its picked points"),
+            "{detail}"
+        );
+        unread["value"]["native_options"] = json!({"sldprt:skipped_instances":
+            {"kind": "integer", "value": {"kind": "literal", "value": 2}}});
+        let detail = history(unread).1;
+        assert!(
+            detail
+                .as_str()
+                .unwrap()
+                .contains("instances that were not read"),
+            "{detail}"
+        );
+    }
+
     #[test]
     fn skipped_instances_and_unprojected_layouts_reach_the_mapper_by_name() {
         let layout = json!({"kind": "linear", "value": {
@@ -1939,7 +2125,7 @@ mod native_reason_tests {
         value["bodies"]["picks"]["value"][0]["resolved"][0]["value"] = json!("test:model:body#2");
         assert!(seeds(Some(&value), "consumer", &plan)
             .unwrap_err()
-            .contains("native body reference"));
+            .contains("names a body that this step's input does not hold"));
     }
 
     /// A mirror across a flat face, stated as cadmpeg does for Fusion: a native pick, the face

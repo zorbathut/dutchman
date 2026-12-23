@@ -1,3 +1,3 @@
 ### History
 
-- Rebuild revolves, lofts, and sweeps whose named Boolean targets prove the complete input body set.
+- Revolves, lofts, and sweeps that name every body before them as targets now rebuild.

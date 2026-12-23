@@ -503,7 +503,7 @@ fn a_document_without_a_body_is_refused_with_what_to_do_next() {
     let err = read_bytes(Format::SolidEdgePart, &path, &bytes, &mut Report::default())
         .unwrap_err()
         .to_string();
-    assert!(err.contains("no solid body or features"), "{err}");
+    assert!(err.contains("stores no solid body"), "{err}");
     assert!(err.contains("STEP"), "{err}");
 }
 
@@ -513,7 +513,12 @@ fn a_part_missing_its_primary_partition_is_not_reported_as_empty() {
     let path = scratch("missing-partition.par", &bytes);
     let mut report = Report::default();
     let error = read_bytes(Format::SolidEdgePart, &path, &bytes, &mut report).unwrap_err();
-    assert!(error.to_string().contains("no geometry could be read"));
+    // A part without the partition reads as one that stores no body, and still says how to
+    // convert a solid Solid Edge may show. It never tells the user to add one.
+    let message = error.to_string();
+    assert!(message.contains("stores no solid body"), "{message}");
+    assert!(message.contains("export a STEP file"), "{message}");
+    assert!(!message.contains("Add a solid body"), "{message}");
 }
 
 #[test]

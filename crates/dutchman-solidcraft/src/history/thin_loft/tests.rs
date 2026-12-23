@@ -232,13 +232,55 @@ fn the_order_the_sketch_lists_its_lines_in_does_not_matter() {
     assert!((area(&sketches[0], &sections[0]) - (48.0 + 2.0 * PI)).abs() < 1e-6);
 }
 
+fn turned(mut source: Source, line: usize) -> Source {
+    let geometry = source.0[line]["geometry"].clone();
+    source.0[line]["geometry"]["start"] = geometry["end"].clone();
+    source.0[line]["geometry"]["end"] = geometry["start"].clone();
+    source
+}
+
+#[test]
+fn the_first_listed_line_gives_the_direction_of_the_side() {
+    let ring = 2.0 * PI;
+    // A later line stored backwards changes nothing. The first line stored backwards turns the
+    // walk around, so its left is the outside of the turn.
+    for (line, areas) in [
+        (1, [48.0 + ring, 80.0 + ring]),
+        (0, [56.0 + ring, 88.0 + ring]),
+    ] {
+        let (sketches, sections) = map(
+            turned(lower(&SMALL), line),
+            turned(upper(&LARGE), line),
+            &wall("left", Some(1.0)),
+        )
+        .unwrap();
+        for ((sketch, section), expected) in sketches.iter().zip(&sections).zip(areas) {
+            let found = area(sketch, section);
+            assert!((found - expected).abs() < 1e-6, "line {line}: {found}");
+        }
+    }
+    // Sections that walk opposite ways have no one side.
+    let error = map(
+        lower(&SMALL),
+        turned(upper(&LARGE), 0),
+        &wall("left", Some(1.0)),
+    )
+    .unwrap_err();
+    assert!(error.contains("runs in different directions"), "{error}");
+}
+
 #[test]
 fn thin_lofts_without_an_exact_outline_are_refused_by_name() {
     let round = wall("left", Some(1.0));
-    let mut turned_back = lower(&SMALL);
-    let line = turned_back.0[1]["geometry"].clone();
-    turned_back.0[1]["geometry"]["start"] = line["end"].clone();
-    turned_back.0[1]["geometry"]["end"] = line["start"].clone();
+    let mut forked = lower(&SMALL);
+    forked.0.extend(
+        chain("a", &[[20.0, 0.0], [25.0, -5.0]])
+            .into_iter()
+            .map(|mut row| {
+                row["id"] = json!("a8");
+                row
+            }),
+    );
     let mut curved = lower(&SMALL);
     curved.0.push(
         json!({"id": "a9", "sketch": "a", "construction": false, "geometry": {
@@ -282,7 +324,7 @@ fn thin_lofts_without_an_exact_outline_are_refused_by_name() {
             &round,
             "line 2 of the two sections runs in different directions",
         ),
-        (turned_back, upper(&LARGE), &round, "head to tail"),
+        (forked, upper(&LARGE), &round, "one open chain"),
         (curved, upper(&LARGE), &round, "a curve that is not a line"),
         (lower(&closed), upper(&closed), &round, "a closed section"),
         (lower(&narrow), upper(&narrow), &round, "is too short"),

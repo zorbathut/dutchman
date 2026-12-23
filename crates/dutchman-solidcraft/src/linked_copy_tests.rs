@@ -131,7 +131,8 @@ fn convert(model: &Model, writer: &SolidCraftWriter) -> (Vec<String>, Report) {
     (kinds, report)
 }
 
-/// The features of the written timeline, and the report.
+/// The features of the written timeline, and the report. A whole history ends with the
+/// original shape, suppressed; that is checked here and left out of the features.
 fn timeline(model: &Model, writer: &SolidCraftWriter) -> (Vec<Value>, Report) {
     let mut bytes = Vec::new();
     let mut report = Report::default();
@@ -139,7 +140,15 @@ fn timeline(model: &Model, writer: &SolidCraftWriter) -> (Vec<Value>, Report) {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
     let document: Value =
         serde_json::from_reader(archive.by_name("document.json").unwrap()).unwrap();
-    let features = document["features"].as_array().unwrap().clone();
+    let mut features = document["features"].as_array().unwrap().clone();
+    if report
+        .outcome()
+        .is_some_and(|outcome| outcome.mode == Mode::History)
+    {
+        let original = features.pop().unwrap();
+        assert_eq!(original["name"], crate::document::ORIGINAL);
+        assert_eq!(original["suppressed"], true);
+    }
     (features, report)
 }
 

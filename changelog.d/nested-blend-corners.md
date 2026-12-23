@@ -1,3 +1,4 @@
 ### History
-- Accept rolling-ball fillet corners stated on blend controls, sets, sections, and
-  legacy groups; keep named refusals for other corner styles. See docs/guide.md.
+
+- Accept rolling-ball fillet corners wherever the source states them; keep named refusals for
+  setback and other corner styles. See docs/guide.md for the limits.

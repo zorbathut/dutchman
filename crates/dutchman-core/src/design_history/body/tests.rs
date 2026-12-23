@@ -874,7 +874,7 @@ fn body_operands_bind_only_to_the_consumers_evaluation() {
         "target":{"kind":"native","value":{}},"resolved":[{"kind":"body","value":"test:model:body#later"}]}]}});
     assert!(input_bodies(&selection, "consumer", &plan)
         .unwrap_err()
-        .contains("not resolved"));
+        .contains("names a body that this step's input does not hold"));
 }
 
 #[test]
@@ -2273,5 +2273,257 @@ fn a_split_by_a_face_takes_the_one_face_on_the_surface_that_holds_the_picked_poi
         assert!(refused
             .unwrap_err()
             .contains("neither a resolved input face"));
+    }
+}
+
+/// The split feature's id: only a SolidWorks split is read from its stored result.
+const SOLIDWORKS_SPLIT: &str = "sldprt:design:feature#split";
+
+/// A plan with a body maker, two datum planes and a sketch around the feature `split`. The
+/// split's input state holds one body with a flat and a round face.
+fn split_plan(design: &Value) -> Plan<'_> {
+    let mut plan = Plan::new(design).unwrap();
+    for (id, position) in [
+        ("maker", 0),
+        ("plane", 1),
+        (SOLIDWORKS_SPLIT, 2),
+        ("later", 3),
+    ] {
+        plan.positions.insert(id.into(), position);
+        let kind = if id == "maker" { "extrude" } else { "datum" };
+        plan.features.insert(
+            id.into(),
+            Box::leak(Box::new(
+                json!({"id":id,"definition":{"operation":{"kind":kind}}}),
+            )),
+        );
+    }
+    plan.input_topologies = vec![json!({"id":"input","input_of":SOLIDWORKS_SPLIT,
+        "bodies":["test:model:body#1","test:model:body#2"],
+        "faces":["test:model:face#flat","test:model:face#round"],
+        "face_geometry":[
+            {"face":"test:model:face#flat","surface":{"kind":"plane"},"reversed":false},
+            {"face":"test:model:face#round","surface":{"kind":"cylinder"},"reversed":false}]})];
+    plan
+}
+
+/// Native picks of entities the state before the split holds, with their source record names.
+fn native_picks(expected: &str, ids: &[&str]) -> Value {
+    let picks: Vec<Value> = ids
+        .iter()
+        .enumerate()
+        .map(|(n, id)| {
+            json!({"target":{"kind":"native","value":{}},
+                "native":{"codec":"sldprt","value":{"kind":"integers","value":[n]}},
+                "resolved":[{"kind":expected,"value":id}]})
+        })
+        .collect();
+    json!({"at":{"kind":"input"},"native":["test:record#1"],"picks":{"kind":"named","value":picks}})
+}
+
+fn datum_picks(ids: &[&str]) -> Value {
+    let picks: Vec<Value> = ids
+        .iter()
+        .map(|id| json!({"target":{"kind":"datum","value":{"feature":id}}}))
+        .collect();
+    json!({"at":{"kind":"input"},"picks":{"kind":"named","value":picks}})
+}
+
+fn plane_tool(id: &str) -> Value {
+    json!({"kind":"plane","after":[],"resolved_in":{},"inputs":[{
+        "role":{"subject":"whole","relation":{"kind":"coincident"}},
+        "reference":{"kind":"picks","value":datum_picks(&[id])}}]})
+}
+
+fn split_operation(targets: Value, tools: Value) -> Value {
+    json!({"kind":"split","value":{"native_options":{},"source_settings":{},
+        "mode":{"kind":"by_tools","targets":targets,"tools":tools}}})
+}
+
+const EMPTY_DESIGN: &str = r#"{"scopes":[{"definition":"part","roots":["root"]}],
+    "containers":[{"kind":"ordered","value":{"id":"root","kind":"timeline","members":[]}}]}"#;
+
+fn projected_split(operation: &Value) -> Projection {
+    let design: Value = serde_json::from_str(EMPTY_DESIGN).unwrap();
+    let plan = split_plan(&design);
+    project(
+        operation,
+        SOLIDWORKS_SPLIT,
+        &plan,
+        &Sketches::new(&design),
+        &Binder::new(&design),
+    )
+}
+
+#[test]
+fn a_split_without_a_stated_result_keeps_its_one_body_and_its_plane_or_face() {
+    let body = native_picks("body", &["test:model:body#1"]);
+    let (row, used) = projected_split(&split_operation(body.clone(), plane_tool("plane"))).unwrap();
+    assert_eq!(
+        row,
+        json!({"kind":"split_body","value":{
+            "targets":{"kind":"historical","value":{"state":"input","bodies":["test:model:body#1"]}},
+            "tool":{"kind":"plane","value":{"plane":"plane"}},
+            "kept":{"kind":"stored_result"}}})
+    );
+    assert_eq!(used, ["plane"]);
+
+    let face = json!({"kind":"geometry","tools":native_picks("face", &["test:model:face#flat"])});
+    let (row, used) = projected_split(&split_operation(body, face)).unwrap();
+    assert_eq!(row["value"]["tool"]["kind"], "faces");
+    assert_eq!(
+        row["value"]["tool"]["value"]["value"]["faces"],
+        json!(["test:model:face#flat"])
+    );
+    assert!(used.is_empty());
+}
+
+#[test]
+fn a_split_without_a_stated_result_names_the_operand_it_is_missing() {
+    let one = || native_picks("body", &["test:model:body#1"]);
+    let geometry = |tools: Value| json!({"kind":"geometry","tools":tools});
+    let unread = json!({"at":{"kind":"input"},"picks":{"kind":"unread"}});
+    let unresolved = json!({"at":{"kind":"input"},"picks":{"kind":"named","value":[{
+        "target":{"kind":"native","value":{}}}]}});
+    let mut moved_plane = plane_tool("plane");
+    moved_plane["after"] = json!([{"kind":"translate"}]);
+    let mut part = plane_tool("plane");
+    part["inputs"][0]["reference"]["value"]["picks"]["value"][0]["target"]["value"]["part"] =
+        json!("x_axis");
+    for (targets, tools, reason) in [
+        (
+            unread.clone(),
+            plane_tool("plane"),
+            "does not state which bodies it cuts",
+        ),
+        (
+            unresolved.clone(),
+            plane_tool("plane"),
+            "not resolved in this feature's earlier input",
+        ),
+        (
+            native_picks("body", &["test:model:body#1", "test:model:body#2"]),
+            plane_tool("plane"),
+            "splitting several bodies at once",
+        ),
+        (
+            native_picks("body", &["test:model:body#absent"]),
+            plane_tool("plane"),
+            "names a body that this step's input does not hold",
+        ),
+        (one(), plane_tool("later"), "does not come before it"),
+        (one(), plane_tool("maker"), "is not a datum plane"),
+        (one(), plane_tool("absent"), "splitting datum is missing"),
+        (one(), moved_plane, "not one stated datum plane"),
+        (one(), part, "one part of a datum"),
+        (one(), geometry(unread), "does not state what cuts the body"),
+        (
+            one(),
+            geometry(unresolved),
+            "splitting face is not resolved",
+        ),
+        (
+            one(),
+            geometry(datum_picks(&["plane", "maker"])),
+            "multiple splitting datum planes",
+        ),
+        (
+            one(),
+            geometry(native_picks(
+                "face",
+                &["test:model:face#flat", "test:model:face#round"],
+            )),
+            "several faces or planes at once",
+        ),
+    ] {
+        let why = projected_split(&split_operation(targets, tools)).unwrap_err();
+        assert!(why.contains(reason), "{why} does not say {reason}");
+    }
+    let mut opaque = split_operation(one(), plane_tool("plane"));
+    opaque["value"]["native_options"] = json!({"test:option":true});
+    assert!(projected_split(&opaque)
+        .unwrap_err()
+        .contains("native_options"));
+}
+
+#[test]
+fn a_split_that_states_its_method_still_keeps_every_piece() {
+    // The neighbor: a stated intersection reads as before, without a stored-result proof.
+    let operation = json!({"kind":"split","value":{"native_options":{},"source_settings":{},
+        "mode":{"kind":"by_tools","targets":native_picks("body", &["test:model:body#1"]),
+            "tools":{"kind":"geometry","tools":{"at":{"kind":"input"},"picks":{"kind":"named",
+                "value":[{"target":{"kind":"feature_result","value":"plane"}}]}},
+                "extend":{"kind":"off"}},
+            "method":{"kind":"intersect"}}}});
+    assert!(!leaves_result_unstated(payload(&operation)));
+    assert!(!projects_a_sketch(payload(&operation)));
+    let row = normalize(&operation).unwrap();
+    assert!(row["value"].get("kept").is_none());
+    assert_eq!(row["value"]["tool"]["value"]["plane"], "plane");
+}
+
+#[test]
+fn a_projected_split_line_states_whether_its_faces_are_flat() {
+    let line = |targets: Value| {
+        json!({"kind":"split","value":{"native_options":{},"source_settings":{},
+            "mode":{"kind":"by_tools","targets":targets,
+                "tools":{"kind":"geometry","tools":{"at":{"kind":"input"},"picks":{"kind":"named",
+                    "value":[{"target":{"kind":"sketch","value":"test:model:sketch#absent"}}]}}},
+                "method":{"kind":"project","value":{"kind":"sketch_normal"}},
+                "kept":{"kind":"all","value":{}}}}})
+    };
+    for (faces, flat) in [
+        (&["test:model:face#flat"][..], true),
+        (&["test:model:face#round"][..], false),
+        (
+            &["test:model:face#flat", "test:model:face#round"][..],
+            false,
+        ),
+    ] {
+        let (row, _) = projected_split(&line(native_picks("face", faces))).unwrap();
+        assert_eq!(row["kind"], "split_face");
+        assert_eq!(row["value"]["targets"]["value"]["faces"], json!(faces));
+        assert_eq!(
+            row["value"]["method"],
+            json!({"kind":"sketch_projection","flat_targets":flat})
+        );
+        // A sketch outside the history is handed on unresolved, never replaced by another.
+        assert_eq!(
+            row["value"]["tool"],
+            json!({"kind":"path","value":{"kind":"unresolved"}})
+        );
+    }
+    let (row, _) =
+        projected_split(&line(native_picks("face", &["test:model:face#absent"]))).unwrap();
+    assert_eq!(row["value"]["targets"], json!({"kind":"unresolved"}));
+}
+
+/// Another program's unstated method or kept side is a value its reader did not read.
+#[test]
+fn another_programs_split_without_a_stated_result_stays_refused() {
+    let body = native_picks("body", &["test:model:body#1"]);
+    let face = json!({"kind":"geometry","tools":native_picks("face", &["test:model:face#flat"])});
+    let design: Value = serde_json::from_str(EMPTY_DESIGN).unwrap();
+    let plan = split_plan(&design);
+    for tool in [plane_tool("plane"), face] {
+        for id in [
+            "f3d:model:feature#4",
+            "nx:model:feature#4",
+            "catia:design:feature#4",
+        ] {
+            let found = project(
+                &split_operation(body.clone(), tool.clone()),
+                id,
+                &plan,
+                &Sketches::new(&design),
+                &Binder::new(&design),
+            );
+            let why = found.unwrap_err();
+            assert!(
+                why.contains("which pieces its split keeps is not read")
+                    || why.contains("its split method is not supported yet"),
+                "{id}: {why}"
+            );
+        }
     }
 }

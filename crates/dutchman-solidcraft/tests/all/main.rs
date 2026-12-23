@@ -15,6 +15,7 @@ mod openscad;
 mod parts_package;
 mod preflight;
 mod robustness;
+mod several_profiles;
 mod stored_states;
 #[path = "../../../dutchman/tests/support/phase.rs"]
 mod test_phase;

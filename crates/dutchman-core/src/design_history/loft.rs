@@ -55,7 +55,7 @@ pub(super) fn project(
     let unstated_body = super::sweep::settle_unstated_body(&mut settled, plan);
     if let Some(output) = settled.get_mut("output") {
         let first = super::ops::first_body_output(output, feature, plan);
-        *output = super::ops::settle_sole_body(&first, feature, plan);
+        *output = settle_sole_body(&first, feature, plan);
     }
     if feature.starts_with("onshape:") {
         drop_default_conditions(&mut settled);
@@ -75,6 +75,24 @@ pub(super) fn project(
     }
     let dependencies = super::sweep::dependencies(&row, feature, plan, _sketches)?;
     Ok((json!({"kind":"loft","value":row}), dependencies))
+}
+/// As [`super::ops::settle_sole_body`], which reads a solid. A thin wall is a solid too, so it
+/// takes the only body by the same proof.
+fn settle_sole_body(output: &Value, feature: &str, plan: &Plan) -> Value {
+    let Some(thin) = output.get("body").filter(|body| kind(body) == Some("thin")) else {
+        return super::ops::settle_sole_body(output, feature, plan);
+    };
+    let with_body = |mut output: Value, body: Value| {
+        if let Some(fields) = output.as_object_mut() {
+            fields.insert("body".into(), body);
+        }
+        output
+    };
+    let solid = with_body(output.clone(), json!({"kind":"solid"}));
+    with_body(
+        super::ops::settle_sole_body(&solid, feature, plan),
+        thin.clone(),
+    )
 }
 fn index(rows: &[Value]) -> Result<BTreeMap<&str, &Value>, String> {
     let mut out = BTreeMap::new();

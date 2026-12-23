@@ -1069,7 +1069,17 @@ fn a_flange_search_evaluates_the_original_once() {
         progress: None,
         stored: &stored,
         search: None,
+        rejected: None,
+        choices: Default::default(),
+        clock: Default::default(),
     };
+    // With no time left for sketch profiles, nothing more is measured.
+    measuring.clock.budget = Duration::ZERO;
+    assert_eq!(
+        measuring.state_fit(&history, &[]),
+        crate::history::infer::Fit::Unknown
+    );
+    assert_eq!(measuring.same_solids(&history, &history), None);
     assert!(measuring.start_search(Duration::from_secs(60)));
     measuring.search_fit(&history);
     measuring.search_fit(&history);

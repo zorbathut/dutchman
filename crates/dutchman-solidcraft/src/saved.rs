@@ -129,6 +129,17 @@ fn format_of(document: &Value) -> Result<u32, Error> {
     }
 }
 
+/// Whether a design has a step that splits faces and is not suppressed. A design that can't be
+/// read has none.
+pub(crate) fn splits_faces(bytes: &[u8]) -> bool {
+    container::document(bytes).is_ok_and(|document| {
+        list(&document, "features").iter().any(|row| {
+            row.get("type").and_then(Value::as_str) == Some("split_face")
+                && row.get("suppressed").and_then(Value::as_bool) != Some(true)
+        })
+    })
+}
+
 /// Reads a `.sc` container or a bare JSON design.
 pub fn read(bytes: &[u8]) -> Result<SavedDesign, Error> {
     let mut document = container::document(bytes)?;

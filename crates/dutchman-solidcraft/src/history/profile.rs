@@ -147,8 +147,43 @@ fn only_line_region(entities: &[&Value]) -> bool {
 
 const UNSETTLED_PARTS: &str = "it picks a part of a sketch without saying which region, and the sketch does not hold exactly one closed region";
 
+fn is_text(entity: &Value) -> bool {
+    entity.pointer("/geometry/kind").and_then(Value::as_str) == Some("text")
+}
+
+/// Whether a profile reference picks part of a sketch that also holds a text. SolidCraft sets
+/// the letters as curves of the sketch, so they could divide or join the picked regions.
+fn beside_text(reference: Option<&Value>, sketch: &str, ctx: &Context) -> bool {
+    reference
+        .map(planar)
+        .and_then(|reference| reference.get("kind"))
+        .and_then(Value::as_str)
+        != Some("sketch")
+        && holds_text(ctx, sketch)
+}
+
+pub(super) fn holds_text(ctx: &Context, sketch: &str) -> bool {
+    sketch_entities(ctx, sketch).into_iter().any(is_text)
+}
+
 /// The sketch a profile reference uses, and the SolidCraft profile selection for it.
 pub(super) fn profile(profile: Option<&Value>, ctx: &Context) -> Result<(String, Value), String> {
+    let (sketch, selection) = profile_beside_text(profile, ctx)?;
+    if beside_text(profile, &sketch, ctx) {
+        return Err(
+            "its profile is picked in a sketch that also holds a text; only an extrude supports \
+             that yet"
+                .to_owned(),
+        );
+    }
+    Ok((sketch, selection))
+}
+
+/// [`profile`] for a step that then uses the sketch [`without_text`] gives it.
+pub(super) fn profile_beside_text(
+    profile: Option<&Value>,
+    ctx: &Context,
+) -> Result<(String, Value), String> {
     let profile = planar(profile.ok_or("it has no profile")?);
     let kind = profile
         .get("kind")
@@ -191,6 +226,26 @@ pub(super) fn profile(profile: Option<&Value>, ctx: &Context) -> Result<(String,
                 "its profile sketch has no resolved non-construction curves; the source must state its profile geometry before this feature can be mapped"
                     .to_owned(),
             );
+        }
+        let entities = sketch_entities(ctx, sketch);
+        if entities.iter().any(|entity| is_text(entity))
+            && entities
+                .iter()
+                .any(|entity| profile_curve(entity) && !is_text(entity))
+        {
+            // Missing letters could change the body by less than the check allows.
+            return Err(
+                "its profile takes the letters of a sketch text together with other curves; this \
+                 is not supported yet"
+                    .to_owned(),
+            );
+        }
+        let source = ctx.row("sketches", sketch);
+        if let Some(source) =
+            source.filter(|row| row.get("letter_loops").and_then(Value::as_bool) == Some(true))
+        {
+            return letter_regions(ctx, sketch, source, &entities)
+                .map(|selection| (sketch.to_owned(), selection));
         }
         // Every loop of the sketch, as the extrude takes them: loops inside loops are holes.
         if let Some(mapped) = ctx.sketches.get(sketch) {
@@ -310,6 +365,13 @@ pub(super) fn profile(profile: Option<&Value>, ctx: &Context) -> Result<(String,
             return Err(UNSETTLED_PARTS.to_owned());
         }
         "sketch_selection" => {
+            if holds_text(ctx, sketch) {
+                return Err(
+                    "a profile cadmpeg does not resolve, in a sketch that also holds a text, is \
+                     not mapped yet: it could be the letters"
+                        .to_owned(),
+                );
+            }
             let count = profile_count(ctx, sketch);
             let source = ctx
                 .row("sketches", sketch)
@@ -471,6 +533,99 @@ pub(super) fn whole_region_sketch(
     );
     ctx.extra.push(copy);
     Some(id)
+}
+
+/// The sketch a step takes its picked regions from when the source sketch also holds a text: a
+/// copy without the text, so the letters can neither divide a region nor be taken with it.
+/// `copy` is the sketch [`whole_region_sketch`] made for the step, if any. `None` when the
+/// step picks nothing beside a text and keeps the sketch it has.
+pub(super) fn without_text(
+    feature: &Value,
+    reference: Option<&Value>,
+    sketch: &str,
+    copy: Option<u64>,
+    ctx: &mut Context,
+    preceding: &[Value],
+) -> Result<Option<u64>, String> {
+    fn strip(row: &mut Value) {
+        if let Some(fields) = row.pointer_mut("/sketch").and_then(Value::as_object_mut) {
+            fields.remove("links");
+            fields.remove("counters");
+        }
+    }
+    if !beside_text(reference, sketch, ctx) {
+        return Ok(None);
+    }
+    const MISSING: &str = "the sketch its profile is picked in is not an earlier mapped sketch";
+    let has_id = |row: &Value, id: u64| row.get("id").and_then(Value::as_u64) == Some(id);
+    if let Some(id) = copy {
+        strip(
+            ctx.extra
+                .iter_mut()
+                .find(|row| has_id(row, id))
+                .ok_or(MISSING)?,
+        );
+        return Ok(Some(id));
+    }
+    let source = ctx.sketches.get(sketch).ok_or(MISSING)?.feature;
+    let mut own = preceding
+        .iter()
+        .find(|row| has_id(row, source))
+        .cloned()
+        .ok_or(MISSING)?;
+    strip(&mut own);
+    // The second side of a two-sided extrude takes the copy made for the first.
+    let made = ctx
+        .extra
+        .iter()
+        .find(|row| row.get("sketch") == own.get("sketch"))
+        .and_then(|row| row.get("id"))
+        .and_then(Value::as_u64);
+    if made.is_some() {
+        return Ok(made);
+    }
+    let id = ctx.id();
+    let fields = own.as_object_mut().ok_or(MISSING)?;
+    fields.insert("id".to_owned(), json!(id));
+    fields.insert(
+        "name".to_owned(),
+        json!(format!(
+            "{} profile",
+            super::name(feature).unwrap_or("Extrude")
+        )),
+    );
+    ctx.extra.push(own);
+    Ok(Some(id))
+}
+
+/// Every region of the letters a source draws as curves: each outline with the holes in it.
+/// Taking every region of the sketch instead would fill the holes, so an arrangement that is
+/// not proved is refused.
+fn letter_regions(
+    ctx: &Context,
+    sketch: &str,
+    source: &Value,
+    entities: &[&Value],
+) -> Result<Value, String> {
+    let mapped = ctx
+        .sketches
+        .get(sketch)
+        .ok_or("its sketch is not an earlier mapped sketch")?;
+    let every: Vec<usize> = (0..profile_count(ctx, sketch)).collect();
+    let regions = super::crossing::arrangement(source, entities, &every).ok_or(
+        "which of the drawn letters' loops are holes is not proved, so it is not supported yet",
+    )?;
+    let ring = |index: usize| {
+        source_loop(ctx, sketch, &json!(index), mapped).map(|ring| canonical_loop(ring, mapped))
+    };
+    let profiles = regions
+        .into_iter()
+        .map(|(outer, holes)| {
+            let holes = holes.into_iter().map(ring).collect::<Result<Vec<_>, _>>()?;
+            Ok(json!({"outer": ring(outer)?, "holes": holes}))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    sorted_whole(json!({"type": "whole_boundaries", "profiles": profiles}))
 }
 
 /// The area (mm squared) of the sketch region a profile reference selects, from the source's
@@ -905,6 +1060,58 @@ pub(super) fn outside_loops(
         .collect::<Option<Vec<_>>>()
         .ok_or(refused)?;
     Ok(json!({"profiles":selected}))
+}
+
+/// The loops an outside cut keeps, as plain curves in the sketch's own coordinates. `entities`
+/// are the profile's rows and `source` the sketch row whose loops they form. `None` when a
+/// kept loop holds a curve other than a line, an arc, or a circle.
+pub(super) fn outside_curves(
+    source: &Value,
+    entities: &[Value],
+) -> Option<Vec<super::first_face::Curve>> {
+    use super::first_face::Curve;
+    use super::sketch::{number, p2};
+
+    let geometry: BTreeMap<&str, &Value> = entities
+        .iter()
+        .filter_map(|entity| Some((entity.get("id")?.as_str()?, entity.get("geometry")?)))
+        .collect();
+    let mut curves = Vec::new();
+    for members in super::crossing::loops(source) {
+        let ids = members
+            .iter()
+            .map(|member| member.get("entity").and_then(Value::as_str))
+            .collect::<Option<Vec<_>>>()?;
+        if ids.is_empty() || !ids.iter().all(|id| geometry.contains_key(id)) {
+            continue;
+        }
+        for id in ids {
+            let shape = geometry.get(id)?;
+            curves.push(match shape.get("kind")?.as_str()? {
+                "line" => Curve::Line {
+                    start: p2(shape.get("start"))?,
+                    end: p2(shape.get("end"))?,
+                },
+                "arc" => {
+                    let from = number(shape.get("start_angle"))?;
+                    Curve::Arc {
+                        center: p2(shape.get("center"))?,
+                        radius: number(shape.get("radius"))?,
+                        from,
+                        turn: number(shape.get("end_angle"))? - from,
+                    }
+                }
+                "circle" => Curve::Arc {
+                    center: p2(shape.get("center"))?,
+                    radius: number(shape.get("radius"))?,
+                    from: 0.0,
+                    turn: std::f64::consts::TAU,
+                },
+                _ => return None,
+            });
+        }
+    }
+    (!curves.is_empty()).then_some(curves)
 }
 
 /// What an outside cut takes from its region sketch: the enclosing rectangle and the profile's
@@ -3472,6 +3679,131 @@ mod tests {
             "sketch_entities": [circle("outer", 6.0), circle("circle", 3.0)],
         });
         (model, mapped)
+    }
+
+    fn letters(id: &str) -> Value {
+        json!({"id": id, "sketch": "s", "construction": false, "geometry": {"kind": "text",
+            "text": "Ab", "font_family": "Any", "height": 2.0,
+            "placement": {"anchor": {"u": 1.0, "v": 1.0}, "rotation": 0.0}}})
+    }
+
+    #[test]
+    fn a_sketch_of_only_text_is_taken_whole_and_text_with_other_curves_is_not() {
+        let whole = json!({"kind": "sketch", "value": "s"});
+        let only = json!({"sketches": [{"id": "s", "profiles": []}],
+            "sketch_entities": [letters("t")]});
+        assert_eq!(
+            select(&only, whole.clone()).unwrap(),
+            json!({"type": "all"})
+        );
+        let (mut mixed, mapped) = rings();
+        mixed["sketch_entities"]
+            .as_array_mut()
+            .unwrap()
+            .push(letters("t"));
+        let mut ctx = Context::testing(&mixed);
+        ctx.sketches.insert("s".to_owned(), mapped);
+        assert!(super::profile(Some(&whole), &ctx)
+            .unwrap_err()
+            .contains("together with other curves"));
+        // A native pick could be the letters.
+        let native = json!({"kind": "sketch_selection",
+            "value": {"sketch": "s", "selections": ["native#1"]}});
+        assert!(super::profile_beside_text(Some(&native), &ctx)
+            .unwrap_err()
+            .contains("could be the letters"));
+    }
+
+    #[test]
+    fn a_region_picked_beside_text_uses_a_copy_of_the_sketch_without_it() {
+        let (mut model, mapped) = rings();
+        let pick = json!({"kind": "sketch_profiles", "value": {"sketch": "s", "profiles": [1, 0]}});
+        let own = |id: u64, links: bool| {
+            let mut row = json!({"id": id, "type": "sketch", "name": "Label",
+                "sketch": {"points": [], "curves": [{"id": "c1"}], "constraints": []}});
+            if links {
+                row["sketch"]["links"] = json!([{"id": "j1", "kind": "text"}]);
+                row["sketch"]["counters"] = json!({"j": 1});
+            }
+            row
+        };
+        let feature = json!({"name": "Boss"});
+        // Without a text the step keeps its sketch.
+        let mut ctx = Context::testing(&model);
+        ctx.sketches.insert("s".to_owned(), mapped.clone());
+        let id = mapped.feature;
+        let before = super::profile(Some(&pick), &ctx).unwrap();
+        let none = super::without_text(
+            &feature,
+            Some(&pick),
+            "s",
+            None,
+            &mut ctx,
+            &[own(id, false)],
+        );
+        assert_eq!(none.unwrap(), None);
+        assert!(ctx.extra.is_empty());
+
+        model["sketch_entities"]
+            .as_array_mut()
+            .unwrap()
+            .push(letters("t"));
+        let mut ctx = Context::testing(&model);
+        ctx.next_id = id + 1;
+        ctx.sketches.insert("s".to_owned(), mapped);
+        assert!(super::profile(Some(&pick), &ctx)
+            .unwrap_err()
+            .contains("only an extrude"));
+        // The same regions are picked as without the text.
+        assert_eq!(
+            super::profile_beside_text(Some(&pick), &ctx).unwrap(),
+            before
+        );
+        let preceding = [own(id, true)];
+        let copy = super::without_text(&feature, Some(&pick), "s", None, &mut ctx, &preceding)
+            .unwrap()
+            .unwrap();
+        assert_ne!(copy, id);
+        assert_eq!(ctx.extra.len(), 1);
+        assert_eq!(ctx.extra[0]["id"], copy);
+        assert_eq!(ctx.extra[0]["sketch"], own(id, false)["sketch"]);
+        // The second side of a two-sided extrude shares it, and a copy made for another
+        // reason loses the text too.
+        let again = super::without_text(&feature, Some(&pick), "s", None, &mut ctx, &preceding);
+        assert_eq!(again.unwrap(), Some(copy));
+        assert_eq!(ctx.extra.len(), 1);
+        ctx.extra.push(own(77, true));
+        let kept = super::without_text(&feature, Some(&pick), "s", Some(77), &mut ctx, &preceding);
+        assert_eq!(kept.unwrap(), Some(77));
+        assert!(ctx.extra[1]["sketch"].get("links").is_none());
+        // A whole-sketch pick is the letters themselves.
+        let whole = json!({"kind": "sketch", "value": "s"});
+        let kept = super::without_text(&feature, Some(&whole), "s", None, &mut ctx, &preceding);
+        assert_eq!(kept.unwrap(), None);
+    }
+
+    #[test]
+    fn drawn_letters_keep_their_holes_and_an_unproved_nesting_is_refused() {
+        let (mut model, mapped) = rings();
+        let whole = json!({"kind": "sketch", "value": "s"});
+        let pick = |model: &Value| {
+            let mut ctx = Context::testing(model);
+            ctx.sketches.insert("s".to_owned(), mapped.clone());
+            super::profile(Some(&whole), &ctx).map(|(_, selection)| selection)
+        };
+        model["sketches"][0]["letter_loops"] = json!(true);
+        assert_eq!(
+            pick(&model).unwrap(),
+            json!({"type": "whole_boundaries", "profiles": [
+                {"outer": ["c2"], "holes": [["c1"]]}
+            ]})
+        );
+        // Two loops in one place have no nesting, and `all` would guess one.
+        let first = model["sketch_entities"][0]["geometry"].clone();
+        for entity in model["sketch_entities"].as_array_mut().unwrap() {
+            entity["geometry"] = first.clone();
+        }
+        assert!(pick(&model).unwrap_err().contains("is not proved"));
     }
 
     #[test]

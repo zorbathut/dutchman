@@ -812,6 +812,10 @@ pub enum VersionGate {
     /// Corner Join (`sheet_corner_join`) between two edge flanges. SolidCraft has it since
     /// 0.51.0; the gate starts at the default target, which is inside the support window.
     CornerJoin,
+    /// Body splits and cuts whose kept pieces are read from the source's stored states, and
+    /// projected split lines. The Split, Remove and Split Face they write are older; the gate
+    /// starts where new history gates start.
+    StoredResultSplit,
     /// Body splits with unread options, kept when one replayed reading matches the recorded
     /// bodies. The gate starts at the default target, which is inside the support window;
     /// older targets keep the original geometry.
@@ -850,6 +854,10 @@ pub enum VersionGate {
     /// 0.18.2 fails that cut. New work, so it starts at the default target, inside the support
     /// window.
     HollowCoil,
+    /// Driven sketch dimensions that publish their measured length under a name
+    /// (`driven_param`), which point patterns follow. New work, so it starts at the default target, inside the support
+    /// window; older targets keep the original geometry.
+    MeasuredDimension,
 }
 
 impl VersionGate {
@@ -894,6 +902,7 @@ impl VersionGate {
             | Self::CrossSketchPath
             | Self::StoredBodyTargets
             | Self::MeasuredSplit
+            | Self::StoredResultSplit
             | Self::PartSplit
             | Self::SheetFold
             | Self::HoleBothSides
@@ -901,7 +910,8 @@ impl VersionGate {
             | Self::ThinLoft
             | Self::SlantedPlaneExtent
             | Self::DatumPointedHoleEnd
-            | Self::FlangeMaterialOutside => SolidCraftVersion::V0_69_0,
+            | Self::FlangeMaterialOutside
+            | Self::MeasuredDimension => SolidCraftVersion::V0_69_0,
         }
     }
 
@@ -1712,6 +1722,7 @@ fn compare_measurements(
     };
     if let Some(evidence) = evidence {
         *evidence = evidence::measurements(&expected, &replayed);
+        evidence::keep_split_faces(evidence, || crate::saved::splits_faces(history));
     }
     let unsound = volume_problems(&expected.volumes(), bodies);
     if !unsound.is_empty() {
@@ -1786,6 +1797,13 @@ pub(crate) fn compare_recorded(
         return Outcome::Unverified(problems.join("; "));
     }
     match_complete_bodies(&replayed.bodies, &expected.bodies)
+}
+
+/// Whether a comparison failed with `why` because no solid of the original opens as a closed
+/// one. An inside-out body is reported first, so it is not taken for one.
+pub(crate) fn original_is_open(why: &str) -> bool {
+    why.starts_with("the original geometry cannot be compared with: SolidCraft gives 0 of its ")
+        && why.contains("the others open as empty shells")
 }
 
 /// A successful replay is not evidence that it can replace an unmeasurable source.
@@ -2724,6 +2742,140 @@ fn stored_bodies_differ(
     None
 }
 
+/// Whether the replay holds exactly the bodies `stored`: as many, each with a body of its own
+/// that has the same box, volume and face count. Unlike [`bodies_differ`], one body more is a
+/// difference, because the caller vouches for a complete list. `None` when a replayed body has
+/// no measured box or volume.
+pub(crate) fn same_as_stored(
+    stored: &[StoredBody],
+    replayed: &[Placed],
+) -> Option<Result<(), String>> {
+    let count = |bodies: usize| format!("{bodies} bod{}", if bodies == 1 { "y" } else { "ies" });
+    if stored.len() != replayed.len() {
+        return Some(Err(format!(
+            "the replay has {} where the source has {} at the same point",
+            count(replayed.len()),
+            count(stored.len())
+        )));
+    }
+    if replayed.iter().any(|body| {
+        body.center.is_none()
+            || body.size.is_none()
+            || body.lengths.is_none()
+            || body.volume.is_none()
+    }) {
+        return None;
+    }
+    let agrees = |want: &StoredBody, got: &Placed| -> Option<bool> {
+        let (minimum, share) = crate::tolerances::STORED_EXACT;
+        let allowed = (got.size? * share).max(minimum);
+        // Each corner may move by the allowance, so a side may change by twice that.
+        let sides = want
+            .lengths?
+            .iter()
+            .zip(&got.lengths?)
+            .all(|(a, b)| within((a - b).abs(), 2.0 * allowed));
+        let (volume, measured) = (want.volume?, got.volume?);
+        Some(
+            within(center_distance(&want.center, &got.center?), allowed)
+                && sides
+                && within(
+                    (volume - measured).abs(),
+                    VOLUME_TOLERANCE * volume.abs().max(measured.abs()),
+                )
+                && want.faces.zip(got.faces).is_none_or(|(a, b)| a == b),
+        )
+    };
+    let mut free: Vec<&Placed> = replayed.iter().collect();
+    for body in stored {
+        let Some(slot) = free.iter().position(|got| agrees(body, got) == Some(true)) else {
+            return Some(Err(
+                "no replayed body has the box, volume, and faces of a body the source has at the \
+                 same point"
+                    .to_owned(),
+            ));
+        };
+        free.remove(slot);
+    }
+    Some(Ok(()))
+}
+
+/// Whether two designs replay to the same solids: as many bodies, each with a partner of the
+/// same volume, area, box, center of mass and face count. The two holes of a mirrored pair leave
+/// everything alike but the center of mass. `None` when either design fails or a measure is
+/// missing.
+pub(crate) fn same_solids(
+    cli: &(impl SolidCraftEvaluator + ?Sized),
+    timeout: Duration,
+    one: &[u8],
+    other: &[u8],
+) -> Option<bool> {
+    let measured = |design: &[u8]| -> Option<Vec<SolidMeasure>> {
+        let Ok(Evaluation::Done(eval)) = evaluate(cli, timeout, "same solids", design) else {
+            return None;
+        };
+        if !eval.errors.is_empty() || eval.bodies.is_empty() {
+            return None;
+        }
+        let rows = eval.raw.get("bodies")?.as_array()?;
+        eval.bodies
+            .iter()
+            .zip(rows)
+            .map(|(body, row)| SolidMeasure::of(body, row))
+            .collect()
+    };
+    let (one, mut other) = (measured(one)?, measured(other)?);
+    if one.len() != other.len() {
+        return Some(false);
+    }
+    for body in &one {
+        let Some(slot) = other.iter().position(|candidate| body.same(candidate)) else {
+            return Some(false);
+        };
+        other.remove(slot);
+    }
+    Some(true)
+}
+
+/// Everything SolidCraft measures of one solid.
+struct SolidMeasure {
+    volume: f64,
+    area: f64,
+    size: f64,
+    /// The box's two corners and the center of mass.
+    points: [[f64; 3]; 3],
+    faces: u64,
+}
+
+impl SolidMeasure {
+    fn of(body: &Measured, row: &Value) -> Option<Self> {
+        let (low, high) = body.bounds?;
+        Some(Self {
+            volume: row
+                .get("volume_mm3")?
+                .as_f64()
+                .filter(|volume| volume.is_finite() && !body.unmeasured)?,
+            area: body.area.filter(|area| area.is_finite())?,
+            size: body.size?,
+            points: [low, high, evidence::vector(row.get("center_of_mass"))?],
+            faces: body.faces?,
+        })
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        let share = crate::tolerances::SAME_SOLID_RELATIVE;
+        let alike = |a: f64, b: f64| within((a - b).abs(), share * a.abs().max(b.abs()));
+        self.faces == other.faces
+            && alike(self.volume, other.volume)
+            && alike(self.area, other.area)
+            && self
+                .points
+                .iter()
+                .zip(&other.points)
+                .all(|(a, b)| within(center_distance(a, b), share * self.size.max(other.size)))
+    }
+}
+
 /// Whether the replay positively matches the bodies the source stores at the same point: the
 /// source stores some, every replayed body has a measured center and size, and each stored
 /// center has its own replayed body within the stored-body tolerance. As in [`bodies_differ`],
@@ -3019,6 +3171,9 @@ pub(crate) struct Opened {
     pub closed_without_volume: u64,
     /// The faces of all bodies; `None` when SolidCraft doesn't count them for every body.
     pub faces: Option<u64>,
+    /// The faces of the bodies that are open surfaces (neither closed nor with a volume);
+    /// `None` when SolidCraft doesn't count them for every such body.
+    pub open_faces: Option<u64>,
     /// The valid volumes together, in cubic millimeters.
     pub volume: f64,
     /// The sides of the box around all bodies, in millimeters; `None` when SolidCraft gives no
@@ -3029,7 +3184,7 @@ pub(crate) struct Opened {
     pub area: Option<f64>,
     /// SolidCraft says that it left out or couldn't import some of the geometry.
     pub omitted: bool,
-    /// The bodies SolidCraft may show nothing of: no bounding box, and no faces or no measure.
+    /// The bodies SolidCraft may show nothing of ([`crate::empty_bodies::is_suspect`]).
     pub empty: u64,
     /// The bodies with a finite, positive volume, one by one.
     pub solids: Vec<Solid>,
@@ -3066,6 +3221,7 @@ impl Opened {
     fn of(eval: &Eval) -> Self {
         let mut opened = Self {
             faces: Some(0),
+            open_faces: Some(0),
             omitted: eval.warnings.iter().any(|warning| {
                 ["not imported:", "left out:", "could not be meshed"]
                     .iter()
@@ -3080,7 +3236,10 @@ impl Opened {
         };
         for body in &eval.bodies {
             opened.bodies = opened.bodies.saturating_add(1);
-            if crate::empty_bodies::is_suspect(body.faces, body.bounds.is_some(), body.unmeasured) {
+            let extent = body
+                .bounds
+                .map(|(low, high)| crate::empty_bodies::has_extent(&low, &high));
+            if crate::empty_bodies::is_suspect(body.faces, extent, body.unmeasured) {
                 opened.empty = opened.empty.saturating_add(1);
             }
             if body.volume.is_finite() && body.volume > NO_VOLUME {
@@ -3089,6 +3248,11 @@ impl Opened {
                 opened.solids.push(Solid::of(body));
             } else if body.closed == Some(true) {
                 opened.closed_without_volume = opened.closed_without_volume.saturating_add(1);
+            } else {
+                opened.open_faces = opened
+                    .open_faces
+                    .zip(body.faces)
+                    .map(|(all, faces)| all.saturating_add(faces));
             }
             opened.faces = opened
                 .faces
@@ -6468,6 +6632,7 @@ mod cli_tests {
                 with_volume: 1,
                 closed_without_volume: 1,
                 faces: Some(15),
+                open_faces: Some(5),
                 volume: 1000.0,
                 size: None,
                 area: None,
@@ -7600,6 +7765,7 @@ mod version_tests {
             VersionGate::CrossSketchPath,
             VersionGate::StoredBodyTargets,
             VersionGate::MeasuredSplit,
+            VersionGate::StoredResultSplit,
             VersionGate::PartSplit,
             VersionGate::SheetFold,
             VersionGate::HoleBothSides,

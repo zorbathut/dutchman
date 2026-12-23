@@ -19,6 +19,21 @@ fn is_imported(operation: &Value) -> bool {
         })
 }
 
+/// Whether the operation is an imported solid the reader typed without naming its bodies.
+fn is_unbound_import(id: &str, operation: &Value) -> bool {
+    let Some(value) = operation.get("value") else {
+        return false;
+    };
+    id.starts_with("sldprt:")
+        && kind(operation) == Some("stored")
+        && value.get("origin").and_then(kind) == Some("imported")
+        && value.get("bodies").is_none_or(Value::is_null)
+        && value
+            .get("tessellations")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+}
+
 fn harmless(operation: &Value) -> bool {
     matches!(kind(operation), Some("sketch" | "datum"))
         || operation.pointer("/value/kind").and_then(Value::as_str) == Some("sldprt:tree_node")
@@ -122,7 +137,7 @@ fn imports(plan: &Plan, id: &str) -> bool {
     plan.features
         .get(id)
         .and_then(|feature| feature.pointer("/definition/operation"))
-        .is_some_and(is_imported)
+        .is_some_and(|operation| is_imported(operation) || is_unbound_import(id, operation))
 }
 
 /// The place of the first import in the timeline: the checks read the states from there on.
@@ -138,7 +153,18 @@ pub(super) fn prepare(plan: &mut Plan, ir: &CadIr, states: &impl Reads) {
                 .and_then(|f| f.pointer("/definition/operation"))
         };
         let Some(op) = operation(id) else { continue };
-        if !is_imported(op) {
+        let unbound = is_unbound_import(id, op);
+        if !unbound && !is_imported(op) {
+            continue;
+        }
+        // A step that is off or rolled back brings no body into the model, and an imported
+        // solid whose bodies the states name keeps its projection.
+        let off = plan
+            .features
+            .get(id)
+            .is_none_or(|f| !matches!(super::suppressed(f), Ok(None | Some(false))))
+            || plan.order.rolled_back.contains(id);
+        if off || (unbound && !states.outputs(id).is_empty()) {
             continue;
         }
         // Tool evaluations and ordinal model evaluations are resolved by the shared
@@ -306,11 +332,15 @@ fn unchanged_final(
         }
         attributed.extend(made);
     }
-    let remaining: BTreeSet<_> = if own.is_empty() {
+    let mut remaining: BTreeSet<_> = if own.is_empty() {
         final_ids.difference(&attributed).cloned().collect()
     } else {
         own.clone()
     };
+    // A body the source says no step made is not the import's.
+    for body in ir.design.scopes.iter().flat_map(|scope| &scope.unproduced) {
+        remaining.remove(body.as_str());
+    }
     if remaining.len() != 1 {
         return Err(refuse(
             "final body count and creator attribution do not identify exactly one imported body",

@@ -16,7 +16,7 @@ const TOO_MANY: &str = "they have too many curves to compare";
 
 /// Follow every use into its loop, as use positions and whether each runs backwards. `None`
 /// unless every end meets exactly one other end and the stated directions of a loop agree.
-fn chains(uses: &[(Value, P, P)]) -> Option<Vec<Vec<(usize, bool)>>> {
+pub(in super::super) fn chains(uses: &[(Value, P, P)]) -> Option<Vec<Vec<(usize, bool)>>> {
     // Two ends for each use, its start and then its end. The ends of a closed curve meet
     // each other.
     let ends: Vec<P> = uses.iter().flat_map(|(_, a, b)| [*a, *b]).collect();

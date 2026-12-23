@@ -2,7 +2,7 @@
 
 use serde_json::{json, Map, Value};
 
-use super::profile::profile;
+use super::profile::{profile, profile_beside_text};
 use super::sketch::{dot, number, unit, v3, V3};
 use super::{name, Context};
 
@@ -123,25 +123,86 @@ pub(crate) fn map(
     preceding: &[Value],
 ) -> Result<Value, String> {
     let Some(all) = super::next_end::as_through_all(feature, definition, ctx)? else {
-        return map_ends(feature, definition, ctx, preceding);
+        return map_ends(feature, definition, ctx, preceding, None);
     };
-    let mut out = map_ends(feature, &all, ctx, preceding)?;
+    // The stored faces before an outside cut can give its end where through all can't.
+    let mut from_faces = false;
+    let outside = cuts_outside(definition) && definition.get("open_side").is_none();
+    let asked = outside.then_some(&mut from_faces);
+    let mut out = map_ends(feature, &all, ctx, preceding, asked)?;
     // A thin extrusion states its own span, so its ends were not changed.
     if let Some(fields) = out
         .as_object_mut()
-        .filter(|fields| !fields.contains_key("thin"))
+        .filter(|fields| !from_faces && !fields.contains_key("thin"))
     {
         fields.insert(super::next_end::NEXT_RESULT.to_owned(), Value::Bool(true));
     }
     Ok(out)
 }
 
-/// Maps an extrude feature with the ends `definition` states.
+/// The distance to the plane that an outside cut to the next face ends at, with the proof of
+/// the faces before it, when a through all cut would not do the same: the stored faces show
+/// one flat end for the whole region and more of the body past it. `None` leaves the cut as
+/// through all.
+fn outside_next_end(
+    feature: &Value,
+    definition: &Value,
+    ctx: &Context,
+    sketch: &super::sketch::Mapped,
+    forward: bool,
+    kept: Vec<super::first_face::Curve>,
+) -> Option<(f64, super::blend::Pending)> {
+    if number(definition.pointer("/extent/side/draft")).is_some_and(|draft| draft != 0.0)
+        || definition.pointer("/extent/kind").and_then(Value::as_str) != Some("one_sided")
+        || !matches!(
+            definition.pointer("/start/kind").and_then(Value::as_str),
+            None | Some("profile_plane" | "offset_profile_plane")
+        )
+    {
+        return None;
+    }
+    let mut states = ctx.implicit_input_states(feature);
+    let state = states.next()?;
+    if states.next().is_some() {
+        return None;
+    }
+    let faces = state
+        .get("faces")
+        .and_then(Value::as_array)
+        .filter(|faces| faces.len() > 1 && faces.len() <= 64)?;
+    let offset = start_offset(definition.get("start")).ok()?.unwrap_or(0.0);
+    let mut origin = sketch.origin;
+    for (coordinate, normal) in origin.iter_mut().zip(sketch.normal) {
+        *coordinate += normal * offset;
+    }
+    let (depth, past, proof) = super::face_profile::outside_next(
+        feature,
+        &json!({"state":state.get("id"), "faces":faces, "native":"through-next input faces"}),
+        ctx,
+        super::face_profile::Sweep {
+            origin,
+            x: sketch.x_dir,
+            y: sketch.y_dir,
+            travel: if forward {
+                sketch.normal
+            } else {
+                sketch.normal.map(|v| -v)
+            },
+        },
+        kept,
+    )
+    .ok()?;
+    past.then_some((depth, proof))
+}
+
+/// Maps an extrude feature with the ends `definition` states. `from_faces` asks for the end of
+/// an outside cut to the next face from the stored faces, and is set when that gave it.
 fn map_ends(
     feature: &Value,
     definition: &Value,
     ctx: &mut Context,
     preceding: &[Value],
+    from_faces: Option<&mut bool>,
 ) -> Result<Value, String> {
     // The projected selection. It applies, errors included, only where the typed record's
     // targets do not.
@@ -232,7 +293,7 @@ fn map_ends(
             )?
         }
     } else {
-        profile(reference, ctx).map_err(|why| {
+        profile_beside_text(reference, ctx).map_err(|why| {
             if surface {
                 format!("sheet extrude profile is not supported yet: {why}")
             } else {
@@ -338,7 +399,25 @@ fn map_ends(
     let mut outside_proof = false;
     let mut closing_over_removed = false;
     let mut outside_bounds = None;
+    let mut kept = None;
     let open_side = definition.get("open_side");
+    // A sketch that closes no region has nothing to extrude; SolidCraft would refuse it. A cut
+    // outside such a sketch would take the whole helper rectangle, so it stops here too.
+    if open_side.is_none()
+        && !surface
+        && !face_profile
+        && !spatial_profile
+        && thin.is_none()
+        && profiles.get("type").and_then(Value::as_str) == Some("all")
+    {
+        if let Some(ends) = super::open_profile::open_ends(ctx, &sketch_id) {
+            return Err(format!(
+                "its profile sketch is open: {ends} curve ends touch no other curve, so it \
+                 closes no region; the source closes it against existing faces or leaves it \
+                 open, which is not supported yet"
+            ));
+        }
+    }
     if cuts_a_region(definition) {
         if open_side.is_none()
             && definition.get("outside") != Some(&json!(true))
@@ -362,6 +441,11 @@ fn map_ends(
                 "an outside cut needs a planar solid profile; not supported yet for this profile"
             }
             .to_owned());
+        }
+        if super::profile::holds_text(ctx, &sketch_id) {
+            return Err(
+                "an outside cut in a sketch that also holds a text is not supported yet".to_owned(),
+            );
         }
         let mut enclosure_profiles = profiles.clone();
         if let Some(side) = open_side {
@@ -398,27 +482,43 @@ fn map_ends(
             ),
             None => (None, None),
         };
+        // Without a resolved nesting the cut takes every region of the sketch, so there is no
+        // kept loop to prove anything about.
+        kept = selection.as_ref().and_then(|_| {
+            let entities = bounds.as_ref()?.get("entities")?.as_array()?;
+            super::profile::outside_curves(ctx.row("sketches", &sketch_id)?, entities)
+        });
         outside_bounds = bounds;
         // `all` would take the profile's own islands too; the nesting keeps them.
         profiles = selection.unwrap_or_else(|| json!({"type":"all"}));
-    } else if !surface
-        && !face_profile
-        && !spatial_profile
-        && thin.is_none()
-        && profiles.get("type").and_then(Value::as_str) == Some("all")
-    {
-        // A sketch that closes no region has nothing to extrude; SolidCraft would refuse it.
-        if let Some(ends) = super::open_profile::open_ends(ctx, &sketch_id) {
-            return Err(format!(
-                "its profile sketch is open: {ends} curve ends touch no other curve, so it \
-                 closes no region; the source closes it against existing faces or leaves it \
-                 open, which is not supported yet"
-            ));
-        }
+    }
+    if let Some(copy) = super::profile::without_text(
+        feature,
+        reference,
+        &sketch_id,
+        profile_sketch,
+        ctx,
+        preceding,
+    )? {
+        sketch_feature = copy;
     }
     let mut reduced_definition = definition.clone();
     let mut reduced = false;
     let mut axial_reduced = false;
+    let mut next_depth = None;
+    if let (Some(from_faces), Some(kept)) = (from_faces, kept) {
+        if let Some((depth, proof)) =
+            outside_next_end(feature, definition, ctx, &sketch, forward, kept)
+        {
+            if let Some(termination) = reduced_definition.pointer_mut("/extent/side/termination") {
+                *termination = json!({"kind":"blind", "length":depth});
+                ctx.blends.push(proof);
+                next_depth = Some(depth);
+                *from_faces = true;
+                reduced = true;
+            }
+        }
+    }
     if !surface
         && !spatial_profile
         && !outside_proof
@@ -570,7 +670,13 @@ fn map_ends(
                 ctx,
                 &origins,
                 travel,
-                through_next,
+                if through_next {
+                    super::face_profile::Reach::Next {
+                        cut: definition.get("op").and_then(Value::as_str) == Some("cut"),
+                    }
+                } else {
+                    super::face_profile::Reach::Named
+                },
             )?;
             if let Some(fields) = reduced_definition
                 .pointer_mut("/extent/side/termination")
@@ -647,7 +753,9 @@ fn map_ends(
     // parameter lengthens that side.
     let same_side = same_side_span(definition.get("extent"), forward)?;
     // The distance to a point is measured here: a parameter of the same size does not set it.
+    // Nor does one set a distance proven from the body's faces.
     if !point_ends
+        && next_depth.is_none()
         && same_side.is_none()
         && !extent.contains_key("through_all")
         && !extent.contains_key("to")
@@ -1445,22 +1553,6 @@ fn sole_target_cut(
         "its through-all cut has no earlier named body; resolve its body-producing feature first"
             .to_owned(),
     )
-}
-
-#[cfg(test)]
-mod sole_target_tests {
-    #[test]
-    fn a_through_all_cut_of_a_body_only_named_as_a_target_names_the_release_below_0_69() {
-        let older: crate::SolidCraftVersion = "0.68.0".parse().unwrap();
-        let why = super::sole_target_cut(true, false, older).unwrap_err();
-        assert!(why.contains("needs SolidCraft 0.69 or newer"), "{why}");
-        assert!(super::sole_target_cut(true, false, "0.69.0".parse().unwrap()).is_ok());
-        let why = super::sole_target_cut(false, false, older).unwrap_err();
-        assert!(
-            why.ends_with("resolve its body-producing feature first"),
-            "{why}"
-        );
-    }
 }
 
 /// Whether a result row states no stored result, only that a later step names the body of
@@ -4922,5 +5014,21 @@ mod normal_object_offset_tests {
         assert_eq!(feature["extent"]["to"], json!([0.0, 0.0, 12.0]));
         turn_travel(&mut feature);
         assert_eq!(feature["extent"]["direction"], "positive");
+    }
+}
+
+#[cfg(test)]
+mod sole_target_tests {
+    #[test]
+    fn a_through_all_cut_of_a_body_only_named_as_a_target_names_the_release_below_0_69() {
+        let older: crate::SolidCraftVersion = "0.68.0".parse().unwrap();
+        let why = super::sole_target_cut(true, false, older).unwrap_err();
+        assert!(why.contains("needs SolidCraft 0.69 or newer"), "{why}");
+        assert!(super::sole_target_cut(true, false, "0.69.0".parse().unwrap()).is_ok());
+        let why = super::sole_target_cut(false, false, older).unwrap_err();
+        assert!(
+            why.ends_with("resolve its body-producing feature first"),
+            "{why}"
+        );
     }
 }

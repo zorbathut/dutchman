@@ -142,6 +142,20 @@ pub struct StateBody {
     pub state_of: Option<String>,
 }
 
+/// A body a stored state holds after a step, with what places it beside a plane. Everything is
+/// placed by the body's own transform.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredPiece {
+    /// The body's id in the state.
+    pub id: String,
+    /// The body's name, when the state gives it one.
+    pub name: Option<String>,
+    /// The positions of its vertices.
+    pub vertices: Vec<[f64; 3]>,
+    /// The planes of its flat faces: a point on each and its normal.
+    pub flat_faces: Vec<([f64; 3], [f64; 3])>,
+}
+
 /// The surface of each picked face a pinned state holds, by face id, or why it cannot prove
 /// anything about that face.
 pub(super) type PinnedFaces = BTreeMap<String, Result<Value, &'static str>>;
@@ -2078,6 +2092,72 @@ impl<'a> StateIndex<'a> {
         first.then_some((None, after))
     }
 
+    /// What `feature` left of `body`, a body of its input state: the bodies the state after it
+    /// holds that its input state does not, and `body` itself when it is still there with other
+    /// faces. Refused unless both states are stored and current, every other body is unchanged,
+    /// and each piece states its shape.
+    pub fn pieces_of(&self, feature: &str, body: &str) -> Result<Vec<StoredPiece>, String> {
+        const UNSTORED: &str = "the source does not store the bodies before and after it";
+        let current = |evaluation: &&Evaluation| {
+            evaluation.status == cadmpeg_ir::design::evaluation::EvaluationStatus::Current
+        };
+        let place = self.outputs.places.get(feature).ok_or(UNSTORED)?;
+        // A state that leaves bodies out cannot show that no other body changes.
+        if self.omits_around(place) {
+            return Err("a state around it leaves bodies out".into());
+        }
+        let held_by = |evaluation: &'a Evaluation| {
+            let state = self.resolve(evaluation)?;
+            // A state that leaves bodies out can't show every piece.
+            (!self.hides(evaluation, &state)).then_some(state)
+        };
+        let before = input_evaluation(self, feature, None)
+            .filter(current)
+            .and_then(held_by)
+            .ok_or(UNSTORED)?;
+        let after = self
+            .pinned_evaluations
+            .get(&place.after)
+            .copied()
+            .flatten()
+            .filter(current)
+            .and_then(held_by)
+            .ok_or(UNSTORED)?;
+        let ids = |state: &StoredState| -> BTreeSet<String> {
+            let bodies = state.state.records().bodies.iter();
+            bodies.map(|body| body.id.as_str().to_owned()).collect()
+        };
+        let (held, left) = (ids(&before), ids(&after));
+        if !held.contains(body) {
+            return Err("the body it cuts is not in the state before it".into());
+        }
+        if held
+            .iter()
+            .any(|id| id != body && (!left.contains(id) || before.faces(id) != after.faces(id)))
+        {
+            return Err("another body changes in the same step".into());
+        }
+        if left.contains(body) && before.faces(body) == after.faces(body) {
+            return Err("the state after it still holds the whole body".into());
+        }
+        let records = after.state.records();
+        let mut pieces = Vec::new();
+        for row in &records.bodies {
+            let id = row.id.as_str();
+            if id != body && held.contains(id) {
+                continue;
+            }
+            pieces.push(
+                stored_piece(records, row, &after.faces(id))
+                    .ok_or("the state after it does not state the shape of every piece")?,
+            );
+        }
+        if pieces.is_empty() {
+            return Err("the state after it holds no piece of the body".into());
+        }
+        Ok(pieces)
+    }
+
     /// Counts of the stored model bodies immediately before and after a feature.
     pub fn body_counts(&self, feature: &str) -> Option<(usize, usize)> {
         let place = self.outputs.places.get(feature)?;
@@ -2882,6 +2962,104 @@ fn add_entities(topology: &Topology, body: &str, out: &mut BTreeSet<String>) {
             .map(|coedge| coedge.edge.as_str().to_owned()),
     );
     out.extend(faces);
+}
+
+/// The vertices and flat faces of `body`, whose faces are `held`. `None` when it has no faces or
+/// no vertices, or when a record it names is missing.
+fn stored_piece(
+    topology: &Topology,
+    body: &cadmpeg_ir::topology::Body,
+    held: &BTreeSet<String>,
+) -> Option<StoredPiece> {
+    let transform = body
+        .transform
+        .unwrap_or_else(cadmpeg_ir::transform::Transform::identity);
+    let mut surfaces = BTreeSet::new();
+    for face in &topology.faces {
+        if held.contains(face.id.as_str()) {
+            surfaces.insert(face.surface.as_str());
+        }
+    }
+    let mut loops = BTreeSet::new();
+    let mut vertices = BTreeSet::new();
+    for ring in &topology.loops {
+        if held.contains(ring.face.as_str()) {
+            loops.insert(ring.id.as_str());
+            vertices.extend(ring.vertices().map(|vertex| vertex.as_str()));
+        }
+    }
+    let edges: BTreeSet<&str> = topology
+        .coedges
+        .iter()
+        .filter(|coedge| loops.contains(coedge.owner_loop.as_str()))
+        .map(|coedge| coedge.edge.as_str())
+        .collect();
+    let mut found = 0_usize;
+    for edge in &topology.edges {
+        if edges.contains(edge.id.as_str()) {
+            found += 1;
+            vertices.extend(edge.vertices().map(|vertex| vertex.as_str()));
+        }
+    }
+    if found != edges.len() {
+        return None;
+    }
+    let points: BTreeSet<&str> = topology
+        .vertices
+        .iter()
+        .filter(|vertex| vertices.contains(vertex.id.as_str()))
+        .map(|vertex| vertex.point.as_str())
+        .collect();
+    let mut positions = Vec::new();
+    for point in &topology.points {
+        if points.contains(point.id.as_str()) {
+            let at = transform.apply_point(point.position().get())?.get();
+            positions.push([at.x, at.y, at.z]);
+        }
+    }
+    if held.is_empty() || positions.is_empty() || positions.len() != points.len() {
+        return None;
+    }
+    let mut flat_faces = Vec::new();
+    for surface in &topology.surfaces {
+        if !surfaces.contains(surface.id.as_str()) {
+            continue;
+        }
+        let Some(plane) = surface.geometry.solved().filter(|geometry| {
+            matches!(
+                geometry,
+                cadmpeg_ir::geometry::SolvedSurfaceGeometry::Plane(_)
+            )
+        }) else {
+            continue;
+        };
+        let row = serde_json::to_value(plane).ok()?;
+        let triple = |key: &str| {
+            let value = row.get(key)?;
+            Some([
+                value.get("x")?.as_f64()?,
+                value.get("y")?.as_f64()?,
+                value.get("z")?.as_f64()?,
+            ])
+        };
+        let ([x, y, z], [i, j, k]) = (triple("origin")?, triple("normal")?);
+        let origin = transform
+            .apply_point(cadmpeg_ir::math::Point3::new(x, y, z))?
+            .get();
+        let normal = transform
+            .apply_vector(cadmpeg_ir::math::Vector3::new(i, j, k))?
+            .get();
+        flat_faces.push((
+            [origin.x, origin.y, origin.z],
+            [normal.x, normal.y, normal.z],
+        ));
+    }
+    Some(StoredPiece {
+        id: body.id.as_str().to_owned(),
+        name: body.name.clone(),
+        vertices: positions,
+        flat_faces,
+    })
 }
 
 /// The bodies the state after `feature` holds that the state before it does not, and the final

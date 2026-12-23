@@ -23,6 +23,8 @@ const BLEND: &str = "its input edges are found on SolidCraft's replay of the his
                      while converting";
 const NEXT_END: &str = "it ends at the next face and is written as a cut through everything; \
                         SolidCraft's check confirms the result while converting";
+const SHELL_DIRECTION: &str = "its direction is not stated in the file; SolidCraft's check picks \
+                               it while converting";
 const PROFILE: &str = "its profile region is not checked against the source; SolidCraft's check \
                        of the converted history compares the result";
 
@@ -65,17 +67,26 @@ pub struct PartVerdicts<'a> {
     pub history: Option<String>,
 }
 
-/// Lists every feature whose profile region or blend edges would be inferred: each candidate is
-/// taken as matching, as the source body check would take a match, so later features map as a
-/// conversion maps them. Nothing is measured; the ids say which features were inferred.
+/// Lists every feature whose profile region, blend edges or shell direction would be inferred: each
+/// candidate is taken as matching, as the source body check would take a match, so later features
+/// map as a conversion maps them. Nothing is measured; the ids say which features were inferred.
 #[derive(Default)]
 struct AcceptEvery {
     inferred: Vec<u64>,
+    shells: Vec<u64>,
 }
 
 impl history::infer::Host for AcceptEvery {
     fn assumes_match(&self) -> bool {
         true
+    }
+
+    fn recorded_fit(
+        &mut self,
+        prefix: &history::History,
+        _: &dutchman_core::Model,
+    ) -> history::infer::Fit {
+        self.fit(prefix, None, false, false)
     }
 
     fn fit(
@@ -85,13 +96,17 @@ impl history::infer::Host for AcceptEvery {
         _: bool,
         _: bool,
     ) -> history::infer::Fit {
-        if let Some(id) = prefix
-            .features
-            .last()
-            .and_then(|feature| feature.get("id"))
-            .and_then(Value::as_u64)
-        {
-            self.inferred.push(id);
+        let last = prefix.features.last();
+        let text = |key: &str| last.and_then(|f| f.get(key)).and_then(Value::as_str);
+        let id = last.and_then(|f| f.get("id")).and_then(Value::as_u64);
+        if text("type") == Some("shell") {
+            // Only one direction may match, so stand in for it with inward.
+            if text("direction") == Some("outside") {
+                return history::infer::Fit::Differs("planned as inward".to_owned());
+            }
+            self.shells.extend(id);
+        } else {
+            self.inferred.extend(id);
         }
         history::infer::Fit::Matches(history::infer::Measure {
             against: dutchman_core::InferredAgainst::OriginalShape,
@@ -238,7 +253,7 @@ impl SolidCraftWriter {
             &mut host,
             None,
         );
-        let inferred = host.inferred;
+        let (inferred, shells) = (host.inferred, host.shells);
         let mut checks: BTreeMap<usize, &'static str> = BTreeMap::new();
         if let Ok(history) = &mapping.result {
             for pending in &history.blends {
@@ -257,6 +272,11 @@ impl SolidCraftWriter {
             for id in history.next_ends.keys() {
                 if let Some(&row) = history.sources.get(id) {
                     checks.insert(row, NEXT_END);
+                }
+            }
+            for id in &shells {
+                if let Some(&row) = history.sources.get(id) {
+                    checks.insert(row, SHELL_DIRECTION);
                 }
             }
             for id in &inferred {

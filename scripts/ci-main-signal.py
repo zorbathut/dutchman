@@ -6,6 +6,9 @@ import re
 import subprocess
 
 MARKER = "<!-- dutchman-main-ci -->"
+# Jobs a push to main runs only when it needs them. ci-result checks that each skip was right.
+SKIPPABLE = ("test-arm-again", "docker", "fmt", "release-notes", "clippy", "docs", "plugin-size",
+             "plugin-host")
 
 
 def api(path, payload=None, paginate=False):
@@ -68,7 +71,7 @@ def update(results, repo, sha, run_id, request=api):
     failed = sorted(job for job, value in results.items()
                     if value["result"] != "success"
                     and not (job in again and value["result"] == "skipped")
-                    and not (job in ("test-arm-again", "docker") and value["result"] == "skipped")
+                    and not (job in SKIPPABLE and value["result"] == "skipped")
                     and not (job == "test-arm" and value["result"] in ("failure", "cancelled")
                              and results["test-arm-again"]["result"] == "success"))
     pages = request(f"repos/{repo}/issues?state=all&per_page=100", paginate=True)

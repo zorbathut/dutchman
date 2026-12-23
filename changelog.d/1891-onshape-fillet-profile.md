@@ -1,2 +1,3 @@
 ### History
-- Preserve ordinary circular fillets when the design layer leaves their optional section profile null.
+
+- Ordinary circular Onshape fillets that state no section shape rebuild again.

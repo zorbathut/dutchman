@@ -1,3 +1,3 @@
 ### History
 
-- Retain explicit sketch endpoint points alongside their curves when reading Onshape sketches.
+- Onshape sketches keep the end points stored beside their curves.

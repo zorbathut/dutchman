@@ -19,7 +19,8 @@ trap 'rm -rf "$work"' EXIT
 status=0
 for case in "$@"; do
     input=${case%%=*} expected=${case#*=}
-    name=$(basename "${input%.*}")
+    # The whole file name: cube.ipt and cube.eprt must not write to the same design.
+    name=$(basename "$input")
     output="$work/$name.solidcraft"
     conversion_status=0
     "$dutchman" convert --import-only --solidcraft "$sc" "$input" "$output" || conversion_status=$?

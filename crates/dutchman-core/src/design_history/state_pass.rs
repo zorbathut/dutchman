@@ -199,6 +199,7 @@ pub(super) fn read(
     let mut entities = BTreeMap::new();
     let mut target_producers = BTreeMap::new();
     let mut target_windows = BTreeMap::new();
+    let mut step_changes = BTreeMap::new();
     let mut datum_inputs = BTreeSet::new();
     let mut imports = imported::Answers::default();
     for (_, read) in reads {
@@ -345,6 +346,11 @@ pub(super) fn read(
                 if first_import.is_some_and(|first| at >= first) {
                     imports.read(plan, index, id);
                 }
+                // Read here, while the states are at hand. Whether the producer it names made
+                // several bodies is only known once every producer is read.
+                if plan.named_targets(id).next().is_some() {
+                    step_changes.insert(id.clone(), index.changed_bodies(id));
+                }
                 let (step, bodies) = step(index, id, may_be_empty.contains(id));
                 result_bodies.insert(at, bodies);
                 steps.insert(id.clone(), step);
@@ -430,16 +436,8 @@ pub(super) fn read(
     plan.target_producers = target_producers;
     plan.target_windows = target_windows;
     plan.datum_inputs = datum_inputs;
-    // Which steps these are shows once the producers are read, and they are few.
-    let mut changed = plan.targets_one_of_several();
-    changed.sort_by_cached_key(|id| index.step_visit(id));
-    plan.step_changes = changed
-        .into_iter()
-        .map(|id| {
-            let bodies = index.changed_bodies(&id);
-            (id, bodies)
-        })
-        .collect();
+    step_changes.retain(|id, _| plan.targets_one_of_several(id));
+    plan.step_changes = step_changes;
     plan.collect_pinned_faces(&extents, extent_faces);
     imported::prepare(plan, index.document(), &imports);
     index.release_states();

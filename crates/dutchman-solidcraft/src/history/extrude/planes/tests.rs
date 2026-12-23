@@ -4,9 +4,14 @@ use super::*;
 fn plane(height: f64, slope: f64) -> Value {
     let length = slope.hypot(1.0);
     json!({"termination": {"kind": "to_plane", "plane": {
-        "origin": [0.0, 0.0, height],
-        "normal": [-slope / length, 0.0, 1.0 / length],
-        "u_axis": [1.0 / length, 0.0, slope / length]}}})
+        "origin": {"x": 0.0, "y": 0.0, "z": height},
+        "normal": {"x": -slope / length, "y": 0.0, "z": 1.0 / length},
+        "u_axis": {"x": 1.0 / length, "y": 0.0, "z": slope / length}}}})
+}
+
+/// The origin of the plane of `side`, as SolidCraft takes a point.
+fn origin(side: &Value) -> Value {
+    json!(v3(side.pointer("/termination/plane/origin")))
 }
 
 fn base(forward: bool) -> Base {
@@ -48,8 +53,8 @@ fn two_slanted_planes_become_from_and_to_object_in_either_order() {
         let out = mapped(&between(first.clone(), second.clone()), &base(true))
             .unwrap()
             .unwrap();
-        assert_eq!(out["to"], first["termination"]["plane"]["origin"]);
-        assert_eq!(out["from"], second["termination"]["plane"]["origin"]);
+        assert_eq!(out["to"], origin(&first));
+        assert_eq!(out["from"], origin(&second));
         assert_eq!(out["to_ref"]["type"], "plane");
         assert_eq!(out["from_ref"]["plane"]["type"], "custom");
     }

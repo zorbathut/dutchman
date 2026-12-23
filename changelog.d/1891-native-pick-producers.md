@@ -1,5 +1,5 @@
 ### History
 
-- Preserve producing-feature dependencies when resolving native history picks.
-- Refuse Onshape native picks with ambiguous producers and holes with unstated controls.
-- Preserve proved input-line producer dependencies for revolve axes.
+- Rebuilt steps keep their link to the earlier steps whose edges, faces, or lines they pick.
+- An Onshape pick that could come from more than one step, and a hole with settings the file
+  doesn't state, stop the history with that reason.

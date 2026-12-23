@@ -746,7 +746,8 @@ fn check_options(feature: &Value) -> Mapping<()> {
                 "oppositeDirection" | "symmetric" | "startOffset" | "startOffsetOppositeDirection"
             ),
             "revolve" => matches!(key, "fullRevolve" | "oppositeDirection"),
-            "fillet" => key == "tangentPropagation",
+            // `map` refuses the form of allowEdgeOverflow that differs, the one turned off.
+            "fillet" => matches!(key, "tangentPropagation" | "allowEdgeOverflow"),
             "chamfer" => matches!(key, "tangentPropagation" | "oppositeDirection"),
             // Holes are drilled from their sketch plane, which startFromSketch states.
             "hole" => matches!(
@@ -1420,13 +1421,8 @@ mod option_tests {
             ),
             (
                 "fillet",
-                vec!["tangentPropagation"],
-                vec![
-                    "isVariable",
-                    "allowEdgeOverflow",
-                    "isAsymmetric",
-                    "smoothCorners",
-                ],
+                vec!["tangentPropagation", "allowEdgeOverflow"],
+                vec!["isVariable", "isAsymmetric", "smoothCorners"],
                 vec![
                     "defaultsChanged",
                     "partialOppositeParameter",

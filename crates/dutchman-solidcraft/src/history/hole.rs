@@ -26,7 +26,7 @@ pub(crate) fn map(
         .map(|selection| {
             if ctx.target_version < crate::SolidCraftVersion::V0_69_0 {
                 return Err(
-                    "scoped hole targets are not supported yet by this SolidCraft version"
+                    "a hole that cuts only some of the bodies needs SolidCraft 0.69 or newer; choose a newer target to keep this feature editable"
                         .to_owned(),
                 );
             }
@@ -1226,14 +1226,15 @@ fn sketch_placements(
     Ok((position, direction, points))
 }
 
-/// Sketch locations that keep following their sketch, the first one's position, the drill
-/// direction (`direction`, else against the sketch normal) and every location's position.
-fn sketch_locations(
-    feature: &Value,
+/// A mapped sketch and points of it: their ids and positions in the sketch.
+pub(super) type PickedLocations<'c> = (&'c Mapped, Vec<(String, [f64; 2])>);
+
+/// The earlier mapped sketch `definition`'s `profile` picks points of, and those points: their
+/// ids and positions in the sketch, in its order. Holes and point patterns both read picks here.
+pub(super) fn picked_locations<'c>(
     definition: &Value,
-    ctx: &Context,
-    direction: Option<V3>,
-) -> Result<(V3, V3, Option<Value>, Vec<V3>), String> {
+    ctx: &'c Context,
+) -> Result<PickedLocations<'c>, String> {
     let profile = definition.get("profile").unwrap_or(&Value::Null);
     let kind = profile.get("kind").and_then(Value::as_str);
     let value = profile.get("value").unwrap_or(&Value::Null);
@@ -1293,6 +1294,18 @@ fn sketch_locations(
         )
     };
     let locations = locations(sketch, definition.get("profile_filter"), selected.as_ref())?;
+    Ok((sketch, locations))
+}
+
+/// Sketch locations that keep following their sketch, the first one's position, the drill
+/// direction (`direction`, else against the sketch normal) and every location's position.
+fn sketch_locations(
+    feature: &Value,
+    definition: &Value,
+    ctx: &Context,
+    direction: Option<V3>,
+) -> Result<(V3, V3, Option<Value>, Vec<V3>), String> {
+    let (sketch, locations) = picked_locations(definition, ctx)?;
     let first = locations
         .first()
         .ok_or("its sketch has no points to drill at")?;
@@ -4341,8 +4354,9 @@ mod stored_first_tests {
         });
         let mut model = slanted();
         let mut ctx = Context::testing(&model);
+        // Its place in the history is known, and nothing comes after it.
         let out = map(
-            &json!({"name":"Bore"}),
+            &json!({"name":"Bore","ordinal":1}),
             &definition,
             &mut ctx,
             &mut Report::default(),

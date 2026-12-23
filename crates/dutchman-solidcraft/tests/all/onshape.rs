@@ -149,22 +149,28 @@ impl SolidCraftEvaluator for Measurements {
     fn evaluate(&self, design: &[u8], _: Duration, label: &str) -> Result<Value, String> {
         self.calls.lock().unwrap().push(label.to_owned());
         if label == "original" {
+            // The one live feature is the original; a stored body has a STEP of its own.
+            let doc = document(design);
+            let live: Vec<_> = doc["features"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|feature| feature["suppressed"] != true)
+                .collect();
+            assert_eq!(live.len(), 1, "{doc}");
+            assert_eq!(live[0]["type"], "import", "{doc}");
             let mut archive = zip::ZipArchive::new(Cursor::new(design)).unwrap();
-            let mut found = false;
-            for i in 0..archive.len() {
-                let mut entry = archive.by_index(i).unwrap();
-                if entry.name().unwrap().ends_with(".step") {
-                    let mut data = String::new();
-                    entry.read_to_string(&mut data).unwrap();
-                    // Only the PRODUCT id changes; names and geometry remain byte-identical.
-                    assert_eq!(
-                        data,
-                        self.step.replace("PRODUCT('export',", "PRODUCT('root',")
-                    );
-                    found = true;
-                }
-            }
-            assert!(found, "the verifier must receive export.step");
+            let mut data = String::new();
+            archive
+                .by_name(live[0]["step_blob"].as_str().unwrap())
+                .unwrap()
+                .read_to_string(&mut data)
+                .unwrap();
+            // Only the PRODUCT id changes; names and geometry remain byte-identical.
+            assert_eq!(
+                data,
+                self.step.replace("PRODUCT('export',", "PRODUCT('root',")
+            );
         }
         let shifted = label == "history" && self.mismatch == "position";
         let resized = label == "history" && self.mismatch == "box";
@@ -1452,15 +1458,10 @@ fn typed_one_side_walls_map_every_stated_side_from_the_design_record() {
 fn thin_outputs_without_profile_curves_are_refused_by_name() {
     let _integration_test = crate::parallel_test();
     // A whole sketch with only construction geometry projects, but cannot supply the
-    // thin writer with any profile curves. An empty pick stops at the projection.
-    for (whole_sketch, projects, expected) in [
-        (
-            true,
-            true,
-            "typed thin extrusion's profile/curves is not supported yet",
-        ),
-        (false, false, "its profile is not a named pick"),
-    ] {
+    // thin writer with any profile curves. An empty pick stops at the projection, and the
+    // thin writer still names the operand it cannot use.
+    let expected = "typed thin extrusion's profile/curves is not supported yet";
+    for (whole_sketch, projects) in [(true, true), (false, false)] {
         let (mut model, mut report) = thin_bundle(false, false, 0.0);
         let mut wire = serde_json::to_value(&model.ir).unwrap();
         let profile =
@@ -1501,6 +1502,13 @@ fn thin_outputs_without_profile_curves_are_refused_by_name() {
             "{expected}: {:?}",
             report.outcome()
         );
+        if !projects {
+            assert!(report.outcome().unwrap().features.iter().any(|f| f
+                .stated
+                .as_ref()
+                .and_then(|stated| stated.reason.as_deref())
+                == Some("its profile is not a named pick")));
+        }
     }
 }
 
@@ -1845,12 +1853,9 @@ fn derived_boolean_requires_captured_results() {
         .iter()
         .any(|feature| feature["type"] == "combine"));
     assert!(
-        report.losses().iter().any(
-            |loss| loss.detail.contains("captured earlier feature result")
-                || loss
-                    .detail
-                    .contains("no resolved body in an earlier evaluation")
-        ),
+        report.losses().iter().any(|loss| loss
+            .detail
+            .contains("a named combine body has no unique earlier stored result")),
         "{report:?}"
     );
 }

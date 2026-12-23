@@ -19,8 +19,28 @@ impl SolidCraftWriter {
     }
 
     /// [`Self::check_opening`]; `record` is off when the caller measures each part against its
-    /// source afterwards.
+    /// source afterwards. No body without a face is written, and a design left without
+    /// features by that is refused.
     pub(crate) fn check_opening_recording(
+        &self,
+        mut bytes: Vec<u8>,
+        report: &mut Report,
+        evaluator: Option<&std::sync::Arc<dyn crate::SolidCraftEvaluator>>,
+        record: bool,
+    ) -> Result<Vec<u8>, Error> {
+        if self.memory_refusal().is_none() {
+            if let Some(bare) = crate::empty_bodies::drop_bare(&bytes) {
+                bare.report(report);
+                bare.record_missing(report);
+                bytes = bare.bytes.unwrap_or(bytes);
+            }
+        }
+        let bytes = self.repair_opening(bytes, report, evaluator, record)?;
+        crate::empty_bodies::nothing_left(&bytes, report)?;
+        Ok(bytes)
+    }
+
+    fn repair_opening(
         &self,
         mut bytes: Vec<u8>,
         report: &mut Report,
@@ -91,7 +111,7 @@ impl SolidCraftWriter {
                     filled_empty = true;
                     if let Some(filled) = crate::empty_bodies::fill(cli.as_ref(), budget, &bytes) {
                         filled.report(report);
-                        if record && report.missing_geometry().next().is_none() {
+                        if record {
                             filled.record_missing(report);
                         }
                         if let Some(rewritten) = filled.bytes {

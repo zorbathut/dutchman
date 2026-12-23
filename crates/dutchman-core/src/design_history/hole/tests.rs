@@ -590,7 +590,7 @@ fn explicit_hole_targets_require_the_complete_unique_input_body_set() {
     let (several, _) = check(listed.clone(), vec![state(json!([body, other, third]))]).unwrap();
     assert_eq!(
         several["value"]["targets"],
-        json!({"kind":"bodies","value":[body, third]})
+        json!({"kind":"bodies","value":[third, body]})
     );
     // A listed body that the input does not hold.
     assert!(check(listed, vec![state(json!([body, other]))]).is_err());
@@ -793,7 +793,8 @@ fn labeled_and_witnessed_points_keep_the_positions_and_qualifiers_still_refuse()
                 &feature_id(2),
                 &plan,
                 &sketches,
-                &mut serde_json::Map::new()
+                &mut serde_json::Map::new(),
+                "a hole point is not resolved"
             )
             .unwrap_err(),
             format!("a point pick states its {field}, which is not projected yet"),

@@ -5250,10 +5250,28 @@ fn slice(
                         })
                 })
     };
+    // A step of a component without bodies, elsewhere than this part, that the stored states show
+    // to change a body: they alone say where it was made, not the outputs it records.
+    let unproven = |row: &Value| {
+        definition.is_some()
+            && !beside(row)
+            && product_definition(row, &root_definitions).is_none()
+            && feature_owner(row).is_some_and(|owner| {
+                Some(owner.as_str()) != definition && bodiless.contains(owner.as_str())
+            })
+            && row
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| state_index?.feature_bodies.get(id))
+                .is_some_and(|changed| !changed.is_empty())
+    };
     // Explicit ownership takes precedence over output links from older files.
     let foreign = |row: &Value| {
         if adopted(row) {
             return false;
+        }
+        if unproven(row) {
+            return true;
         }
         if let Some(owner) = product_definition(row, &root_definitions) {
             return Some(owner) != definition;
@@ -5510,7 +5528,15 @@ fn slice(
             let Some(builders) = binders.get(sketch) else {
                 continue;
             };
-            if builders.iter().any(|id| keep.contains_key(id)) {
+            // A sketch whose steps were made where the part's body is not drawn now has to move,
+            // even when the walk above has already reached the step that builds it.
+            let elsewhere = shown
+                .get(sketch)
+                .is_some_and(|by| by.is_none_or(|by| !poses::close(&by, &IDENTITY)));
+            if builders.iter().any(|id| {
+                keep.contains_key(id)
+                    && (!elsewhere || rows.get(*id).is_some_and(|entry| owned(entry.row)))
+            }) {
                 continue;
             }
             let mut owners = BTreeSet::new();
@@ -7864,7 +7890,9 @@ mod tests {
         };
         let split = json!({"kind": "split", "value": {
             "mode": {"kind": "by_tools",
-                "targets": pick(json!({"kind": "body", "value": "synthetic:cube:body#0"})),
+                "targets": {"at": {"kind": "input"}, "picks": {"kind": "named", "value": [
+                    {"target": {"kind": "native", "value": {}},
+                        "resolved": [{"kind": "body", "value": "synthetic:cube:body#0"}]}]}},
                 "tools": {"kind": "plane", "inputs": [{
                     "role": {"subject": "whole", "relation": {"kind": "coincident"}},
                     "reference": {"kind": "picks", "value": pick(
@@ -8022,7 +8050,8 @@ mod tests {
                 line["definition"] = json!({"kind": "defined", "value": {
                     "form": {"kind": "derived", "value": {"mode": {"kind": "project"},
                         "source": {"at": {"kind": "input"}, "picks": {"kind": "named", "value": [
-                            {"target": {"kind": "body", "value": "synthetic:copy:body#copy"}}]}}}},
+                            {"target": {"kind": "native", "value": {}}, "resolved": [
+                                {"kind": "body", "value": "synthetic:copy:body#copy"}]}]}}}},
                     "solved": solved}});
             }
             let (model, _) = with_layout_sketch(0);
@@ -8046,7 +8075,7 @@ mod tests {
     }
 
     #[test]
-    fn a_parts_own_sketch_that_is_not_read_names_why() {
+    fn a_parts_step_that_takes_unwritten_letters_names_why() {
         use crate::design_history::tests as design;
         let (sketch, mut entities) = design::square_sketch(1, 3);
         entities.push(design::sketch_text(9, 1));
@@ -8078,10 +8107,13 @@ mod tests {
         );
         let (wire, _) = block_of(&model);
         assert!(row_of(&wire["design"]["sketches"], &design::sketch_id(1)).is_some());
-        let label = &row_of(&wire["model"]["features"], &design::feature_id(3)).unwrap()
+        let block = &row_of(&wire["model"]["features"], &design::feature_id(1)).unwrap()
             ["definition"]["value"];
-        let reason = label["value"]["projection_reason"].as_str().unwrap();
-        assert!(reason.contains("defined by a text"), "{reason}");
+        let reason = block["value"]["projection_reason"].as_str().unwrap();
+        assert!(
+            reason.contains("the letters of the sketch text"),
+            "{reason}"
+        );
     }
 
     #[test]
@@ -8809,10 +8841,13 @@ mod tests {
             .sketches
             .iter()
             .any(|s| s.id.as_str() == design::sketch_id(1)));
-        for (moved, stored) in [(true, true), (false, false)] {
-            let part = root_timeline_part(moved, false, stored, false);
-            assert!(!feature_ids(&part).contains(&design::feature_id(1)));
-        }
+        // A component moved since: the stored faces show the sketch where the body still is.
+        let part = root_timeline_part(true, false, true, false);
+        assert_eq!(refusal(&part, &design::feature_id(1)), None);
+        assert_eq!(feature_ids(&part), feature_ids(&explicit));
+        // Without stored states nothing shows where the step was made.
+        let part = root_timeline_part(false, false, false, false);
+        assert!(!feature_ids(&part).contains(&design::feature_id(1)));
         // The first step also built a body outside the part, whose second step needs the body
         // it left: the part names it and stops there, rather than building on another shape.
         let part = root_timeline_part(false, true, true, false);
@@ -8842,10 +8877,21 @@ mod tests {
             assert!(plane(&twice).is_some());
             assert_eq!(plane(&twice), plane(&once));
         }
-        // The two insertions hold the component in different places, so neither says where its
-        // steps are.
+        // The two insertions hold the component in different places. The stored faces still show
+        // where each sketch is in the component's own coordinates.
         let apart = root_timeline_part_placed(false, false, true, false, Some(8.0));
-        assert!(!feature_ids(&apart).contains(&design::feature_id(1)));
+        assert_eq!(feature_ids(&apart), feature_ids(&once));
+        for number in [1, 2] {
+            let plane = |part: &Model| {
+                part.ir
+                    .design
+                    .sketches
+                    .iter()
+                    .find(|sketch| sketch.id.as_str() == design::sketch_id(number))
+                    .map(|sketch| serde_json::to_value(&sketch.plane).unwrap())
+            };
+            assert_eq!(plane(&apart), plane(&once));
+        }
     }
 
     /// Why the slice `part` holds `step` as a refused step, when it does.
@@ -10838,7 +10884,10 @@ mod tests {
             .unwrap()
             .with_of(Meshed::definition(scan)),
         );
-        let mut model = Model { ir, ..model };
+        let mut model = Model {
+            ir: ir.into(),
+            ..model
+        };
         model.assembly = local_assembly(&model).unwrap();
         let found: Vec<_> = empty_parts(&model)
             .into_iter()

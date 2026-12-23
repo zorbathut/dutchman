@@ -1372,7 +1372,7 @@ fn a_boolean_target_named_by_its_feature_is_refused_without_one_held_body() {
     };
     let several = refusal(&first, both);
     assert!(
-        several.contains("named by 1 features and its input holds 2 bodies"),
+        several.contains("named by a feature that made 2 bodies"),
         "{several}"
     );
     let own = refusal(&itself, Value::clone);
@@ -1915,6 +1915,14 @@ fn the_history_readers_get_no_stored_records_of_an_evaluation() {
     assert_eq!(read, stated);
 }
 
+/// The input row of `feature` as the written design states it: without what proves a shell's
+/// side.
+fn written_input(ir: &CadIr, feature: &str) -> Option<Value> {
+    let mut row = input_topology(ir, feature)?;
+    row.as_object_mut()?.remove("shell_complete");
+    Some(row)
+}
+
 /// What the reads since the last call did.
 fn work() -> super::StateWork {
     super::STATE_WORK.take()
@@ -2076,7 +2084,8 @@ fn a_projection_composes_and_samples_each_state_of_a_long_history_once() {
         let inputs = implicit_inputs(&rows);
         for row in [inputs[0], inputs[70], inputs[inputs.len() - 1]] {
             let id = row["input_of"].as_str().unwrap();
-            assert_eq!(input_topology(&ir, id).as_ref(), Some(row), "{stored:?}");
+            let row = crate::state_parts::whole(&rows, row);
+            assert_eq!(written_input(&ir, id).as_ref(), Some(&*row), "{stored:?}");
         }
         // Each blend has the two positions it pins, one of them named twice.
         let pinned: Vec<&Value> = rows["feature_input_topologies"]
@@ -2110,7 +2119,11 @@ fn a_projection_composes_and_samples_each_state_of_a_long_history_once() {
 fn a_missing_state_ends_the_states_built_on_it_and_is_not_tried_again() {
     // The state after step 40 is stated without content.
     let mut ir = long_history(Stored::Forward);
-    ir.design.evaluations[39].content = None;
+    for evaluation in &mut ir.design.evaluations {
+        if evaluation.id.as_str() == "test:design:evaluation#40" {
+            evaluation.content = None;
+        }
+    }
     work();
     let (rows, _) = crate::design_history::project(&ir, &mut crate::Report::default()).unwrap();
     let done = work();
@@ -2121,7 +2134,8 @@ fn a_missing_state_ends_the_states_built_on_it_and_is_not_tried_again() {
     let inputs = implicit_inputs(&rows);
     let last = inputs[inputs.len() - 1];
     assert_eq!(last["input_of"], feature_id(41));
-    assert_eq!(Some(last), input_topology(&ir, &feature_id(41)).as_ref());
+    let last = crate::state_parts::whole(&rows, last);
+    assert_eq!(Some(&*last), written_input(&ir, &feature_id(41)).as_ref());
 
     // The first state builds on a position the design does not have: composing it fails, once.
     let mut wire = serde_json::to_value(&long_history(Stored::Forward)).unwrap();
@@ -2816,7 +2830,7 @@ fn unnamed_loft(boolean: Value) -> Value {
         json!({"form": {"kind": "profile", "at": {"kind": "input"}, "picks": {"kind": "named",
             "value": [{"target": {"kind": "native", "value": {"within": {"kind": "sketch",
                 "value": sketch_id(n)}}},
-                "native": {"codec": "test", "value": {"kind": "integer", "value": 7}}}]}}})
+                "native": {"codec": "test", "value": {"kind": "integers", "value": [7]}}}]}}})
     };
     let loft = json!({"kind": "loft", "value": {"sections": [section(1), section(2)],
         "cross": [], "guides": [], "shape": {},
@@ -3356,7 +3370,7 @@ fn steps_on_an_unchanged_body_share_the_entries_of_their_input_rows() {
     let mut held = None;
     for row in rows {
         let feature = row["input_of"].as_str().unwrap();
-        let sampled = input_topology(&ir, feature).unwrap();
+        let sampled = written_input(&ir, feature).unwrap();
         // A reader sees the row as it was sampled.
         assert_eq!(*crate::state_parts::whole(&model, row), sampled);
         let entries: usize = [
@@ -3540,7 +3554,13 @@ fn the_pass_marks_a_corner_whose_step_changes_the_stored_body() {
 fn a_window_ends_at_the_next_state_that_resolves() {
     let mut ir = long_history(Stored::Whole);
     // The states after steps 3 to 6 build on a position the design does not have.
-    for evaluation in &mut ir.design.evaluations[2..6] {
+    let unresolved = [3, 4, 5, 6].map(|n| format!("test:design:evaluation#{n}"));
+    for evaluation in ir
+        .design
+        .evaluations
+        .iter_mut()
+        .filter(|evaluation| unresolved.iter().any(|id| id == evaluation.id.as_str()))
+    {
         evaluation.content.as_mut().unwrap().base =
             serde_json::from_value(json!({"kind":"current","value":
                 {"kind":"after","value":{"kind":"feature","value":feature_id(999)}}}))
@@ -3747,6 +3767,75 @@ fn a_move_after_an_unstored_change_or_an_unsure_state_is_refused() {
     }
 }
 
+/// The records of `earlier` renamed to `name` and placed `x` along X.
+fn placed_copy(earlier: &Value, name: &str, x: f64) -> Value {
+    let mut copy: Value = serde_json::from_str(
+        &earlier
+            .to_string()
+            .replace("synthetic:earlier:", &format!("synthetic:{name}:")),
+    )
+    .unwrap();
+    copy["bodies"][0]["transform"] = json!([
+        [1.0, 0.0, 0.0, x],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0]
+    ]);
+    copy
+}
+
+fn joined(first: &Value, second: &Value) -> Value {
+    let mut all = first.clone();
+    for (arena, rows) in second.as_object().unwrap() {
+        all[arena]
+            .as_array_mut()
+            .unwrap()
+            .extend(rows.as_array().unwrap().clone());
+    }
+    all
+}
+
+#[test]
+fn the_pieces_of_a_body_are_what_the_next_state_adds() {
+    let body = "synthetic:earlier:body#0";
+    let pieces = |ir: &CadIr| super::StateIndex::new(ir).pieces_of(&feature_id(2), body);
+    let split = history(|earlier, _| {
+        let after = joined(
+            &placed_copy(earlier, "left", -20.0),
+            &placed_copy(earlier, "right", 20.0),
+        );
+        vec![state(1, 1, earlier), state(2, 2, &after)]
+    });
+    let found = pieces(&split).unwrap();
+    let ids: Vec<&str> = found.iter().map(|piece| piece.id.as_str()).collect();
+    assert_eq!(ids, ["synthetic:left:body#0", "synthetic:right:body#0"]);
+    for piece in &found {
+        assert_eq!(piece.vertices.len(), 8);
+        assert_eq!(piece.flat_faces.len(), 6);
+    }
+    // Each piece is placed by its own transform.
+    assert!(found[0].vertices.iter().all(|at| at[0] < 0.0));
+    assert!(found[1].vertices.iter().all(|at| at[0] > 0.0));
+    assert!(found[1].flat_faces.iter().all(|(at, _)| at[0] > 0.0));
+
+    // Another body that stays as it is does not matter; one that changes does.
+    for (changed, reason) in [(false, None), (true, Some("another body changes"))] {
+        let ir = history(|earlier, _| {
+            let other = placed_copy(earlier, "other", 50.0);
+            let piece = placed_copy(earlier, "left", 0.0);
+            let after = if changed {
+                piece
+            } else {
+                joined(&piece, &other)
+            };
+            vec![state(1, 1, &joined(earlier, &other)), state(2, 2, &after)]
+        });
+        match reason {
+            None => assert_eq!(pieces(&ir).unwrap().len(), 1),
+            Some(reason) => assert!(pieces(&ir).unwrap_err().contains(reason)),
+        }
+    }
+}
+
 #[test]
 fn a_move_with_an_unresolved_end_point_names_it() {
     let open = json!({"inputs":[],"after":[],"resolved_in":{}});
@@ -3758,4 +3847,41 @@ fn a_move_with_an_unresolved_end_point_names_it() {
         messages.contains("the end point of its body transform is not resolved"),
         "{messages}"
     );
+}
+
+#[test]
+fn a_missing_or_unchanged_result_shows_no_pieces() {
+    let body = "synthetic:earlier:body#0";
+    for (case, reason) in [
+        (0, "does not store the bodies"),
+        (1, "still holds the whole body"),
+        (2, "holds no piece"),
+        (3, "does not store the bodies"),
+        (4, "does not store the bodies"),
+    ] {
+        let ir = history(|earlier, nothing| {
+            let before = state(1, 1, earlier);
+            match case {
+                0 => vec![before],
+                1 => vec![before, state(2, 2, earlier)],
+                2 => vec![before, state(2, 2, nothing)],
+                // Two results for one step decide nothing.
+                3 => vec![before, state(2, 2, nothing), state(3, 2, earlier)],
+                _ => {
+                    let mut after = state(2, 2, &placed_copy(earlier, "left", 0.0));
+                    after["status"] = json!("stale");
+                    vec![before, after]
+                }
+            }
+        });
+        let why = super::StateIndex::new(&ir)
+            .pieces_of(&feature_id(2), body)
+            .unwrap_err();
+        assert!(why.contains(reason), "case {case}: {why}");
+    }
+    let ir = history(|earlier, nothing| vec![state(1, 1, earlier), state(2, 2, nothing)]);
+    let why = super::StateIndex::new(&ir)
+        .pieces_of(&feature_id(2), "synthetic:absent:body#0")
+        .unwrap_err();
+    assert!(why.contains("not in the state before"), "{why}");
 }

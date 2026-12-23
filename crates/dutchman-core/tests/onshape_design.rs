@@ -382,6 +382,72 @@ fn assembly_unavailable_external_document_keeps_captured_instances() {
         .any(|loss| loss.code.as_deref() == Some("onshape/assembly.reference-unresolved")));
 }
 
+/// The assembly with instance `one` taken from the fetched Part Studio of another document. Its
+/// export has a comment of its own, so it can't be taken for a local studio's.
+fn with_referenced_part(bytes: &[u8]) -> (Vec<u8>, String) {
+    let local = changed(bytes, |path, value| {
+        if path == "assemblies/assembly/definition.json" {
+            let instance = &mut value["rootAssembly"]["instances"][0];
+            instance["documentId"] = json!("remote");
+            instance["documentVersion"] = json!("v");
+            instance["elementId"] = json!("studio");
+        } else if path == "manifest.json" {
+            value["external_format"] = json!(1);
+            value["external"] = json!([{"documentId":"remote", "elementId":"studio",
+                "versionId":"v", "configuration":"", "fetched":"external/0"}]);
+        }
+    });
+    let mut step = String::new();
+    let mut zip = zip::ZipWriter::new_append(Cursor::new(local.clone())).unwrap();
+    let mut archive = zip::ZipArchive::new(Cursor::new(local)).unwrap();
+    archive
+        .by_name("partstudios/first/export.step")
+        .unwrap()
+        .read_to_string(&mut step)
+        .unwrap();
+    let step = step.replacen("HEADER;", "HEADER;\n/* referenced studio */", 1);
+    assert!(step.contains("referenced studio"));
+    let members = [
+        ("features.json", json!({"features":[]}).to_string()),
+        (
+            "bodydetails.json",
+            json!({"bodies":[{"id":"part"}]}).to_string(),
+        ),
+        ("export.step", step.clone()),
+    ];
+    for (name, text) in members {
+        zip.start_file(
+            format!("external/0/{name}"),
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(text.as_bytes()).unwrap();
+    }
+    (zip.finish().unwrap().into_inner(), step)
+}
+
+#[test]
+fn a_part_of_another_document_keeps_that_documents_step_export() {
+    let (bytes, step) = with_referenced_part(&assembly_bundle(false));
+    let (model, report) = read(&bytes);
+    let model = model.unwrap();
+    assert!(read_by_codec(&model), "{:?}", report.losses());
+    let assembly = model.assembly.as_ref().unwrap();
+    assert!(assembly.left_out.is_empty(), "{:?}", report.losses());
+    assert_eq!(assembly.placements.len(), 3, "{:?}", report.losses());
+    let export = |index: usize| {
+        assembly.parts[assembly.placements[index].part]
+            .source_step
+            .as_deref()
+    };
+    assert_eq!(export(0), Some(step.as_str()));
+    let (single, _) = read(&plate("MODEL"));
+    let single = single.unwrap();
+    assert!(single.source_step.is_some());
+    assert_eq!(export(1), single.source_step.as_deref());
+    assert_eq!(export(2), single.source_step.as_deref());
+}
+
 /// The first two instances of an assembly bundle, moved into a subassembly.
 fn with_subassembly(bytes: &[u8]) -> Vec<u8> {
     changed(bytes, |path, value| {

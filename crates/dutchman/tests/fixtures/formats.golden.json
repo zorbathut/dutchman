@@ -142,6 +142,30 @@
       "words": "reads geometry"
     },
     {
+      "converts": "flat-faceted solids rebuilt from the display mesh; no exact curved surfaces, no feature history",
+      "extension": "eprt",
+      "extensions": [
+        "eprt"
+      ],
+      "id": "edrawings_part",
+      "level": "L2",
+      "name": "eDrawings part (.eprt)",
+      "status": "converts",
+      "words": "reads geometry"
+    },
+    {
+      "converts": "flat-faceted solids rebuilt from the display mesh, with part placements and names from the one file; no exact curved surfaces, no feature history",
+      "extension": "easm",
+      "extensions": [
+        "easm"
+      ],
+      "id": "edrawings_assembly",
+      "level": "L2",
+      "name": "eDrawings assembly (.easm)",
+      "status": "converts",
+      "words": "reads geometry"
+    },
+    {
       "converts": "geometry; sketches and extrusions as editable history where they map",
       "extension": "AD_PRT",
       "extensions": [

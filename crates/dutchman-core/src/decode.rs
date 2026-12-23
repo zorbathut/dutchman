@@ -632,6 +632,20 @@ fn solid_edge_history_note(format: Format, ir: &cadmpeg_ir::CadIr, report: &mut 
     report.push_at(Stage::Decode, Severity::Degraded, "feature history", detail);
 }
 
+/// Says in the report that an eDrawings file converts to shapes only: it stores a display mesh
+/// and no feature history.
+fn edrawings_note(format: Format, report: &mut Report) {
+    if !matches!(format, Format::EdrawingsPart | Format::EdrawingsAssembly) {
+        return;
+    }
+    report.push_at(
+        Stage::Decode,
+        Severity::Degraded,
+        "feature history",
+        "eDrawings support is new; compare the result with the original. eDrawings files hold shapes without history: flat-faceted solids are written, with no exact curved surfaces, features, sketches, or parameters",
+    );
+}
+
 /// Says in the report that an Alibre part's body arrives as geometry only, when cadmpeg's reader
 /// produced no feature rows for it. A part with history rows reports what stopped per feature.
 fn alibre_history_note(format: Format, ir: &cadmpeg_ir::CadIr, report: &mut Report) {
@@ -1493,6 +1507,7 @@ fn decode_native(
     crate::cam_note::record(&ir, report);
     solid_edge_history_note(format, &ir, report);
     alibre_history_note(format, &ir, report);
+    edrawings_note(format, report);
     if format == Format::FreeCadDocument {
         crate::source_errors::record(&ir, report);
     }
@@ -1726,6 +1741,18 @@ impl StudioSteps {
             studio = Some(here);
         }
         self.steps.get(studio?).cloned()
+    }
+
+    /// [`Self::for_bodies`] when `bodies` are every body of that studio. A part cut out of a
+    /// studio with others has none: the export would bring the other parts along.
+    #[cfg(any(feature = "onshape", test))]
+    pub(crate) fn for_whole_studio(&self, bodies: &[&str]) -> Option<String> {
+        let own: std::collections::BTreeSet<&str> = bodies.iter().copied().collect();
+        let studio = self.studio_of.get(*own.first()?)?;
+        let all = self.studio_of.values().filter(|of| *of == studio).count();
+        (own.len() == all)
+            .then(|| self.for_bodies(own.iter().copied()))
+            .flatten()
     }
 }
 
@@ -4757,6 +4784,18 @@ mod tests {
         assert_eq!(steps.for_bodies(["b5"]), None);
         assert_eq!(steps.for_bodies(["unknown"]), None);
         assert_eq!(steps.for_bodies([]), None);
+        assert_eq!(steps.for_whole_studio(&["b1", "b2"]).as_deref(), Some("A"));
+        assert_eq!(steps.for_whole_studio(&["b4"]).as_deref(), Some("X"));
+        for bodies in [
+            &["b1"][..],
+            &["b1", "b1"],
+            &["b1", "b4"],
+            &["b3"],
+            &["b5"],
+            &[],
+        ] {
+            assert_eq!(steps.for_whole_studio(bodies), None, "{bodies:?}");
+        }
         assert_eq!(
             super::studio_prefix("partstudios/a/export.step"),
             Some("partstudios/a")

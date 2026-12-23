@@ -921,7 +921,7 @@ fn literal(value: &ParameterValue) -> Option<String> {
 
 /// `name` if SolidCraft can use it as a parameter name and it is not taken, else a usable
 /// variant of it.
-fn usable_name(name: &str, taken: &BTreeSet<String>) -> String {
+pub(super) fn usable_name(name: &str, taken: &BTreeSet<String>) -> String {
     let mut base: String = name
         .chars()
         .map(|c| {

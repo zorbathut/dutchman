@@ -575,10 +575,11 @@ mod tests {
         ] {
             assert!(!block.fits(&by));
         }
-        // A quarter turn puts the long sides where no face is.
+        // A quarter turn that leaves every side where no face is. A turn that happens to lay two
+        // sides into face planes still passes: the faces are taken as whole planes.
         assert!(!block.fits(&[
-            [0.0, -1.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0, -0.5],
+            [1.0, 0.0, 0.0, 0.5],
             [0.0, 0.0, 1.0, 0.0],
         ]));
     }

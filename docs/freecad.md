@@ -94,20 +94,25 @@ features do not count as consumers. A used datum point or coordinate system need
 separate feature when the dependent sketch carries its resolved plane or a pattern carries
 resolved axes. Resolved datum constructions can carry earlier helpers in the same way.
 Other uses keep the history flattened with a specific placement reason.
-A simple binder over a resolved construction plane can likewise be carried in its attached
-sketches. A binder used by a later feature remains a blocker when its source geometry
-reference is not resolved; the report says `a binder used by a later feature is not mapped yet`.
+A binder over a datum plane can likewise be carried in its attached sketches: a
+`ShapeBinder` with Trace Support off, or a `SubShapeBinder` that is synchronized (or does not
+say) with Relative on, Fuse off, no offset, copy on change disabled, and no placement of its
+own. Other binders used by a later feature remain blockers, including a binder of a solid's
+face and a binder used as a profile; the report says
+`a binder used by a later feature is not mapped yet`.
+
+A second Body keeps its editable history when it is not moved and holds only sketches, such
+binders, and one Pad or other extrusion that starts it. Any other second Body keeps its original
+geometry, and the history of the first Body is kept as a partial history.
+
 A Body that starts with a copy of another object's shape (a base feature, as made from another
 Body, a part's stored solid, or a pattern) keeps its later steps. The copy comes over as an
 imported solid: the shape the document stores for that step, with its placement, not a live
 link to the source, and the report names the source. Copies of copies and several copies of
 one object each take their own stored shape. When later steps follow and the document keeps no
 single solid for the copy as it was before them, the step is refused and the original geometry
-stays. A copy does not lift the one-timeline limit: where a document's Bodies are separate
-timelines of one part, only one of them has its history rebuilt.
-
-A linked copy in another modeling root keeps the earlier primary history as a partial
-history; the other root retains its original geometry.
+stays. A copy does not lift the limit on separate Body timelines of one
+part: beyond the first, only a second Body as described above has its history rebuilt.
 
 MultiTransforms containing resolved mirrors require a target of SolidCraft 0.25 patch 1 or newer
 when a stage patterns or mirrors an earlier stage. Older targets report
@@ -451,8 +456,8 @@ Body. Examples include:
 - Source selections that aren't resolved, profiles picked by a point inside them, and sketches
   with text, conic curves, or a constraint the macro doesn't draw.
 - Intersect operations, and combines across bodies.
-- Extrudes with a thin wall or taper, or from or to a point or face that the source does not
-  resolve, and counterbored, countersunk, or face-ended holes.
+- Extrudes with a thin wall, tapered pockets, extrudes from or to a point or face that the
+  source does not resolve, and counterbored, countersunk, or face-ended holes.
 - Sweeps along body edges or a 3D sketch; fixed-orientation, guided, twisted, scaled, or
   binormal sweeps and lofts; lofts ending at a point; coils about an axis other than Z; and
   hollow coils beside other bodies.
@@ -462,6 +467,8 @@ A hole's thread label and the curves of a 3D sketch are left out of a part that 
 rebuilt, with a note. The report gives one result per source feature, including the reason
 each feature was not rebuilt. `--import-only` keeps every part as STEP and leaves out joints.
 Assemblies retain placements and rebuild supported joints as described below.
+A tapered pad keeps its profile at the drawn size on the sketch plane, so it rebuilds
+with its taper angle where the target SolidCraft release can write it.
 Pattern counts are limited to 10,000. Solid lines drawn corner to
 corner across a profile taken whole (a center rectangle's diagonals, when the source does
 not mark them construction) are left out of the padded profile, which is the same region.

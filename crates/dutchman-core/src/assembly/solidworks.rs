@@ -84,6 +84,50 @@ fn report_configuration_fallback(
     );
 }
 
+/// The bodies an assembly file holds itself, as its only part, when it places no component
+/// that can be written; `None` when it holds none.
+fn own_bodies(model: &Model) -> Result<Option<Assembly>, String> {
+    let bodies: Vec<&str> = model
+        .ir
+        .geometry
+        .bodies
+        .iter()
+        .map(|body| body.id.as_str())
+        .collect();
+    if bodies.is_empty() {
+        return Ok(None);
+    }
+    let document = crate::ir_wire::to_value(&model.ir).map_err(|err| err.to_string())?;
+    let part = only(
+        model,
+        &document,
+        &bodies,
+        HistoryOwner::Root,
+        model.name.clone(),
+    )?;
+    let hidden = all_hidden(&part);
+    let mut assembly = Assembly {
+        own_part: Some(0),
+        parts: vec![part].into(),
+        placements: vec![Placement {
+            unproven: false,
+            hidden,
+            name: None,
+            part: 0,
+            transform: IDENTITY,
+        }],
+        joints: Vec::new(),
+        left_out: Vec::new(),
+        held: Vec::new(),
+        joint_notes: Vec::new(),
+        stored_placements: Vec::new(),
+        identities: vec![None],
+        definitions: vec![None],
+    };
+    assembly.remember_placements();
+    Ok(Some(assembly))
+}
+
 pub(super) fn resolve(
     model: &Model,
     input: &Path,
@@ -258,18 +302,20 @@ pub(super) fn resolve(
             }
         )));
     }
-    let mut assembly = local_components_with_threads(
+    let components = local_components_with_threads(
         model,
         &external,
         finder.threads,
         finder.part_positions,
         report,
     )
-    .map_err(Error::Assembly)?
-    .map(|(assembly, _)| assembly)
-    .ok_or_else(|| {
-        Error::Assembly("no component placements could be read from the assembly".to_owned())
-    })?;
+    .map_err(Error::Assembly)?;
+    let mut assembly = match components {
+        Some((assembly, _)) => assembly,
+        None => own_bodies(model).map_err(Error::Assembly)?.ok_or_else(|| {
+            Error::Assembly("no component placements could be read from the assembly".to_owned())
+        })?,
+    };
     // Layout numbers are local to this component-tree build. Distinct assembly files
     // must not make unrelated leaf parts share a writer definition just because both
     // were assigned layout 0. Already resolved external trees keep their own namespace.
@@ -488,6 +534,48 @@ mod tests {
         assert_eq!(base.name, original_name);
         assert!(std::rc::Rc::ptr_eq(&base, &load(None)));
         assert!(std::rc::Rc::ptr_eq(&selected, &load(Some("Tall"))));
+    }
+
+    #[test]
+    fn an_assembly_that_places_nothing_keeps_the_bodies_it_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let cube = cube();
+        let mut suppressed = occurrence(1, "Pin.SLDPRT", json!({"kind":"root"}));
+        suppressed["suppressed"] = json!(true);
+        for own in [true, false] {
+            let mut wire = assembly_wire(&cube, vec![suppressed.clone()]);
+            if own {
+                wire["geometry"]["bodies"] =
+                    crate::ir_wire::to_value(&cube.ir).unwrap()["geometry"]["bodies"].clone();
+            }
+            let source = Model {
+                ir: crate::test_products::read(&wire).into(),
+                ..cube.clone()
+            };
+            std::fs::write(dir.path().join("Pin.SLDPRT"), b"").unwrap();
+            let decode = |_: Format, _: &Path, _: &mut Report| Ok(cube.clone());
+            let result = resolve(
+                &source,
+                &dir.path().join("Top.SLDASM"),
+                &mut Report::default(),
+                &decode,
+                &Finder::new(&PartSearch::project(dir.path())),
+                &mut Vec::new(),
+                &mut SolidWorksReads::new(),
+            );
+            if own {
+                let assembly = result.unwrap().unwrap();
+                assert_eq!(assembly.own_part, Some(0));
+                assert_eq!(assembly.placements.len(), 1);
+                assert_eq!(
+                    assembly.parts[0].ir.geometry.bodies.len(),
+                    cube.ir.geometry.bodies.len()
+                );
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("no component placements"), "{error}");
+            }
+        }
     }
 
     #[test]

@@ -40,6 +40,10 @@ pub(crate) const STORED_EXACT: (f64, f64) = (0.5, 0.01);
 /// A body the source stores with a box over sampled points: the same two numbers.
 pub(crate) const STORED_SAMPLED: (f64, f64) = (1.0, 0.02);
 
+/// The relative difference at which two replays no longer hold the same solid. Both are measured
+/// by the same SolidCraft, so only rounding separates two measurements of one solid.
+pub(crate) const SAME_SOLID_RELATIVE: f64 = 1e-6;
+
 /// A body volume, in cubic millimeters, below which SolidCraft gives the body none.
 pub(crate) const NO_VOLUME_MM3: f64 = 1e-6;
 
@@ -145,7 +149,7 @@ pub fn report() -> Value {
             "parameter_scale_floor": 1.0,
             "centroid_min_mm": POSITION_MIN_MM,
             "centroid_diagonal_relative": POSITION_DIAGONAL_RELATIVE,
-            "counts": "raw kernel counts are informational; available merged analytic face counts must match; edge counts are informational; free-form or mesh totals are not compared; analytic surface-kind counts must match when available, or meet source minimums when the source has free-form faces",
+            "counts": "raw kernel counts are informational; available merged analytic face counts must match, except that the pieces of a face split by a live step may stay apart when the raw counts are equal; edge counts are informational; free-form or mesh totals are not compared; analytic surface-kind counts must match when available, or meet source minimums when the source has free-form faces",
             "manifold": "not checked: no explicit evaluator result",
         },
         "stored_bodies": {

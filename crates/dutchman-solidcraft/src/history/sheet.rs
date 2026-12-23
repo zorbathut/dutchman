@@ -1040,6 +1040,20 @@ fn solidcraft_position(
     }
 }
 
+/// What a flange's refusal adds when the bend position is one that [`edge_candidates`] could not
+/// try on `target`: material outside the edge, where the source states no position.
+pub(super) fn untried_position(
+    definition: &Value,
+    target: crate::SolidCraftVersion,
+) -> &'static str {
+    let unstated = definition.get("bend_position").is_none_or(Value::is_null);
+    if unstated && !crate::VersionGate::FlangeMaterialOutside.supported(target) {
+        "; a flange with its material outside the edge was not tried, because it needs SolidCraft 0.69 or newer"
+    } else {
+        ""
+    }
+}
+
 /// The selection kind of a flange whose edge was not read from the source.
 pub(super) const UNSTATED_EDGE: &str = "unread";
 /// What such a flange's refusals start with. The source may well state the edge.
@@ -3778,5 +3792,23 @@ mod stacked_tests {
             .unwrap_err()
             .contains("earlier features changed"));
         }
+    }
+}
+
+#[cfg(test)]
+mod untried_position_tests {
+    use super::*;
+
+    #[test]
+    fn a_position_that_could_not_be_tried_names_its_release() {
+        let older: crate::SolidCraftVersion = "0.68.0".parse().unwrap();
+        let unstated = serde_json::json!({"bend_position": null});
+        assert!(untried_position(&unstated, older).contains("needs SolidCraft 0.69 or newer"));
+        assert_eq!(
+            untried_position(&unstated, crate::SolidCraftVersion::V0_69_0),
+            ""
+        );
+        let stated = serde_json::json!({"bend_position": "inside"});
+        assert_eq!(untried_position(&stated, older), "");
     }
 }

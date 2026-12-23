@@ -862,7 +862,10 @@ fn a_helix_without_a_hand_is_refused() {
 fn a_spiral_that_states_its_start_is_refused() {
     let stated = law("pitch_turns", ("pitch", 7.0), ("turns", 3.0));
     let mut helix = helix_definition(&stated, "right", along(RADIUS, 0.0));
-    helix["shape"]["kind"] = json!("spiral");
+    // A spiral law states its values beside its tag.
+    helix["shape"] = json!({"kind": "spiral", "value": {"law": {"kind": "pitch_turns",
+        "pitch": {"kind": "literal", "value": 7.0},
+        "turns": {"kind": "literal", "value": 3.0}}}});
     let rows = history(&helix, [RADIUS, 0.0]);
     let sweep = operation_of(&rows[2]);
     assert_eq!(sweep["kind"], "native", "{sweep}");

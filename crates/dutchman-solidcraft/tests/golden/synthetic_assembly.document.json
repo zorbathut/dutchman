@@ -1,0 +1,244 @@
+{
+  "components": [
+    {
+      "id": 1,
+      "name": "Cube-1",
+      "parent": 0
+    },
+    {
+      "id": 3,
+      "name": "Group A",
+      "parent": 0
+    },
+    {
+      "id": 4,
+      "name": "Group B",
+      "parent": 3
+    },
+    {
+      "id": 5,
+      "name": "Box-1",
+      "parent": 4
+    }
+  ],
+  "features": [
+    {
+      "component": 1,
+      "file": "synthetic_assembly.easm",
+      "id": 2,
+      "name": "body0",
+      "step": "",
+      "step_blob": "blobs/<sha256-0>.step",
+      "suppressed": false,
+      "type": "import"
+    },
+    {
+      "component": 5,
+      "file": "synthetic_assembly.easm",
+      "id": 6,
+      "name": "body1",
+      "step": "",
+      "step_blob": "blobs/<sha256-1>.step",
+      "suppressed": false,
+      "type": "import"
+    }
+  ],
+  "format": "solidcraft/23",
+  "name": "synthetic_assembly",
+  "next_id": 14,
+  "occurrences": [
+    {
+      "component": 5,
+      "grounded": false,
+      "id": 7,
+      "name": "Box-1",
+      "parent": 4,
+      "transform": [
+        [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          -1.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          -0.0,
+          1.0,
+          0.0
+        ],
+        [
+          50.00000074505806,
+          19.999999552965164,
+          9.999999776482582,
+          1.0
+        ]
+      ]
+    },
+    {
+      "component": 4,
+      "grounded": false,
+      "id": 8,
+      "name": "Group B",
+      "parent": 3,
+      "transform": [
+        [
+          1.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          1.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ]
+    },
+    {
+      "component": 1,
+      "grounded": false,
+      "id": 9,
+      "name": "Cube-2",
+      "parent": 3,
+      "transform": [
+        [
+          1.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          1.0,
+          0.0
+        ],
+        [
+          0.0,
+          29.999999329447746,
+          0.0,
+          1.0
+        ]
+      ]
+    },
+    {
+      "component": 1,
+      "grounded": false,
+      "id": 10,
+      "name": "Cube-1",
+      "parent": 0,
+      "transform": [
+        [
+          1.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          1.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ]
+    },
+    {
+      "component": 3,
+      "grounded": false,
+      "id": 11,
+      "name": "Group A",
+      "parent": 0,
+      "transform": [
+        [
+          1.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          1.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ]
+    }
+  ],
+  "params": [],
+  "timeline_groups": [
+    {
+      "features": [
+        2
+      ],
+      "id": 12,
+      "name": "Cube-1",
+      "parent": null
+    },
+    {
+      "features": [
+        6
+      ],
+      "id": 13,
+      "name": "Group A",
+      "parent": null
+    }
+  ],
+  "units": "mm",
+  "visibility": {
+    "hidden_occurrences": [
+      [
+        11,
+        9
+      ]
+    ]
+  }
+}

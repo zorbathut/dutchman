@@ -188,8 +188,8 @@ conversion, history mapping, and component extraction.
   docs/releasing.md says when the pin moves; the nightly build takes cadmpeg's `main` instead.
 - `cadmpeg-registry` with `default-features = false`; each crate turns on the codecs it
   needs. `dutchman-core` has a feature per input format (`fusion`, `inventor`, `solidworks`,
-  `catia`, `creo`, `nx`, `rhino`, `step`, `iges`, `sat`, `pvz`, `solidedge`, `alibre`), all of them in its default
-  `formats` feature, which `dutchman`, `dutchman-gui`, and `dutchman-web` turn on; its
+  `catia`, `creo`, `nx`, `rhino`, `step`, `iges`, `sat`, `pvz`, `solidedge`, `edrawings`, `alibre`), all of them in its default
+  `formats` feature, which `dutchman`, `dutchman-gui`, and `dutchman-web` turn on. Its
   `freecad` feature controls whether FreeCAD inputs are accepted. `dutchman-solidcraft` turns
   on the `step` codec for the STEP its Imports keep. A build that reads only some formats (the
   SolidCraft importer plugin) names just those and links only their codecs.
@@ -307,7 +307,7 @@ Suppressed source features are left out and
 reported. Mapped today: principal datum planes; planar sketches (points, lines, circles, arcs,
 whole ellipses, elliptical arcs up to one turn (multi-piece curves require whole-sketch
 selection), bounded parabolas and hyperbolas, rational quadratic Béziers, clamped B-splines
-(including equal-weight rational curves and periodic curves clamped by exact knot insertion),
+(including equal-weight rational curves and periodic and unclamped curves clamped by exact knot insertion),
 reference lines, at their solved positions) with their constraints and dimensions, each
 dimension linked to its parameter (a constraint that does not map is dropped and reported,
 since the geometry is already exact). A clamped uniform spline stays one spline; other knot
@@ -579,7 +579,9 @@ flange, and other input bodies are refused. Fixed
 outer-face heights, full-edge widths, material-inside placement, material-outside placement, angles, and
 bend radii map. Material outside is SolidCraft's `material_outside` (the inner faces meet at the
 edge), not its `outside` (the bend starts at the edge), and needs a 0.69 or newer target.
-A plain FreeCAD pad under a wall is replaced by a base sheet only after the wall on it is proven.
+A plain FreeCAD pad under a wall is replaced by a base sheet only after the wall on it is proven,
+for a 0.69 or newer target; an older one keeps the geometry, and names that release when 0.69
+proves the wall.
 Hems are refused because their developed lengths cannot be passed as SolidCraft outer-face lengths,
 and rolled, teardrop, and unresolved hems have no SolidCraft form.
 

@@ -62,11 +62,12 @@
 mod curve;
 mod order;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use dutchman_core::{Report, Severity};
 use serde_json::{json, Map, Value};
 
+use super::infer::Fit;
 use super::live::Slot;
 use super::sketch::{cross, dot, number, unit, v3, Mapped, V3};
 use super::{describe, name, spatial, Context};
@@ -579,39 +580,87 @@ fn refuse_unmodeled(definition: &Value, kind: &str, groups: &[Value]) -> Result<
 /// reach past the picked edges.
 const CHAIN_HINT: &str = "with it off, tangent_chain: false, only the picked edges are blended";
 
-/// Makes the blend of `features` that SolidCraft refused in `why` for its tangent chains blend
-/// only its listed edges, and says where it is. `None`, with nothing changed, for another
-/// refusal; for a variable fillet, whose radius law needs the chain; and for a blend of one edge,
-/// which does not show that its source lists the edges of a chain itself.
-pub(crate) fn blend_listed_edges(features: &mut [Value], why: &str) -> Option<usize> {
+/// Makes the blend of `features` that SolidCraft refused in `why` for its tangent chains, and the
+/// other blends of its source step (`sources`), blend only their listed edges, and says where
+/// they are. A step over several bodies is several blends, and its source lists the edges of all
+/// of them the same way: one left on its chains would round edges the source keeps sharp. Empty,
+/// with nothing changed, for another refusal; for a variable fillet, whose radius law needs the
+/// chain; and for a blend of one edge, which does not show that its source lists the edges of a
+/// chain itself.
+pub(crate) fn blend_listed_edges(
+    features: &mut [Value],
+    sources: &BTreeMap<u64, usize>,
+    why: &str,
+) -> Vec<usize> {
     if !why.contains(CHAIN_HINT) {
-        return None;
+        return Vec::new();
     }
-    let at = features.iter().position(|feature| {
+    let chained = |feature: &Value| {
+        let blend = matches!(
+            feature.get("type").and_then(Value::as_str),
+            Some("fillet" | "chamfer")
+        );
+        let variable = feature.pointer("/style/type").and_then(Value::as_str) == Some("variable");
+        blend && !variable && feature.get("tangent_chain").is_none()
+    };
+    let source = |feature: &Value| {
+        let id = feature.get("id").and_then(Value::as_u64)?;
+        sources.get(&id).copied()
+    };
+    let Some(refused) = features.iter().position(|feature| {
         feature
             .get("name")
             .and_then(Value::as_str)
             .is_some_and(|name| why.starts_with(&format!("feature \"{name}\" failed:")))
-    })?;
-    let fields = features.get_mut(at)?.as_object_mut()?;
-    let blend = matches!(
-        fields.get("type").and_then(Value::as_str),
-        Some("fillet" | "chamfer")
-    );
-    let variable = fields
-        .get("style")
-        .and_then(|style| style.get("type"))
-        .and_then(Value::as_str)
-        == Some("variable");
-    let several = fields
+    }) else {
+        return Vec::new();
+    };
+    let Some(feature) = features.get(refused) else {
+        return Vec::new();
+    };
+    let several = feature
         .get("edges")
         .and_then(Value::as_array)
         .is_some_and(|edges| edges.len() > 1);
-    if !blend || variable || !several || fields.contains_key("tangent_chain") {
-        return None;
+    if !chained(feature) || !several {
+        return Vec::new();
     }
-    fields.insert("tangent_chain".to_owned(), json!(false));
-    Some(at)
+    let step = source(feature);
+    let mut changed = Vec::new();
+    for (at, feature) in features.iter_mut().enumerate() {
+        let same = at == refused || (step.is_some() && source(feature) == step);
+        if !same || !chained(feature) {
+            continue;
+        }
+        if let Some(fields) = feature.as_object_mut() {
+            fields.insert("tangent_chain".to_owned(), json!(false));
+            changed.push(at);
+        }
+    }
+    changed
+}
+
+/// Runs `attempt` on `history` again for as long as it fails on a blend's tangent chains and
+/// `listed_only` can put blends on their listed edges. `listed` takes their names. A proof replays
+/// the history before the whole one is checked, so it has to make the same choice the check does.
+pub(crate) fn with_listed_blends<H>(
+    history: &mut H,
+    listed: &mut Vec<String>,
+    mut listed_only: impl FnMut(&mut H, &str) -> Vec<String>,
+    mut attempt: impl FnMut(&mut H) -> Result<Fit, String>,
+) -> Result<Fit, String> {
+    loop {
+        let fit = attempt(history);
+        let why = match &fit {
+            Ok(Fit::Differs(why) | Fit::Exhausted(why)) | Err(why) => why,
+            Ok(_) => return fit,
+        };
+        let names = listed_only(history, why);
+        if names.is_empty() {
+            return fit;
+        }
+        listed.extend(names);
+    }
 }
 
 /// Check before mapping any group: deduplication must not discard a tangent continuation,
@@ -5414,10 +5463,11 @@ mod tests {
         let round = json!({"name": "Round", "type": "fillet", "edges": [[0, 0, 0], [1, 0, 0]],
             "style": {"type": "constant"}});
         let mut features = vec![json!({"name": "Base", "type": "extrude"}), round.clone()];
-        assert_eq!(super::blend_listed_edges(&mut features, why), Some(1));
+        let none = std::collections::BTreeMap::new();
+        assert_eq!(super::blend_listed_edges(&mut features, &none, why), [1]);
         assert_eq!(features[1]["tangent_chain"], false);
         // Once is all there is to try.
-        assert_eq!(super::blend_listed_edges(&mut features, why), None);
+        assert!(super::blend_listed_edges(&mut features, &none, why).is_empty());
         for (key, value) in [
             ("edges", json!([[0, 0, 0]])),
             ("style", json!({"type": "variable"})),
@@ -5426,12 +5476,62 @@ mod tests {
             let mut other = round.clone();
             other[key] = value;
             let mut features = vec![other.clone()];
-            assert_eq!(super::blend_listed_edges(&mut features, why), None);
+            assert!(super::blend_listed_edges(&mut features, &none, why).is_empty());
             assert_eq!(features, [other]);
         }
         let mut features = vec![round];
         let another = "feature \"Round\" failed: the blend is larger than its faces";
-        assert_eq!(super::blend_listed_edges(&mut features, another), None);
+        assert!(super::blend_listed_edges(&mut features, &none, another).is_empty());
+    }
+
+    #[test]
+    fn the_blends_of_one_source_step_take_their_listed_edges_together() {
+        let why = "feature \"Round\" failed: synthetic (with it off, tangent_chain: false, only \
+            the picked edges are blended)";
+        let blend = |id: u64, name: &str, edges: usize| {
+            json!({"id": id, "name": name, "type": "fillet",
+                "edges": vec![json!([0, 0, 0]); edges]})
+        };
+        let mut features = vec![
+            blend(1, "Earlier", 2),
+            blend(2, "Round", 2),
+            blend(3, "Round (2)", 1),
+        ];
+        let sources = [(1, 0), (2, 1), (3, 1)].into_iter().collect();
+        assert_eq!(
+            super::blend_listed_edges(&mut features, &sources, why),
+            [1, 2]
+        );
+        assert_eq!(features[2]["tangent_chain"], false);
+        assert!(features[0].get("tangent_chain").is_none());
+    }
+
+    #[test]
+    fn a_proof_runs_again_after_blends_take_their_listed_edges() {
+        let mut listed = Vec::new();
+        let mut chained = true;
+        let fit = super::with_listed_blends(
+            &mut chained,
+            &mut listed,
+            |chained, why| match std::mem::take(chained) {
+                true => vec![why.to_owned()],
+                false => Vec::new(),
+            },
+            |chained| match *chained {
+                true => Err("refused".to_owned()),
+                false => Ok(super::Fit::Unknown),
+            },
+        );
+        assert!(matches!(fit, Ok(super::Fit::Unknown)));
+        assert_eq!(listed, ["refused"]);
+        // A refusal that nothing can change is returned once.
+        let fit = super::with_listed_blends(
+            &mut chained,
+            &mut listed,
+            |_, _| Vec::new(),
+            |_| Ok(super::Fit::Differs("another".to_owned())),
+        );
+        assert!(matches!(fit, Ok(super::Fit::Differs(why)) if why == "another"));
     }
 
     #[test]
@@ -6376,6 +6476,73 @@ mod tests {
         // An edge id outside its input topology is no pick either.
         let error = blend("fillet", json!([rounded(&["z"], 2.0)]), json!({}), None).unwrap_err();
         assert!(error.contains("not a unique member"), "{error}");
+    }
+
+    /// The two input faults a stored design state cannot spell, since its samples always carry a
+    /// tangent and its input always belongs to the feature that reads it.
+    #[test]
+    fn an_input_edge_without_a_tangent_or_of_another_feature_is_refused() {
+        let feature = json!({"id": "f", "ordinal": 2});
+        let refused = |change: fn(&mut Value)| {
+            let mut model = blend_edges();
+            change(&mut model["feature_input_topologies"][0]);
+            historical(&feature, &picks(&["a"]), &Context::testing(&model)).unwrap_err()
+        };
+        assert_eq!(
+            refused(|state| {
+                state["edge_geometry"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("tangent");
+            }),
+            "its input edge tangent is missing"
+        );
+        assert_eq!(
+            refused(|state| state["input_of"] = json!("another")),
+            "its input topology does not uniquely belong to this feature"
+        );
+    }
+
+    #[test]
+    fn an_input_edge_with_unproven_stored_geometry_is_refused() {
+        type Change = fn(&mut Value);
+        let cases: [(Change, &str); 4] = [
+            (
+                |sample| {
+                    sample.as_object_mut().unwrap().remove("tangent");
+                },
+                "its input edge tangent is missing",
+            ),
+            // The midpoint is one of the edge's own ends.
+            (
+                |sample| sample["interior"] = sample["start"].clone(),
+                super::INPUT_SOURCE,
+            ),
+            // A straight edge whose tangent runs another way.
+            (
+                |sample| sample["tangent"] = json!({"x": 0.0, "y": 1.0, "z": 0.0}),
+                super::INPUT_SOURCE,
+            ),
+            // A curve that is neither a line nor a circular arc.
+            (
+                |sample| sample["interior"] = json!({"x": 4.0, "y": 1.0, "z": 1.0}),
+                "blends on curved input edges other than circular arcs are not supported yet",
+            ),
+        ];
+        let read = |model: &Value| {
+            historical(
+                &json!({"id": "f", "ordinal": 2}),
+                &picks(&["a"]),
+                &Context::testing(model),
+            )
+            .map(|(inputs, _)| inputs.len())
+        };
+        assert_eq!(read(&blend_edges()), Ok(1));
+        for (change, reason) in cases {
+            let mut model = blend_edges();
+            change(&mut model["feature_input_topologies"][0]["edge_geometry"][0]);
+            assert_eq!(read(&model), Err(reason.to_owned()));
+        }
     }
 
     #[test]

@@ -1,2 +1,3 @@
 ### History
-- Keep Onshape variable assignment steps in editable history when their decoded parameters have expressions.
+
+- Onshape variable steps with an expression stay in the editable history.

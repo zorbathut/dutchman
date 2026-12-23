@@ -758,6 +758,8 @@ pub const FORMATS: &[&str] = &[
     "creo_view",
     "dwg_drawing",
     "dxf_drawing",
+    "edrawings_assembly",
+    "edrawings_part",
     "freecad_document",
     "fusion_archive",
     "fusion_drawing",

@@ -115,7 +115,7 @@ fn a_list_of_every_body_is_no_restriction() {
             vec![
                 block(1, new_body()),
                 block(2, new_body()),
-                block(3, apply(op, &[2, 1])),
+                block(3, apply(op, &[1, 2])),
             ],
             &[1, 2, 3],
         );

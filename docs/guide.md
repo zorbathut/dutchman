@@ -294,6 +294,23 @@ A design can hold several modeling timelines, such as two bodies built side by s
 first one editable and imports the shapes of the others beside it, on SolidCraft 0.69 and newer. A step
 that uses another timeline's result stops the history there, with the reason in the report.
 
+### With a SolidCraft older than 0.69
+
+A design written for SolidCraft 0.69 needs 0.69 or newer to open. What you get with an older one
+depends on the target:
+
+- When Dutchman finds your SolidCraft on the computer that converts, it writes for that release
+  unless you choose another target. The file opens in it.
+- When the converting computer has no SolidCraft, or the file is for somebody else, name their
+  release with `--solidcraft-version x.y.z`. Without it the target is 0.69.
+
+For a target older than 0.69, a feature that needs 0.69 is not rebuilt. The steps before the first
+step that can't be rebuilt stay editable. From that step on the part comes in as its final shape,
+and the report gives the step's reason; the steps after it say
+they follow it. The reason names 0.69 when Dutchman can write that step for it. A step the file stores a body for can instead be kept as a
+[frozen shape](history.md#a-step-kept-as-a-frozen-shape), and later steps go on. A design with
+several modeling timelines, of which 0.69 keeps the first editable, keeps none of them below 0.69.
+
 ## Your first conversion
 
 You need a native CAD file: your own, or one of the small test files below. To see converted
@@ -394,6 +411,11 @@ the project with its parts and convert the ZIP. Parts that are present still con
 Unavailable referenced configurations use the saved active
 configuration with a Degraded loss. See [SolidWorks assemblies](sldprt.md#assemblies-sldasm).
 If no referenced part can be read, the stop message names up to three distinct part files to find.
+
+eDrawings support is new and experimental: compare the result with the original.
+eDrawings parts (`.eprt`) and assemblies (`.easm`) convert as flat-faceted solids, with
+no feature history. An `.easm` holds all its parts, so it needs no other files. See
+[eDrawings](edrawings.md).
 
 Before a history is built, Dutchman checks each extrude's profile region against the
 source. When the design's only geometry-building feature is a blind one-sided extrude whose
@@ -513,13 +535,17 @@ refused with that reason rather than written as an empty design; the conversion 
 other refused one.
 When a solid region becomes an open sheet, a Degraded geometry line counts the
 affected regions. Intended surface bodies are not reported as degraded for being open.
-When SolidCraft states that a body has no faces and gives it no bounding box, Dutchman writes its
-faces as separate open surfaces and opens the design again. The report names the body and how many
-of its faces show, and the result stays partial: surfaces are not a whole solid. A body that is
-stated to have no faces as surfaces either is left out and named. A body SolidCraft only can't
-measure is never taken away: a solid stays as written and is named, and a surface model is written
-face by face only when that shows more of it. This needs SolidCraft to check the design; without it
-nothing is rewritten.
+When SolidCraft states that a body has no faces and gives it no bounding box, or gives it a box
+that is only a point or a line, Dutchman writes its faces as separate open surfaces and opens the
+design again. A flat surface is not such a body. The report names the body and how many of its
+faces show, and the result stays partial: surfaces are not a whole solid. A body that is stated to
+show nothing as surfaces either is left out and named. A body SolidCraft only can't measure is
+never taken away: a solid stays as written and is named, and a surface model is written face by
+face only when that shows more of it. These need SolidCraft to check the design. Without it, only
+a solid or surface body whose written STEP holds no face at all is left out and named. When
+leaving bodies out leaves a design with nothing that has a shape (at most sketches), the file is refused instead of written
+empty. In each case the report or the message says what to do: export STEP from the source
+program and convert that.
 Doctor includes these findings and the assembly's placement counts.
 
 Mirrored assembly placements use a shared mirrored copy of the component's geometry;
@@ -638,7 +664,7 @@ when the result also contains the original imported shape.
 
 Clamped sketch splines with nonuniform spacing or repeated interior knots convert as chains
 of exact spline pieces, up to 200 pieces, instead of leaving out the sketch. Periodic
-splines are clamped first. Uniform splines stay one spline. Endpoints are shared, and
+and unclamped splines are clamped first. Uniform splines stay one spline. Endpoints are shared, and
 profiles and sweep paths select the whole chain. Constraints that cannot apply to a chain
 are left out with an Info message; the solved geometry remains exact. A loft through such a
 chain is not mapped yet (more edges in a section would change the lofted surface).
@@ -746,7 +772,10 @@ free-form or mesh surfaces skip merged totals, since equivalent pieces can have 
 surface records. Available analytic surface-kind counts (`analytic_faces`) must still
 match for planes, cylinders, cones, and spheres. For sources with free-form faces,
 explicit analytic counts are minimums, allowing source B-splines to replay as analytic
-surfaces. Mesh bodies skip that check too. A mismatch
+surfaces. Mesh bodies skip that check too. A face split leaves its pieces apart in the
+rebuilt design's merged counts and can be joined in the original's; that is no mismatch when the raw
+face, edge, and shell counts are equal. Where the split line lies on the face is not compared, because
+no measurement shows it; the report says so beside these counts. Any other mismatch
 retains the imported final shape, even when volume and area pass. Raw kernel counts remain
 informational.
 
@@ -789,6 +818,8 @@ what can be read; **Converts** describes what the output can keep.
 | Creo View | `.pvz` | Reads geometry | L3 | Geometry through STEP; solids and surfaces SolidCraft can import |
 | Alibre Design part | `.AD_PRT`, `.AD_SMP` | Reads geometry | L4 | Geometry; sketches and extrusions as editable history where they map |
 | Alibre Design assembly | `.AD_ASM` | Reads geometry | L4 | Placed components with their grounding, constraints as joints, and configurations, read from the part files beside the assembly; the parts' sketches and extrusions as editable history where they map |
+| eDrawings part | `.eprt` | Reads geometry | L2 | Flat-faceted solids rebuilt from the display mesh; no exact curved surfaces, no feature history |
+| eDrawings assembly | `.easm` | Reads geometry | L2 | Flat-faceted solids rebuilt from the display mesh, with part placements and names from the one file; no exact curved surfaces, no feature history |
 | Rhino | `.3dm` | Reads geometry | L3 | Geometry through STEP; solids and surfaces SolidCraft can import |
 | ACIS | `.sat`, `.sab`, `.smt`, `.smb` | Reads geometry | L3 | Geometry through STEP; solids and surfaces SolidCraft can import |
 | STEP | `.step`, `.stp` | Reads geometry | L8 | Geometry through STEP; solids and surfaces SolidCraft can import |
@@ -1095,6 +1126,16 @@ sweep along the sketch normal to one or both sides, and material on one side. On
 of a base sheet maps to an edge flange for each bend. Their thickness, bend radius and
 supplied K-factor become a sheet rule. Unsupported contour forms keep the original geometry
 and report the reason; see [sheet-metal history](history.md#sheet-metal).
+
+An extrude or cut that names only its sketch, when that sketch has several separate profiles, is
+first written with all of them. When SolidCraft's check rejects that, Dutchman rebuilds the step
+with each profile alone (with its holes) and with all but one, in at most 32 trials. It compares
+each with the exact bodies the source stores right after the step, or with the final shape when no
+later step changes the geometry. Exactly one matching solid keeps the step editable, and the note
+`history/sketch-profiles-measured` names the sketch and how many profiles were taken. No match,
+several, an unmeasured trial, or nothing to compare with keeps the refusal. All such steps of one
+design, or of one part in an assembly, share two minutes from the first one measured; nothing new
+is started after that, and a step still unmeasured keeps the refusal.
 
 A trimmed profile region, including a revolve's, is selected by a point inside its boundary. A
 region whose boundary is pinched where a hole touches it from inside, such as a circle tangent to a
@@ -2033,7 +2074,7 @@ The report also counts multi-coedge bounds with unstated edge endpoints. Their d
 order is retained: endpoints are not evaluated from the edge curve. These diagnostics
 do not change the STEP geometry or repair the source topology.
 
-Files written for the default SolidCraft 0.69 target need SolidCraft 0.69 or newer to open. The newest known release is 0.70. For an older installation, select an older target with `--solidcraft 0.52`. In the desktop app, the **Target SolidCraft** selector offers **Match installed SolidCraft (0.69 if none is found)**, **SolidCraft 0.70 (newest)**, **SolidCraft 0.69**, and **Opens in SolidCraft 0.25 and newer**, in that order. An installed release older than the selected target gets a warning to update or choose an older target.
+Files written for the default SolidCraft 0.69 target need SolidCraft 0.69 or newer to open. The newest known release is 0.70. Where Dutchman finds an older installation it writes for that release; for a SolidCraft it can't find, select the target, for example with `--solidcraft 0.60`. [What an older SolidCraft gets](#with-a-solidcraft-older-than-069). In the desktop app, the **Target SolidCraft** selector offers **Match installed SolidCraft (0.69 if none is found)**, **SolidCraft 0.70 (newest)**, **SolidCraft 0.69**, and **Opens in SolidCraft 0.25 and newer**, in that order. An installed release older than the selected target gets a warning to update or choose an older target.
 ### Reading body conversion notes
 
 In the desktop report, browser HTML report, saved text report, and command-line summary,
@@ -2262,6 +2303,14 @@ opens as an open surface, or when SolidCraft can't measure a volume for it.
 With SolidCraft installed, the opened design decides. Without it, we go by the faces and edges
 we couldn't read. Faces that SolidCraft merges are not missing. A flat-sided cavity less than
 0.001 mm across, which SolidCraft leaves out, isn't either.
+
+A solid shows that nothing else is gone by closing. A surface body can't, so we compare the
+faces of the surface bodies on their own, and count how many neighboring faces lie on one
+surface and can be merged. When more faces than that are gone, the rest are reported as
+missing. When we can't compare them, a note says so. In an assembly we count the surface faces
+of all placed parts together first, and open the parts with surfaces one by one only when too
+few are there. If each of those is whole on its own, we report that the assembly has too few
+surface faces, so you can check it.
 
 Many files also keep a preview of the part for the screen. With SolidCraft installed, we compare
 the result with it, since we can miss a whole body without noticing. When the preview is clearly

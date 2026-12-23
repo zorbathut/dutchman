@@ -172,7 +172,8 @@ mod tests {
             if carrier {
                 definition["removed_faces"]["value"]["carrier"] = json!({"kind": "carrier_face",
                     "value": {"faces": [{"plane": {
-                        "origin": [0.0, 0.0, 4.0], "normal": [0.0, 0.0, 1.0]}}]}});
+                        "origin": {"x": 0.0, "y": 0.0, "z": 4.0},
+                        "normal": {"x": 0.0, "y": 0.0, "z": 1.0}}}]}});
             }
             let mapped = map(&json!({}), &definition, &mut ctx, &[]);
             (mapped, ctx.blends.len())

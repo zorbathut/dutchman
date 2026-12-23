@@ -189,6 +189,14 @@ circle or ellipse used as a hole runs opposite to its outer-boundary direction.
 These remain whole sketch loops; recovering direction does not trim their curves
 or include unselected sketch geometry.
 
+A text whose outline the reader states as sketch curves is kept as those curves, and the
+text itself gets no second row. A step that takes the whole sketch takes the letters'
+loops with the sketch's other closed curves: a loop inside an odd number of others is a
+hole, so the inside of an "o" is not part of the profile. The loops must close, and they
+must not touch or cross; this is proved from the exact lines, arcs, and splines. When a
+loop does not close, a segment is missing, or two loops cross, the step is refused and the
+reason names the text. A step that picks regions takes only those.
+
 Assembly completeness counts a component refused for missing placement once.
 Bodies covered by that refusal do not add duplicate missing-occurrence entries;
 independent decoded bodies with no written occurrence still count as omissions.
@@ -410,10 +418,11 @@ amounts and totals that overflow still decline; projection never guesses a measu
 
 An extrude that ends at a point is written as a fixed distance when the source states where
 the point is: on a single picked vertex, or as the position it resolved to, with or without
-that pick. The distance runs along the sketch normal from the sketch plane to the point,
-and a symmetric extrude gets that distance on each side. The report says that the end no
-longer follows the point (`history/point-end-fixed`). A point with no stated position, a point
-on or behind the sketch plane, a taper, and a start away from the sketch plane remain
+that pick. The distance runs along the sketch normal from the start (the sketch plane or a
+stated offset from it) to the point, and a symmetric extrude from the sketch plane gets that
+distance on each side. The report says that the end no longer follows the point
+(`history/point-end-fixed`). A point with no stated position, a point on or behind the start,
+a taper, a start from a face or plane, and a symmetric extrude from an offset start remain
 unsupported.
 
 Stored input edges can be sampled from trimmed ellipses and polynomial or rational

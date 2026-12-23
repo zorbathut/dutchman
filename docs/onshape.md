@@ -44,7 +44,7 @@ Rotations and translations are retained (cadmpeg normalizes meters to millimeter
 Subassembly placements compose through their parents. Instances keep their stored positions,
 and mates become joints there; see [mates](#assembly-mates). Missing studios, unavailable external documents,
 and parts that cannot be matched are reported as losses while the remaining instances
-convert. When no part at all can be placed, conversion stops and names the reasons. Captured external parts use cadmpeg's decoded geometry and supported history.
+convert. Conversion stops when no part at all can be placed, and names the reasons. Captured external parts use cadmpeg's decoded geometry and supported history.
 Single-Part-Studio bundles retain their existing conversion behavior.
 
 ### Assembly mates
@@ -105,7 +105,8 @@ On the cadmpeg route, an assembly bundle places each occurrence whose Part Studi
 is in the file. An occurrence whose Part Studio or document is not in the file is
 left out and listed with its reason; the other occurrences are placed as before.
 Each placed part keeps the STEP export of the Part Studio it comes from, and a part
-of another document keeps that document's embedded export.
+of another document keeps that document's embedded export. A part taken from a Part
+Studio with several parts keeps none, because that export holds the other parts too.
 
 A Part Studio with several parts converts as one design holding every part as a
 body, with one shared history, as in Onshape. Its STEP export lists each part as a

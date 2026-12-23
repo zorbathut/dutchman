@@ -260,6 +260,8 @@ pub(crate) fn studio_not_converted(report: &mut Report, eid: &str, error: &Error
 pub(crate) struct Studios {
     parts: Vec<Model>,
     bodies: BTreeMap<String, (usize, String)>,
+    /// The Part Studio exports of the assembly, read the first time a referenced part needs one.
+    steps: std::cell::OnceCell<crate::decode::StudioSteps>,
 }
 
 impl Studios {
@@ -374,13 +376,18 @@ impl Studios {
             return Err("The decoded part could not be matched to its converted Part Studio; retained the other instances".into());
         }
         let wire = crate::ir_wire::to_value(ir).map_err(|error| error.to_string())?;
-        crate::assembly::only(
+        let mut part = crate::assembly::only(
             template,
             &wire,
             bodies,
             HistoryOwner::Definition(definition),
             label.unwrap_or("Onshape part").to_owned(),
-        )
+        )?;
+        part.source_step = self
+            .steps
+            .get_or_init(|| crate::decode::StudioSteps::of(ir))
+            .for_whole_studio(bodies);
+        Ok(part)
     }
 }
 

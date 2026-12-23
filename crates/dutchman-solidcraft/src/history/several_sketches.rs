@@ -747,7 +747,16 @@ mod tests {
             assert_ne!(cuts[0]["sketch"], cuts[1]["sketch"]);
         }
         let (rows, _) = two_line_cut(&model, &lines, "left", &two);
-        assert_eq!(extrudes(&rows).len(), 4);
+        // Two set distances stay in one extrude, so each line still gets one cut.
+        let cuts = extrudes(&rows);
+        assert_eq!(cuts.len(), 2);
+        for cut in cuts {
+            assert_eq!(
+                [&cut["distance"], &cut["distance2"]],
+                ["4 mm", "4 mm"],
+                "{cut}"
+            );
+        }
     }
 
     #[test]

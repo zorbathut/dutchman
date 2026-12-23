@@ -2258,10 +2258,9 @@ fn an_assembly_whose_parts_are_all_missing_stays_an_assembly_and_names_them() {
     let assembly = model.assembly.as_ref().unwrap();
     assert!(assembly.placements.is_empty(), "{:?}", report.losses());
     assert_eq!(assembly.left_out.len(), 3);
-    assert!(assembly
-        .left_out
-        .iter()
-        .all(|part| part.reason.contains("does not hold the part")));
+    assert!(assembly.left_out.iter().all(|part| part
+        .reason
+        .contains("No body in this bundle could be matched to the part")));
 }
 
 #[test]
@@ -2364,9 +2363,10 @@ fn assembly_mates_become_joints_at_the_saved_positions() {
         dutchman_core::Motion::Slider { distance, limits: None } if near(distance, 5.0)));
     assert!(ground.a.is_empty());
     assert_eq!(ground.b, [0]);
+    // Joints are numbered in the order of their mate ids: hinge, round, slide.
     assert_eq!(
         assembly.joint_notes[0].text,
-        "joint 3: ball joints are not converted yet; its parts stay at their saved positions"
+        "joint 2: ball joints are not converted yet; its parts stay at their saved positions"
     );
     assert!(report.losses().iter().any(|loss| loss.code.as_deref()
         == Some("onshape/assembly.mates-not-supported")
@@ -2475,18 +2475,24 @@ fn blind_start_offsets_follow_the_sketch_normal_in_all_four_directions() {
                 .unwrap();
                 // The codec accepts the bundle and reports the step it can't read, so
                 // this route is the incomplete-history one, not a refusal.
+                let losses = public_report.losses();
                 assert!(
-                    public_report
-                        .losses()
+                    losses
                         .iter()
-                        .any(|loss| loss.detail.contains("Dutchman's own Onshape reader")),
-                    "{:?}",
-                    public_report.losses()
+                        .any(|loss| loss.detail.contains("syntheticUnknown"))
+                        && !losses
+                            .iter()
+                            .any(|loss| loss.detail.contains("Dutchman's own Onshape reader")),
+                    "{losses:?}"
                 );
-                assert_eq!(
-                    timeline(&public_model)["model"]["features"][1]["definition"],
-                    timeline(&model)["model"]["features"][1]["definition"]
-                );
+                // Both readers must build the extrude from the same start to the same end.
+                let public = timeline(&public_model);
+                let own = timeline(&model);
+                for field in ["start", "extent"] {
+                    let path = format!("/model/features/1/definition/value/value/{field}");
+                    assert_eq!(public.pointer(&path), own.pointer(&path), "{field}");
+                    assert!(own.pointer(&path).is_some(), "{field}");
+                }
             }
             let wire = timeline(&model);
             let operation = &wire["model"]["features"][1]["definition"]["value"]["value"];

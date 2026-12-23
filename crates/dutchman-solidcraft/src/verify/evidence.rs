@@ -12,6 +12,10 @@ fn skipped(reason: &str) -> Value {
     json!({"status": "not_checked", "reason": reason})
 }
 
+/// What equal counts and equal volume cannot show about a split face.
+const SPLIT_LINE_NOTE: &str =
+    "The position of the split line on the face is not compared; no measurement shows it.";
+
 fn unavailable(reason: &str) -> Value {
     let mut checks = serde_json::Map::new();
     for check in [
@@ -282,6 +286,63 @@ pub(super) fn measurements(source: &Eval, written: &Eval) -> Value {
     }
     json!({"body_count": {"status": if source.bodies.len() == written.bodies.len() {"pass"} else {"fail"},
         "source":source.bodies.len(),"written":written.bodies.len()}, "bodies": bodies})
+}
+
+/// How many more merged faces the replay has than the source because a face split keeps its
+/// pieces apart. SolidCraft's merged counts join adjacent pieces of one surface on an imported
+/// body, where the pieces of a split face are such neighbors, but not on a body a face split
+/// made. `None` unless the bodies have the same faces, edges, and shells before merging and no
+/// surface kind lost a face, so a missing hole or pocket still fails.
+fn split_pieces(checks: &serde_json::Map<String, Value>) -> Option<u64> {
+    let pair = |name: &str| {
+        let check = checks.get(name)?;
+        Some((check.get("source")?, check.get("written")?))
+    };
+    for name in ["faces", "edges", "shells"] {
+        let (source, written) = pair(name)?;
+        if source.as_u64()? != written.as_u64()? {
+            return None;
+        }
+    }
+    let (source, written) = pair("merged_faces")?;
+    let pieces = written.as_u64()?.checked_sub(source.as_u64()?)?;
+    // The source body must hold that many pieces that merging joined.
+    let joined = pair("faces")?.0.as_u64()?.checked_sub(source.as_u64()?)?;
+    let (source, written) = pair("analytic_faces")?;
+    let mut added = 0_u64;
+    for (kind, count) in source.as_object()? {
+        let more = written.get(kind)?.as_u64()?.checked_sub(count.as_u64()?)?;
+        added = added.checked_add(more)?;
+    }
+    (pieces > 0 && pieces <= joined && added == pieces).then_some(pieces)
+}
+
+/// Passes the merged face counts of a body that differ only by the pieces of a split face, when
+/// the replayed design splits faces. `splits_faces` is asked only when such a body is found.
+pub(super) fn keep_split_faces(evidence: &mut Value, splits_faces: impl FnOnce() -> bool) {
+    let Some(bodies) = evidence.get_mut("bodies").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let found: Vec<_> = bodies
+        .iter_mut()
+        .filter_map(|body| {
+            let checks = body.get_mut("checks")?.as_object_mut()?;
+            let pieces = split_pieces(checks)?;
+            Some((checks, pieces))
+        })
+        .collect();
+    if found.is_empty() || !splits_faces() {
+        return;
+    }
+    for (checks, pieces) in found {
+        for name in ["merged_faces", "analytic_faces"] {
+            if let Some(check) = checks.get_mut(name).and_then(Value::as_object_mut) {
+                check.insert("status".to_owned(), json!("pass"));
+                check.insert("split_face_pieces".to_owned(), json!(pieces));
+                check.insert("note".to_owned(), json!(SPLIT_LINE_NOTE));
+            }
+        }
+    }
 }
 
 fn quantity_kind(unit: &str) -> Option<&'static str> {
@@ -1097,6 +1158,102 @@ mod tests {
         assert_eq!(status(&geometry, "merged_faces"), "not_checked");
         assert_eq!(status(&geometry, "analytic_faces"), "not_checked");
         assert!(!failed(&geometry));
+    }
+
+    /// A 30 x 20 x 8 mm block whose top face is split in two. The import merges the two pieces
+    /// in its top-level counts; the replayed split keeps them apart.
+    fn split_block(replayed: bool) -> Value {
+        let (faces, edges) = if replayed { (7, 15) } else { (6, 12) };
+        json!({"bodies":[{"volume_mm3":4800.0,"area_mm2":2000.0,
+            "bbox":{"min":[0,0,0],"max":[30,20,8]},
+            "center_of_mass":[15,10,4],"closed":true,
+            "faces":faces,"edges":edges,"face_types":{"plane":faces},
+            "kernel":{"faces":7,"edges":15,"shells":1}}],"timeline":[]})
+    }
+
+    fn compare_split(written: Value, design: &Value) -> (Outcome, Value) {
+        let mut model = model();
+        model.ir.design.parameters.clear();
+        let host = Regions {
+            source: split_block(false),
+            written,
+        };
+        let mut report = Report::default();
+        let outcome = compare_report(
+            &host,
+            DEFAULT_TIMEOUT,
+            &serde_json::to_vec(design).unwrap(),
+            b"source",
+            Expected {
+                solids: 1,
+                ..Expected::default()
+            },
+            None,
+            &model,
+            "check",
+            &mut report,
+        );
+        (outcome, report.verification_checks()[0]["geometry"].clone())
+    }
+
+    #[test]
+    fn a_live_face_split_keeps_its_pieces_apart() {
+        let design = json!({"features":[{"type":"split_face","suppressed":false}]});
+        let (outcome, geometry) = compare_split(split_block(true), &design);
+        assert_eq!(outcome, Outcome::Matches, "{geometry}");
+        for check in ["merged_faces", "analytic_faces"] {
+            assert_eq!(status(&geometry, check), "pass");
+            assert_eq!(
+                geometry["bodies"][0]["checks"][check]["split_face_pieces"],
+                1
+            );
+            assert_eq!(
+                geometry["bodies"][0]["checks"][check]["note"],
+                SPLIT_LINE_NOTE
+            );
+        }
+        assert_eq!(geometry["bodies"][0]["checks"]["merged_faces"]["source"], 6);
+    }
+
+    #[test]
+    fn merged_faces_still_fail_without_a_live_face_split() {
+        for design in [
+            json!({"features":[{"type":"extrude","suppressed":false}]}),
+            json!({"features":[{"type":"split_face","suppressed":true}]}),
+            json!([]),
+        ] {
+            let (outcome, geometry) = compare_split(split_block(true), &design);
+            assert!(matches!(outcome, Outcome::Differs(_)), "{outcome:?}");
+            assert_eq!(status(&geometry, "merged_faces"), "fail");
+        }
+    }
+
+    #[test]
+    fn a_face_split_does_not_hide_other_topology_changes() {
+        let design = json!({"features":[{"type":"split_face","suppressed":false}]});
+        for (pointer, value) in [
+            ("/kernel/faces", json!(8)),
+            ("/kernel/edges", json!(16)),
+            ("/kernel/shells", json!(2)),
+            ("/faces", json!(5)),
+            ("/faces", json!(8)),
+            ("/face_types", json!({"plane":6,"cylinder":2})),
+        ] {
+            let mut written = split_block(true);
+            *written["bodies"][0].pointer_mut(pointer).unwrap() = value;
+            let (outcome, geometry) = compare_split(written, &design);
+            assert!(
+                matches!(outcome, Outcome::Differs(_)),
+                "{pointer}: {geometry}"
+            );
+        }
+        // Measurements that moved fail by themselves.
+        let mut written = split_block(true);
+        written["bodies"][0]["volume_mm3"] = json!(2400.0);
+        assert!(matches!(
+            compare_split(written, &design).0,
+            Outcome::Differs(_)
+        ));
     }
 
     #[test]

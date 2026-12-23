@@ -25,6 +25,18 @@ pub(super) fn project(
         "split" if feature.starts_with("onshape:") => {
             return super::split::project(operation, feature, plan, sketches);
         }
+        // Only SolidWorks. Elsewhere an unstated method or kept side is a value the reader
+        // did not read, and no stored result has been shown to stand in for it.
+        "split" if feature.starts_with("sldprt:") && leaves_result_unstated(value) => {
+            let (row, used) = cut_by_stored_result(value, feature, plan, sketches)?;
+            dependencies.extend(used);
+            row
+        }
+        "split" if feature.starts_with("sldprt:") && projects_a_sketch(value) => {
+            let (row, used) = projected_split_line(value, feature, plan, sketches)?;
+            dependencies.extend(used);
+            row
+        }
         "combine" | "split" => {
             let normalized = normalize_unread(operation)?;
             let label = kind(&normalized).ok_or("its split kind is missing")?;
@@ -1770,6 +1782,287 @@ fn normalize_unread(operation: &Value) -> Result<Value, String> {
         .ok_or_else(refusal)?
         .insert("unread_options".into(), json!(unread));
     Ok(row)
+}
+
+/// Whether a split states no native options or source settings. One that does is left to the
+/// rules for unread options.
+fn states_no_options(value: &Value) -> bool {
+    ["native_options", "source_settings"].iter().all(|key| {
+        value
+            .get(*key)
+            .and_then(Value::as_object)
+            .is_some_and(serde_json::Map::is_empty)
+    })
+}
+
+/// The first pick of a selection.
+fn first_pick(selection: Option<&Value>) -> Option<&Value> {
+    selection?.pointer("/picks/value")?.as_array()?.first()
+}
+
+/// A selection of input entities without its source record names, which are provenance.
+fn input_selection(selection: Option<&Value>) -> Result<Value, String> {
+    let selection = selection.ok_or("its selection is missing")?;
+    super::ops::refuse_stated(selection, &["at", "picks", "native"], &[])?;
+    Ok(json!({"at":selection.get("at"),"picks":selection.get("picks")}))
+}
+
+/// Whether a split of bodies states its tools but neither how they meet the bodies nor which
+/// pieces it keeps, as a SolidWorks Split and a surface cut do.
+fn leaves_result_unstated(value: &Value) -> bool {
+    let Some(mode) = value
+        .get("mode")
+        .filter(|mode| kind(mode) == Some("by_tools") && states_no_options(value))
+    else {
+        return false;
+    };
+    let tools = mode.get("tools").unwrap_or(&Value::Null);
+    mode.get("kept").is_none()
+        && mode.get("method").is_none()
+        && match kind(tools) {
+            Some("plane") => true,
+            Some("geometry") => tools.get("extend").is_none(),
+            _ => false,
+        }
+        && first_pick(mode.get("targets"))
+            .and_then(selection_kind)
+            .and_then(Value::as_str)
+            != Some("face")
+}
+
+/// A split of one body by one tool whose result only the stored states show. The row names the
+/// body and the tool; `kept` tells the mapper to read the pieces from the state after the step.
+fn cut_by_stored_result(
+    value: &Value,
+    feature: &str,
+    plan: &Plan,
+    sketches: &Sketches<'_>,
+) -> Projection {
+    let mode = value.get("mode").ok_or("its split mode is missing")?;
+    if first_pick(mode.get("targets")).is_none() {
+        return Err("the source does not state which bodies it cuts".into());
+    }
+    let bodies = input_bodies(&input_selection(mode.get("targets"))?, feature, plan)?;
+    let [body] = bodies.as_slice() else {
+        return Err("splitting several bodies at once is not supported yet".into());
+    };
+    let state = super::split::input_state(feature, plan)?.ok_or("its input topology is missing")?;
+    let tools = mode.get("tools").ok_or("its splitting tools are missing")?;
+    let (tool, used) = cutting_tool(tools, feature, plan, sketches)?;
+    Ok((
+        json!({"kind":"split_body","value":{
+            "targets":{"kind":"historical","value":{"state":state.get("id"),"bodies":[body]}},
+            "tool":tool,"kept":{"kind":"stored_result"}}}),
+        used,
+    ))
+}
+
+/// The one plane, planar sketch or input face that cuts, with the features it depends on.
+fn cutting_tool(
+    tools: &Value,
+    feature: &str,
+    plan: &Plan,
+    sketches: &Sketches<'_>,
+) -> Result<(Value, Vec<String>), String> {
+    let selection = if kind(tools) == Some("plane") {
+        coincident_pick(tools)?
+    } else {
+        tools
+            .get("tools")
+            .ok_or("its splitting selection is missing")?
+    };
+    let picks = selection
+        .pointer("/picks/value")
+        .and_then(Value::as_array)
+        .filter(|picks| !picks.is_empty())
+        .ok_or("the source does not state what cuts the body")?;
+    let [pick] = picks.as_slice() else {
+        let all = |expected: &str| {
+            picks
+                .iter()
+                .all(|pick| pick.pointer("/target/kind").and_then(Value::as_str) == Some(expected))
+        };
+        return Err(if all("datum") {
+            "multiple splitting datum planes are not supported yet"
+        } else if all("sketch") {
+            "multiple splitting sketches are not supported yet"
+        } else {
+            "cutting a body with several faces or planes at once is not supported yet"
+        }
+        .into());
+    };
+    let input = input_selection(Some(selection))?;
+    let target = pick.get("target").unwrap_or(&Value::Null);
+    match kind(target) {
+        Some("datum") => {
+            super::ops::refuse_stated(pick, &["target", "native"], &[])?;
+            super::ops::refuse_stated(
+                payload(target),
+                &["feature"],
+                &[("part", "one part of a datum as its cutting plane")],
+            )?;
+            let id = text(payload(target), "feature")
+                .ok_or("its splitting datum identity is missing")?;
+            let datum = plan
+                .features
+                .get(id)
+                .ok_or("its splitting datum is missing")?;
+            if datum
+                .pointer("/definition/operation/kind")
+                .and_then(Value::as_str)
+                != Some("datum")
+            {
+                return Err("its splitting feature is not a datum plane".into());
+            }
+            if !matches!(
+                (plan.positions.get(id), plan.positions.get(feature)),
+                (Some(datum), Some(split)) if datum < split
+            ) {
+                return Err("its splitting plane does not come before it".into());
+            }
+            Ok((
+                json!({"kind":"plane","value":{"plane":id}}),
+                vec![id.to_owned()],
+            ))
+        }
+        Some("sketch") => {
+            super::ops::refuse_stated(pick, &["target", "native"], &[])?;
+            let sketch = payload(target)
+                .as_str()
+                .ok_or("its splitting sketch is not resolved")?;
+            let carrier = super::ops::carrier(sketch, feature, plan, sketches)?;
+            Ok((
+                json!({"kind":"sketch","value":sketch}),
+                vec![carrier.to_owned()],
+            ))
+        }
+        _ => {
+            let faces = super::extent::input_faces(&input, feature, &plan.input_topologies)
+                .map_err(|_| {
+                    "its splitting face is not resolved to one face of the state before it; this is not supported yet"
+                        .to_owned()
+                })?;
+            Ok((json!({"kind":"faces","value":faces}), Vec::new()))
+        }
+    }
+}
+
+/// The selection a plane construction lies on, when that alone is the construction.
+fn coincident_pick(construction: &Value) -> Result<&Value, String> {
+    let refusal = "its splitting plane is not one stated datum plane; this is not supported yet";
+    let empty = |key: &str| {
+        construction.get(key).is_none_or(|v| {
+            v.as_array().is_some_and(Vec::is_empty)
+                || v.as_object().is_some_and(serde_json::Map::is_empty)
+        })
+    };
+    if construction.get("solution").is_some()
+        || construction.get("mode").is_some()
+        || !empty("after")
+        || !empty("resolved_in")
+    {
+        return Err(refusal.into());
+    }
+    let Some([input]) = construction
+        .get("inputs")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+    else {
+        return Err(refusal.into());
+    };
+    super::ops::refuse_stated(input, &["role", "reference"], &[])?;
+    if input.get("role") != Some(&json!({"subject":"whole","relation":{"kind":"coincident"}})) {
+        return Err(refusal.into());
+    }
+    input
+        .get("reference")
+        .filter(|reference| kind(reference) == Some("picks"))
+        .map(payload)
+        .ok_or_else(|| refusal.into())
+}
+
+/// Whether a split projects a sketch onto input faces along the sketch's normal and keeps every
+/// piece, as a SolidWorks projected split line does.
+fn projects_a_sketch(value: &Value) -> bool {
+    let Some(mode) = value
+        .get("mode")
+        .filter(|mode| kind(mode) == Some("by_tools") && states_no_options(value))
+    else {
+        return false;
+    };
+    let tools = mode.get("tools").unwrap_or(&Value::Null);
+    mode.get("kept")
+        .is_some_and(|kept| kind(kept) == Some("all") && payload(kept).get("form").is_none())
+        && mode.get("method") == Some(&json!({"kind":"project","value":{"kind":"sketch_normal"}}))
+        && kind(tools) == Some("geometry")
+        && tools.get("extend").is_none()
+        && first_pick(mode.get("targets"))
+            .and_then(selection_kind)
+            .and_then(Value::as_str)
+            == Some("face")
+        && first_pick(tools.get("tools"))
+            .and_then(|pick| pick.pointer("/target/kind"))
+            .and_then(Value::as_str)
+            == Some("sketch")
+}
+
+/// A projected split line as a face split by its sketch. The source does not state whether it
+/// projects one way or both. That changes nothing on a flat face, which the projection meets
+/// once; `flat_targets` tells the mapper whether every target is one. Operands that are not
+/// resolved are handed on: the mapper leaves the step out with its reason.
+fn projected_split_line(
+    value: &Value,
+    feature: &str,
+    plan: &Plan,
+    sketches: &Sketches<'_>,
+) -> Projection {
+    let mode = value.get("mode").ok_or("its split mode is missing")?;
+    let targets = input_selection(mode.get("targets"))
+        .and_then(|picks| super::extent::input_faces(&picks, feature, &plan.input_topologies));
+    let state = super::split::input_state(feature, plan).ok().flatten();
+    let geometry = state
+        .as_deref()
+        .and_then(|state| state.get("face_geometry"))
+        .and_then(Value::as_array);
+    let flat = targets
+        .as_ref()
+        .ok()
+        .and_then(|targets| targets.pointer("/value/faces"))
+        .and_then(Value::as_array)
+        .is_some_and(|faces| {
+            faces.iter().all(|face| {
+                geometry
+                    .and_then(|rows| rows.iter().find(|row| row.get("face") == Some(face)))
+                    .and_then(|row| row.get("surface"))
+                    .and_then(kind)
+                    == Some("plane")
+            })
+        });
+    let picks = mode
+        .pointer("/tools/tools/picks/value")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice);
+    let sketch = match picks {
+        Some([pick]) => pick
+            .pointer("/target/value")
+            .and_then(Value::as_str)
+            .and_then(|sketch| {
+                let carrier = super::ops::carrier(sketch, feature, plan, sketches).ok()?;
+                Some((sketch, carrier.to_owned()))
+            }),
+        _ => None,
+    };
+    let (path, used) = match sketch {
+        Some((sketch, carrier)) => (json!({"kind":"sketch","value":sketch}), vec![carrier]),
+        None => (json!({"kind":"unresolved"}), Vec::new()),
+    };
+    Ok((
+        json!({"kind":"split_face","value":{
+            "targets":targets.unwrap_or_else(|_| json!({"kind":"unresolved"})),
+            "tool":{"kind":"path","value":path},
+            "method":{"kind":"sketch_projection","flat_targets":flat}}}),
+        used,
+    ))
 }
 
 fn normalize(operation: &Value) -> Result<Value, String> {

@@ -20,6 +20,8 @@ The **Designs** input row shows only the plain reader status.
 | Creo part | `.prt`, `.prt.N` | Reads geometry | L1 | Geometry; solids and surfaces SolidCraft can import |
 | NX part | `.prt` | Reads geometry | L3 | Geometry through STEP; solids and surfaces SolidCraft can import |
 | Creo View | `.pvz` | Reads geometry | L3 | Geometry through STEP; solids and surfaces SolidCraft can import |
+| eDrawings part | `.eprt` | Reads geometry | L2 | Flat-faceted solids rebuilt from the display mesh; no exact curved surfaces, no feature history |
+| eDrawings assembly | `.easm` | Reads geometry | L2 | Flat-faceted solids rebuilt from the display mesh, with part placements and names from the one file; no exact curved surfaces, no feature history |
 | Alibre Design part | `.AD_PRT`, `.AD_SMP` | Reads geometry | L4 | Geometry; sketches and extrusions as editable history where they map |
 | Alibre Design assembly | `.AD_ASM` | Reads geometry | L4 | Placed components with their grounding, constraints as joints, and configurations, read from the part files beside the assembly; the parts' sketches and extrusions as editable history where they map |
 | Rhino | `.3dm` | Reads geometry | L3 | Geometry through STEP; solids and surfaces SolidCraft can import |
@@ -57,7 +59,8 @@ unresolved datum geometry is not supported yet.
 
 An extrude of a whole Creo sketch is rebuilt when the sketch's solved lines and arcs form a
 closed outline. Helper entities, such as the ends of reference axes, don't count as part of
-the outline. An outline with unsolved curves, or a sketch with text, stops that feature.
+the outline. An outline with unsolved curves, or one drawn together with text, stops
+that feature.
 
 ## How formats are recognized
 
@@ -146,7 +149,7 @@ Got a file that converts wrong? Please send it to Dutchy in a Discord DM; a STEP
 
 What converts today, and what still stands in the way upstream:
 [Fusion](fusion.md), [Inventor](inventor.md), [SolidWorks](sldprt.md),
-[Solid Edge](solidedge.md), [FreeCAD](freecad.md), and [Alibre Design](alibre.md). [cadmpeg](https://github.com/cadmpeg/cadmpeg) reads the native files,
+[Solid Edge](solidedge.md), [FreeCAD](freecad.md), [eDrawings](edrawings.md), and [Alibre Design](alibre.md). [cadmpeg](https://github.com/cadmpeg/cadmpeg) reads the native files,
 so a format improves in Dutchman when it improves there.
 
 Resolved Solid Edge holes in shared CADIR model history use the common hole mapper:
