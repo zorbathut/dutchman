@@ -568,6 +568,8 @@ impl Index {
             .map(|sketch| (sketch.id.as_str(), sketch.owner.as_str()))
             .collect();
         let mut evidence = BTreeMap::new();
+        // The steps whose evidence only says where the sketch of another component lay.
+        let mut sharing = BTreeSet::new();
         for feature in features {
             let id = feature.id.as_str();
             if !matches!(
@@ -595,7 +597,8 @@ impl Index {
                 .and_then(|sketch| builders.get(sketch.as_str()))
                 .and_then(|builder| owners.get(builder))
                 .is_some_and(|builder| builder.is_some() && builder.as_deref() != owner);
-            if !shared && changed.iter().any(home) {
+            let at_home = changed.iter().any(home);
+            if !shared && at_home {
                 continue;
             }
             let after = stored.records_after(id);
@@ -617,15 +620,28 @@ impl Index {
             let (Some(body), None) = (held.next(), held.next()) else {
                 continue;
             };
-            if let Some(mut found) =
-                super::profile_frame::Evidence::of(feature, &ir.design, body.id.as_str(), &records)
-            {
-                if let Some(before) = shared.then(|| stored.faces_before(id)).flatten() {
-                    found.note_made(body.id.as_str(), records, &before);
+            let before = shared.then(|| stored.faces_before(id)).flatten();
+            if let Some(found) = super::profile_frame::Evidence::of(
+                feature,
+                &ir.design,
+                body.id.as_str(),
+                records,
+                before.as_ref(),
+            ) {
+                if at_home {
+                    sharing.insert(id.to_owned());
                 }
                 evidence.insert(id.to_owned(), found);
             }
         }
+        // A sketch only stays unmoved when a step shows it. Without one, the faces that the steps
+        // sharing it hold decide nothing.
+        let unmoved: BTreeSet<String> = evidence
+            .values()
+            .filter(|found| found.unmoved)
+            .map(|found| found.sketch.clone())
+            .collect();
+        evidence.retain(|id, found| !sharing.contains(id) || unmoved.contains(&found.sketch));
         self.evidence = evidence;
     }
 

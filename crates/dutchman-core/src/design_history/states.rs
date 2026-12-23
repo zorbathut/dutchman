@@ -1189,7 +1189,8 @@ impl<'a> StateIndex<'a> {
             return Some(Some(place.before.clone()));
         }
         if let Some(earlier) = &place.input_after {
-            return Some(Some(Position::After(Member::Feature(earlier.clone()))));
+            let earlier = Position::After(Member::Feature(earlier.clone()));
+            return (!self.omits_at(place.scope, &earlier)).then_some(Some(earlier));
         }
         if !self.opens_history(place) {
             return None;

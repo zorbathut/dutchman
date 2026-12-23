@@ -85,16 +85,21 @@ pub(super) fn surfaces(
     records: &Topology,
     most: usize,
 ) -> Option<Vec<(String, Value)>> {
-    surfaces_of(body, records, most, &|_| true)
+    let found = face_surfaces(body, records, most)?;
+    Some(
+        found
+            .into_iter()
+            .map(|(_, kind, surface)| (kind, surface))
+            .collect(),
+    )
 }
 
-/// [`surfaces`] of the faces whose id `wanted` takes.
-pub(super) fn surfaces_of(
+/// [`surfaces`], each after the id of its face.
+pub(super) fn face_surfaces<'a>(
     body: &str,
-    records: &Topology,
+    records: &'a Topology,
     most: usize,
-    wanted: &dyn Fn(&str) -> bool,
-) -> Option<Vec<(String, Value)>> {
+) -> Option<Vec<(&'a str, String, Value)>> {
     let row = records.bodies.iter().find(|row| row.id.as_str() == body)?;
     if let Some(transform) = &row.transform {
         if serde_json::to_value(transform).ok()? != serde_json::to_value(IDENTITY).ok()? {
@@ -122,7 +127,7 @@ pub(super) fn surfaces_of(
     for face in records
         .faces
         .iter()
-        .filter(|face| shells.contains(face.shell.as_str()) && wanted(face.id.as_str()))
+        .filter(|face| shells.contains(face.shell.as_str()))
     {
         if found.len() >= most {
             return None;
@@ -133,7 +138,11 @@ pub(super) fn surfaces_of(
             return None;
         }
         let solved = geometry.get("value")?;
-        found.push((solved.get("kind")?.as_str()?.to_owned(), solved.clone()));
+        found.push((
+            face.id.as_str(),
+            solved.get("kind")?.as_str()?.to_owned(),
+            solved.clone(),
+        ));
     }
     (!found.is_empty()).then_some(found)
 }

@@ -783,14 +783,19 @@ plane, axis, or point that is when either component is placed more than once, is
 scaled or mirrored, or when a later joint or captured position can have moved the components
 since. For a sketch, see [the rules for each component's history](#components).
 
-A component can also have been moved after a step took its profile from another component's
-sketch. When the stored result of an extrude or revolve shows that the sketch lay at its own
-coordinates in the part, and not where the components' current positions put it, the sketch stays
-there. The result shows a place by a face on the sketch's plane and side faces along the profile
-(for a revolve, a cylinder and a flat face about its axis). When both places fit, neither does,
-or no result is stored, the current positions count. The first step of the part that uses the
-sketch decides, unless a later one shows that the current positions are right. An extrude that
-starts away from its sketch's plane or goes to both sides of it says nothing about the place.
+A component can also have been moved after an extrude or revolve took its profile from another
+component's sketch. When the stored result shows that the sketch lay at its own coordinates in
+the part, and not where the components' current positions put it, the sketch stays there. The
+result shows this by side faces that the step made along the profile and a face on the sketch's
+plane (for a revolve, by a cylinder and flat faces about its axis). When the side faces also fit
+the current positions, as after a move straight along the sketch's normal, or when nothing fits
+or no result is stored, the current positions count.
+
+The first step of the part that uses the sketch decides for all of them. A later step that shows
+nothing follows it, and one that shows the sketch at the current positions overrules it. An
+extrude that starts away from its sketch's plane or goes to both sides of it shows nothing. Only
+the profiles of extrudes and revolves are checked this way. Planes, axes, and points are not: they
+follow the components' positions.
 
 ## Sketch text
 

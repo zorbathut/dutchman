@@ -18,7 +18,7 @@ use cadmpeg_ir::document::{Design, Topology};
 use serde_json::Value;
 
 use super::primitive_frame::{
-    cross, dot, field, length, minus, parallel, surfaces, surfaces_of, unit, vector, Vector, NEAR,
+    cross, dot, face_surfaces, field, length, minus, parallel, unit, vector, Vector, NEAR,
 };
 use crate::design_history::ScopeHistory;
 use crate::placement::{Placement3x4, IDENTITY};
@@ -30,6 +30,7 @@ const MAX_FACES: usize = 20_000;
 const MAX_CURVES: usize = 2_000;
 
 /// A face of the body that can lie along an extruded curve or on a sketch's plane.
+#[derive(Clone)]
 enum Face {
     Plane {
         origin: Vector,
@@ -65,8 +66,9 @@ pub(super) struct Evidence {
     on_plane: bool,
     curves: Vec<Curve>,
     faces: Vec<Face>,
-    /// Those of `faces` that the step made. Empty when no stored state says.
-    made: Vec<Face>,
+    /// Whether the sketch, at its own coordinates, lies on faces the step made. Only a step whose
+    /// sketch another component owns is asked. See [`Evidence::made_unmoved`].
+    pub unmoved: bool,
 }
 
 /// Where the sketch of another component lay when a step took its profile from it.
@@ -76,7 +78,7 @@ pub(super) enum Drawn {
     Moved,
     /// At its own coordinates, read as the part's.
     Unmoved,
-    /// The faces show neither.
+    /// The faces show neither for certain.
     Unknown,
 }
 
@@ -130,8 +132,15 @@ pub(super) fn stays<'a>(
 
 impl Evidence {
     /// What `feature`, an extrude or a revolve, and `body`, as `records` hold it right after the step, say of
-    /// where the sketch lies. `None` for another step, or a profile that names no curve.
-    pub fn of(feature: &Feature, design: &Design, body: &str, records: &Topology) -> Option<Self> {
+    /// where the sketch lies. `None` for another step, or a profile that names no curve. `before`
+    /// are the faces the model held right before the step, when they are asked for and known.
+    pub fn of(
+        feature: &Feature,
+        design: &Design,
+        body: &str,
+        records: &Topology,
+        before: Option<&BTreeSet<String>>,
+    ) -> Option<Self> {
         let definition = serde_json::to_value(&feature.definition).ok()?;
         let row = definition.get("operation")?;
         let operation = row.get("value")?;
@@ -193,7 +202,19 @@ impl Evidence {
             .filter(|row| entities.contains(row.id.as_str()))
             .filter_map(|row| curve(&serde_json::to_value(&row.definition).ok()?, origin, x, y))
             .collect();
-        Some(Self {
+        let found = face_surfaces(body, records, MAX_FACES)?;
+        let mut faces = Vec::new();
+        let mut made = Vec::new();
+        for (id, kind, surface) in &found {
+            let Some(face) = read(kind, surface) else {
+                continue;
+            };
+            if before.is_some_and(|before| !before.contains(*id)) {
+                made.push(face.clone());
+            }
+            faces.push(face);
+        }
+        let mut evidence = Self {
             sketch: sketch.id.as_str().to_owned(),
             origin,
             normal: unit(cross(x, y))?,
@@ -202,50 +223,55 @@ impl Evidence {
             fixed: states_a_vector(operation),
             on_plane: starts_on_plane(operation),
             curves,
-            faces: read(&surfaces(body, records, MAX_FACES)?),
-            made: Vec::new(),
-        })
+            faces,
+            unmoved: false,
+        };
+        evidence.unmoved = evidence.made_unmoved(&made);
+        Some(evidence)
     }
 
-    /// Keeps which faces of `body`, as `records` hold it right after the step, the model did not
-    /// hold `before` it.
-    pub fn note_made(&mut self, body: &str, records: &Topology, before: &BTreeSet<String>) {
-        self.made = surfaces_of(body, records, MAX_FACES, &|face| !before.contains(face))
-            .map(|found| read(&found))
-            .unwrap_or_default();
+    /// Whether the sketch lies on the body at its own coordinates, with its sides along faces the
+    /// step `made`. Faces that were there before say nothing about the sides, but a pocket starts
+    /// on one.
+    fn made_unmoved(&self, made: &[Face]) -> bool {
+        self.on_plane
+            && match self.axis {
+                Some((origin, direction)) => {
+                    self.about(origin, direction, &IDENTITY, made)
+                        && self.begins(origin, &IDENTITY, made)
+                }
+                None => self.sided(&IDENTITY, made) && self.based(&IDENTITY, &self.faces),
+            }
     }
 
     /// Whether the sketch lay where `by` puts it or at its own coordinates when the step was
-    /// made. Any faces of the body are enough for the first, as it is what the current positions
-    /// say. For the second the step must have made the sides, and also the face on the sketch's
-    /// plane, unless `by` takes the profile off the sides.
+    /// made. A step need not leave a face on its sketch's plane, so a place that has the sides
+    /// and only lacks that face is not ruled out: the sketch can have moved along its normal.
     fn drawn(&self, by: &Placement3x4) -> Drawn {
         if !self.on_plane {
             return Drawn::Unknown;
         }
-        let (moved_fits, unmoved_fits) = if let Some((origin, direction)) = self.axis {
-            // The axis can be stated in the coordinates of the sketch or of the step.
-            let along = unit(turned(direction, by));
-            (
-                self.turned_about(origin, direction, by, &self.faces)
-                    || along.is_some_and(|along| {
-                        self.turned_about(moved(origin, by), along, by, &self.faces)
-                    }),
-                self.turned_about(origin, direction, &IDENTITY, &self.made),
-            )
-        } else {
-            let sided = self.sided(by, &self.faces);
-            (
-                sided && self.based(by, &self.faces),
-                self.sided(&IDENTITY, &self.made)
-                    && (self.based(&IDENTITY, &self.made)
-                        || (!sided && self.based(&IDENTITY, &self.faces))),
-            )
+        let (sides, start) = match self.axis {
+            Some((origin, direction)) => {
+                // The axis can be stated in the coordinates of the sketch or of the step.
+                let carried = unit(turned(direction, by)).map(|along| (moved(origin, by), along));
+                let axes: Vec<(Vector, Vector)> = std::iter::once((origin, direction))
+                    .chain(carried)
+                    .filter(|(origin, axis)| self.about(*origin, *axis, by, &self.faces))
+                    .collect();
+                (
+                    !axes.is_empty(),
+                    axes.iter()
+                        .any(|(origin, _)| self.begins(*origin, by, &self.faces)),
+                )
+            }
+            None => (self.sided(by, &self.faces), self.based(by, &self.faces)),
         };
-        match (moved_fits, unmoved_fits) {
-            (true, _) => Drawn::Moved,
-            (false, true) => Drawn::Unmoved,
-            (false, false) => Drawn::Unknown,
+        match (sides, start) {
+            (true, true) => Drawn::Moved,
+            (true, false) => Drawn::Unknown,
+            (false, _) if self.unmoved => Drawn::Unmoved,
+            (false, _) => Drawn::Unknown,
         }
     }
 
@@ -259,7 +285,8 @@ impl Evidence {
             return false;
         }
         if let Some((origin, direction)) = self.axis {
-            return self.turned_about(origin, direction, &IDENTITY, &self.faces);
+            return self.about(origin, direction, &IDENTITY, &self.faces)
+                && self.begins(origin, &IDENTITY, &self.faces);
         }
         self.based(by, &self.faces) && self.sided(by, &self.faces)
     }
@@ -311,13 +338,7 @@ impl Evidence {
     }
 
     /// Whether `faces` lie about the axis as the lines of the profile, moved by `by`, do.
-    fn turned_about(
-        &self,
-        origin: Vector,
-        axis: Vector,
-        by: &Placement3x4,
-        faces: &[Face],
-    ) -> bool {
+    fn about(&self, origin: Vector, axis: Vector, by: &Placement3x4, faces: &[Face]) -> bool {
         let Some(normal) = unit(turned(self.normal, by)) else {
             return false;
         };
@@ -340,16 +361,23 @@ impl Evidence {
                         if parallel(*normal, axis) && dot(minus(start, *at), axis).abs() <= NEAR)
                 });
         }
-        // A part turn starts at a flat face on the sketch's plane.
-        let started = faces.iter().any(|face| {
-            matches!(face, Face::Plane { origin: at, normal: up }
-                if parallel(*up, normal) && dot(minus(origin, *at), *up).abs() <= NEAR)
-        });
         round
             && flat
             && square(axis, normal)
             && dot(minus(origin, moved(self.origin, by)), normal).abs() <= NEAR
-            && (self.full_turn || started)
+    }
+
+    /// Whether a revolve about an axis through `origin` can start on the plane of the sketch,
+    /// moved by `by`: a part turn starts at a flat face there.
+    fn begins(&self, origin: Vector, by: &Placement3x4, faces: &[Face]) -> bool {
+        let Some(normal) = unit(turned(self.normal, by)) else {
+            return false;
+        };
+        self.full_turn
+            || faces.iter().any(|face| {
+                matches!(face, Face::Plane { origin: at, normal: up }
+                    if parallel(*up, normal) && dot(minus(origin, *at), *up).abs() <= NEAR)
+            })
     }
 }
 
@@ -470,26 +498,21 @@ fn curve(definition: &Value, origin: Vector, x: Vector, y: Vector) -> Option<Cur
     }
 }
 
-/// The plane and cylinder faces among `found`, as [`surfaces`] gives them.
-fn read(found: &[(String, Value)]) -> Vec<Face> {
-    found
-        .iter()
-        .filter_map(|(kind, surface)| {
-            let origin = vector(surface.get("origin")?)?;
-            match kind.as_str() {
-                "plane" => Some(Face::Plane {
-                    origin,
-                    normal: unit(field(surface, "normal")?)?,
-                }),
-                "cylinder" => Some(Face::Cylinder {
-                    origin,
-                    axis: unit(field(surface, "axis")?)?,
-                    radius: surface.get("radius")?.as_f64()?,
-                }),
-                _ => None,
-            }
-        })
-        .collect()
+/// A plane or cylinder face, from the `kind` and `surface` that [`face_surfaces`] gives.
+fn read(kind: &str, surface: &Value) -> Option<Face> {
+    let origin = vector(surface.get("origin")?)?;
+    match kind {
+        "plane" => Some(Face::Plane {
+            origin,
+            normal: unit(field(surface, "normal")?)?,
+        }),
+        "cylinder" => Some(Face::Cylinder {
+            origin,
+            axis: unit(field(surface, "axis")?)?,
+            radius: surface.get("radius")?.as_f64()?,
+        }),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -519,7 +542,7 @@ mod tests {
             full_turn: false,
             fixed: false,
             on_plane: true,
-            made: Vec::new(),
+            unmoved: false,
             curves: vec![
                 Curve::Line(a, b),
                 Curve::Line(b, c),
@@ -596,7 +619,7 @@ mod tests {
             full_turn: true,
             fixed: true,
             on_plane: true,
-            made: Vec::new(),
+            unmoved: false,
             curves: vec![
                 Curve::Line(a, b),
                 Curve::Line(b, c),
@@ -652,7 +675,7 @@ mod tests {
             full_turn: false,
             fixed: false,
             on_plane: true,
-            made: Vec::new(),
+            unmoved: false,
             curves: vec![Curve::Round([3.0, 4.0, 0.0], 1.5)],
             faces: vec![
                 plane([0.0; 3], [0.0, 0.0, -1.0]),
@@ -683,7 +706,7 @@ mod tests {
             full_turn: false,
             fixed: false,
             on_plane: true,
-            made: Vec::new(),
+            unmoved: false,
             curves: vec![
                 Curve::Line([0.0; 3], [4.0, 0.0, 0.0]),
                 Curve::Round([4.0, 1.0, 0.0], 1.0),
@@ -717,54 +740,96 @@ mod tests {
         assert!(!slot.fits(&IDENTITY));
     }
 
-    /// `of` as a step that made every face of its body.
-    fn all_made(of: fn() -> Evidence) -> Evidence {
-        Evidence {
-            made: of().faces,
-            ..of()
+    /// `evidence` for a step that made the faces of its body `made` takes, by their place.
+    fn making(mut evidence: Evidence, made: impl Fn(usize) -> bool) -> Evidence {
+        let made: Vec<Face> = evidence
+            .faces
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| made(*at))
+            .map(|(_, face)| face.clone())
+            .collect();
+        evidence.unmoved = evidence.made_unmoved(&made);
+        evidence
+    }
+
+    fn all_made(evidence: Evidence) -> Evidence {
+        making(evidence, |_| true)
+    }
+
+    /// `evidence` with the faces of its body moved by `by`.
+    fn body_moved(mut evidence: Evidence, by: &Placement3x4) -> Evidence {
+        for face in &mut evidence.faces {
+            let (Face::Plane { origin, .. } | Face::Cylinder { origin, .. }) = face;
+            *origin = moved(*origin, by);
         }
+        evidence
     }
 
     #[test]
     fn a_shared_sketch_lies_where_the_faces_its_step_made_show() {
         let away = shift(6.3, 0.0, 0.0);
         for of in [block, slot] {
-            let mut shared = all_made(of);
-            assert_eq!(shared.drawn(&away), Drawn::Unmoved);
+            assert_eq!(all_made(of()).drawn(&away), Drawn::Unmoved);
             // Drawn at the current positions: the faces lie where the movement puts the curves.
-            for faces in [&mut shared.faces, &mut shared.made] {
-                for face in faces {
-                    let (Face::Plane { origin, .. } | Face::Cylinder { origin, .. }) = face;
-                    *origin = moved(*origin, &away);
-                }
-            }
-            assert_eq!(shared.drawn(&away), Drawn::Moved);
-            assert_eq!(shared.drawn(&shift(1.0, 0.0, 0.0)), Drawn::Unknown);
+            let current = all_made(body_moved(of(), &away));
+            assert_eq!(current.drawn(&away), Drawn::Moved);
+            assert_eq!(current.drawn(&shift(1.0, 0.0, 0.0)), Drawn::Unknown);
         }
         // The top of the block is 5 above the sketch: both places fit, so the current one counts.
-        assert_eq!(all_made(block).drawn(&shift(0.0, 0.0, 5.0)), Drawn::Moved);
+        assert_eq!(all_made(block()).drawn(&shift(0.0, 0.0, 5.0)), Drawn::Moved);
+    }
+
+    #[test]
+    fn a_missing_start_face_does_not_rule_out_the_current_place() {
+        // A plate from z = -2 to z = 3 with a pocket cut 5 down from a sketch at z = 5, whose
+        // component stands there: the floor of the pocket is at z = 0, and no face at z = 5.
+        let mut pocket = block();
+        let down = shift(0.0, 0.0, -1.0);
+        pocket.origin = moved(pocket.origin, &down);
+        for curve in &mut pocket.curves {
+            if let Curve::Line(start, end) = curve {
+                *start = moved(*start, &down);
+                *end = moved(*end, &down);
+            }
+        }
+        pocket.faces = vec![
+            plane([0.0, 0.0, 0.0], UP),
+            plane([0.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            plane([4.0, 0.0, 0.0], [-1.0, 0.0, 0.0]),
+            plane([0.0, 2.0, 0.0], [0.0, -1.0, 0.0]),
+            plane([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            plane([0.0, 0.0, -2.0], [0.0, 0.0, -1.0]),
+            plane([0.0, 0.0, 3.0], UP),
+        ];
+        let pocket = making(pocket, |at| at < 5);
+        assert!(pocket.unmoved);
+        assert_eq!(pocket.drawn(&shift(0.0, 0.0, 5.0)), Drawn::Unknown);
+        // Moved off the sides as well, the current place is ruled out.
+        assert_eq!(pocket.drawn(&shift(6.3, 0.0, 5.0)), Drawn::Unmoved);
     }
 
     #[test]
     fn a_shared_sketch_is_not_placed_by_faces_its_step_did_not_make() {
         let away = shift(6.3, 0.0, 0.0);
-        assert_eq!(block().drawn(&away), Drawn::Unknown);
+        assert_eq!(making(block(), |_| false).drawn(&away), Drawn::Unknown);
+        // Only one direction of the sides is new.
+        assert_eq!(
+            making(block(), |at| matches!(at, 0 | 2 | 4)).drawn(&away),
+            Drawn::Unknown
+        );
         // A pocket starts on a face that was there before.
-        let mut pocket = all_made(block);
-        pocket.made.remove(0);
-        assert_eq!(pocket.drawn(&away), Drawn::Unmoved);
-        // Along the sides, such a face says nothing about the height of the sketch.
-        assert_eq!(pocket.drawn(&shift(0.0, 0.0, 0.7)), Drawn::Unknown);
+        assert_eq!(making(block(), |at| at > 0).drawn(&away), Drawn::Unmoved);
         // A step that starts away from its sketch leaves no face on its plane.
-        let mut offset = all_made(block);
+        let mut offset = block();
         offset.on_plane = false;
-        assert_eq!(offset.drawn(&away), Drawn::Unknown);
+        assert_eq!(all_made(offset).drawn(&away), Drawn::Unknown);
     }
 
     #[test]
     fn a_shared_revolve_lies_about_its_axis_where_it_was_drawn() {
         let away = shift(6.3, 0.0, 0.0);
-        assert_eq!(all_made(disc).drawn(&away), Drawn::Unmoved);
+        assert_eq!(all_made(disc()).drawn(&away), Drawn::Unmoved);
         assert_eq!(disc().drawn(&away), Drawn::Unknown);
         // Turned about its own axis, the profile gives the same disc.
         let quarter = [
@@ -772,7 +837,15 @@ mod tests {
             [0.0, 0.0, -1.0, 0.0],
             [0.0, 1.0, 0.0, 0.0],
         ];
-        assert_eq!(all_made(disc).drawn(&quarter), Drawn::Moved);
+        assert_eq!(all_made(disc()).drawn(&quarter), Drawn::Moved);
+        // A part turn that lacks only its start face there is not ruled out.
+        let mut part_turn = disc();
+        part_turn.full_turn = false;
+        part_turn.faces.push(plane([0.0; 3], UP));
+        let part_turn = all_made(part_turn);
+        assert!(part_turn.unmoved);
+        assert_eq!(part_turn.drawn(&quarter), Drawn::Unknown);
+        assert_eq!(part_turn.drawn(&away), Drawn::Unmoved);
     }
 
     #[test]
@@ -784,15 +857,8 @@ mod tests {
             rolled_back: BTreeSet::new(),
         };
         let one = [history("root", &["first", "second"])];
-        let (unmoved, unknown) = (all_made(block), block());
-        let mut current = block();
-        current.origin = moved(current.origin, &shift(-6.3, 0.0, 0.0));
-        for curve in &mut current.curves {
-            if let Curve::Line(start, end) = curve {
-                *start = moved(*start, &shift(-6.3, 0.0, 0.0));
-                *end = moved(*end, &shift(-6.3, 0.0, 0.0));
-            }
-        }
+        let (unmoved, unknown) = (all_made(block()), block());
+        let current = all_made(body_moved(block(), &away));
         assert_eq!(current.drawn(&away), Drawn::Moved);
         fn decide<'a>(
             histories: &[ScopeHistory],
