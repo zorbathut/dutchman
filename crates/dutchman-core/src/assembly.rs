@@ -5408,8 +5408,8 @@ fn slice(
             .map_or(&[][..], Vec::as_slice);
         let here = here_world;
         // Sketches this component's own features use (a profile, a path), not every sketch
-        // its rows happen to reach.
-        let mut used: BTreeSet<String> = BTreeSet::new();
+        // its rows happen to reach, each with the features that use it.
+        let mut used: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         // The datums they use, each with the first step that does.
         let mut datums: BTreeMap<String, String> = BTreeMap::new();
         let mut unprojected: Vec<&str> = Vec::new();
@@ -5460,12 +5460,11 @@ fn slice(
                     }
                 }
                 if sketched(row).is_none() {
-                    used.extend(
-                        needs
-                            .sketches
-                            .into_iter()
-                            .filter(|id| rows.get(id).is_some_and(|e| e.arena == "sketches")),
-                    );
+                    for sketch in needs.sketches {
+                        if rows.get(&sketch).is_some_and(|e| e.arena == "sketches") {
+                            used.entry(sketch).or_default().insert((*id).to_owned());
+                        }
+                    }
                 }
                 // The part's own sketch that can't be projected has no row, so the walk has not
                 // reached it: without it the part would lose why its step stops.
@@ -5490,16 +5489,19 @@ fn slice(
             let mut refs = Vec::new();
             strings(row.get("definition").unwrap_or(&Value::Null), &mut refs);
             strings(&design, &mut refs);
-            used.extend(
-                refs.into_iter()
-                    .filter(|id| rows.get(*id).is_some_and(|entry| entry.arena == "sketches"))
-                    .map(str::to_owned),
-            );
+            for sketch in refs {
+                if rows.get(sketch).is_some_and(|e| e.arena == "sketches") {
+                    used.entry(sketch.to_owned())
+                        .or_default()
+                        .insert((*id).to_owned());
+                }
+            }
         }
         for id in unprojected {
             keep.insert(id, ());
         }
-        for sketch in used.iter().map(String::as_str) {
+        for (sketch, steps) in &used {
+            let sketch = sketch.as_str();
             let why = |reason: &str| {
                 format!(
                     "a sketch it uses belongs to another component and isn't taken over: {reason}"
@@ -5587,6 +5589,19 @@ fn slice(
                 );
                 continue;
             };
+            // The current positions say where the sketch is now. The faces of the first step that
+            // uses it can show that a component moved after that step was made.
+            let stays = proven.is_none()
+                && profile_frame::stays(steps, &histories, &movement, |step| {
+                    let index = state_index?;
+                    let changed = index.feature_bodies.get(step)?;
+                    let within = changed.iter().all(|body| bodies.contains(&body.as_str()));
+                    index
+                        .evidence
+                        .get(step)
+                        .filter(|found| within && found.sketch == sketch)
+                });
+            let movement = if stays { IDENTITY } else { movement };
             carried.insert(sketch.to_owned(), movement);
             // Dimensions that need nothing else of the sketch's component come along.
             if !same
@@ -8860,6 +8875,16 @@ mod tests {
     /// without a stated owner. Block is placed once for each of `places`, along x. With `cut`, a
     /// step Block owns changes the body afterwards.
     fn block_from(first: First, places: &[f64], cut: bool) -> Model {
+        block_stating(first, places, cut, |_| {})
+    }
+
+    /// [`block_from`] with its document changed by `edit`.
+    fn block_stating(
+        first: First,
+        places: &[f64],
+        cut: bool,
+        edit: impl FnOnce(&mut Value),
+    ) -> Model {
         use crate::design_history::tests as design;
         let size = json!({"kind": "literal", "value": 10.0});
         let axis = design::xyz;
@@ -8960,6 +8985,7 @@ mod tests {
             states.push(state(1, json!({"kind": "empty"}), records));
         }
         wire["design"]["evaluations"] = json!(states);
+        edit(&mut wire);
         *model.ir = crate::test_products::read(&wire);
         let mut document = placed_document(&model);
         let occurrences = document["model"]["occurrences"].as_array_mut().unwrap();
@@ -9070,6 +9096,75 @@ mod tests {
             refusal(&part, &design::feature_id(1)).as_deref(),
             Some("it changes this part's body, but its place in the part is not proven")
         );
+    }
+
+    /// Where Block, placed at `x` and `z`, holds the square that its extrude takes from the
+    /// component `other`, placed at x = 30. The square's corner is at `corner` along x in the
+    /// coordinates of `other`, and the body of the extrude at the origin of Block's. `stored` is
+    /// whether the design stores the state after the extrude.
+    fn shared_square(corner: f64, x: f64, z: f64, stored: bool) -> [f64; 3] {
+        use crate::design_history::tests as design;
+        let part = block_stating(First::Extrude(corner), &[x], false, |wire| {
+            for feature in wire["design"]["features"].as_array_mut().unwrap() {
+                let owner = if feature["id"] == design::feature_id(4) {
+                    "f3d:model:component#other"
+                } else {
+                    "f3d:model:component#block"
+                };
+                feature["component"] = json!(owner);
+            }
+            for row in wire["model"]["occurrences"].as_array_mut().unwrap() {
+                if row["prototype"] == "f3d:model:component#block" {
+                    row["transform"][2][3] = json!(z);
+                }
+            }
+            if !stored {
+                wire["design"]["evaluations"] = json!([]);
+            }
+        });
+        assert_eq!(
+            feature_ids(&part),
+            [design::feature_id(4), design::feature_id(1)]
+        );
+        let sketch = part
+            .ir
+            .design
+            .sketches
+            .iter()
+            .find(|sketch| sketch.id.as_str() == design::sketch_id(3))
+            .expect("the sketch of the other component is taken over");
+        let plane = serde_json::to_value(&sketch.plane).unwrap();
+        ["x", "y", "z"].map(|axis| plane["resolved"]["origin"][axis].as_f64().unwrap())
+    }
+
+    #[test]
+    fn a_shared_sketch_lies_where_the_body_of_its_step_shows() {
+        for (what, square, expected) in [
+            // Block hasn't moved since the extrude: the current positions fit.
+            ("moved", shared_square(8.0, 38.0, 0.0, true), [0.0; 3]),
+            // Block was moved by 8 afterwards: only the sketch's own coordinates fit.
+            ("unmoved", shared_square(0.0, 38.0, 0.0, true), [0.0; 3]),
+            // One place is the bottom of the body, the other its top.
+            (
+                "both",
+                shared_square(0.0, 30.0, -10.0, true),
+                [0.0, 0.0, 10.0],
+            ),
+            (
+                "neither",
+                shared_square(3.0, 38.0, 0.0, true),
+                [-5.0, 0.0, 0.0],
+            ),
+            (
+                "no evidence",
+                shared_square(0.0, 38.0, 0.0, false),
+                [-8.0, 0.0, 0.0],
+            ),
+        ] {
+            for (found, expected) in square.into_iter().zip(expected) {
+                assert!((found - expected).abs() < 1e-9, "{what}: {square:?}");
+            }
+        }
     }
 
     #[test]

@@ -783,6 +783,15 @@ plane, axis, or point that is when either component is placed more than once, is
 scaled or mirrored, or when a later joint or captured position can have moved the components
 since. For a sketch, see [the rules for each component's history](#components).
 
+A component can also have been moved after a step took its profile from another component's
+sketch. When the stored result of an extrude or revolve shows that the sketch lay at its own
+coordinates in the part, and not where the components' current positions put it, the sketch stays
+there. The result shows a place by a face on the sketch's plane and side faces along the profile
+(for a revolve, a cylinder and a flat face about its axis). When both places fit, neither does,
+or no result is stored, the current positions count. The first step of the part that uses the
+sketch decides, unless a later one shows that the current positions are right. An extrude that
+starts away from its sketch's plane or goes to both sides of it says nothing about the place.
+
 ## Sketch text
 
 Fusion sketch text maps to SolidCraft sketch text, and SolidCraft sets the letters. The words,
@@ -1091,7 +1100,7 @@ transform, and each component as a product definition.
   A step owned by a component without bodies goes to the part whose body it changed when the
   stored result shows where the step was made: a fillet, chamfer, shell, face offset or face
   removal works on the body's own faces, an extrude must have a face on its sketch plane and
-  side faces along its profile, and a revolve must have a cylinder and a flat face about its
+  side faces along its profile (for a slot, along every line and arc), and a revolve must have a cylinder and a flat face about its
   axis where its profile has them. The part's component can have been moved since. The result of
   the last step of a timeline is the current geometry, when the source states that its current
   state stands after that step. When the result shows no place, or more than one, the history

@@ -33,7 +33,7 @@ pub(super) struct Index {
     /// they made.
     pub framed: BTreeSet<String>,
     /// What the body an extrude or revolve changed says of where its sketch lies, for a step of
-    /// another component than the one that holds the body.
+    /// another component than the one that holds the body, or than the one that owns the sketch.
     pub evidence: BTreeMap<String, super::profile_frame::Evidence>,
     /// The steps whose whole change is known: the states on both sides of them are complete, or
     /// they state every body they add.
@@ -546,6 +546,27 @@ impl Index {
                     .map(|id| (id.as_str(), history.definition.as_str()))
             })
             .collect();
+        let owner_of = |feature: &cadmpeg_ir::design::feature::Feature| {
+            feature
+                .component
+                .as_ref()
+                .map(|id| id.as_str().to_owned())
+                .or_else(|| {
+                    timelines
+                        .get(feature.id.as_str())
+                        .map(|id| (*id).to_owned())
+                })
+        };
+        let owners: BTreeMap<&str, Option<String>> = features
+            .iter()
+            .map(|&feature| (feature.id.as_str(), owner_of(feature)))
+            .collect();
+        let builders: BTreeMap<&str, &str> = ir
+            .design
+            .sketches
+            .iter()
+            .map(|sketch| (sketch.id.as_str(), sketch.owner.as_str()))
+            .collect();
         let mut evidence = BTreeMap::new();
         for feature in features {
             let id = feature.id.as_str();
@@ -563,17 +584,18 @@ impl Index {
             else {
                 continue;
             };
-            let owner = feature
-                .component
-                .as_ref()
-                .map(|id| id.as_str())
-                .or_else(|| timelines.get(id).copied());
+            let owner = owners.get(id).and_then(Option::as_deref);
             let home = |body: &String| {
                 homes
                     .get(body.as_str())
                     .is_some_and(|parts| owner.is_some_and(|owner| parts.contains(owner)))
             };
-            if changed.iter().any(home) {
+            // Whether another component owns the sketch the step takes its profile from.
+            let shared = super::profile_frame::profile_sketch(feature)
+                .and_then(|sketch| builders.get(sketch.as_str()))
+                .and_then(|builder| owners.get(builder))
+                .is_some_and(|builder| builder.is_some() && builder.as_deref() != owner);
+            if !shared && changed.iter().any(home) {
                 continue;
             }
             let after = stored.records_after(id);
@@ -595,9 +617,12 @@ impl Index {
             let (Some(body), None) = (held.next(), held.next()) else {
                 continue;
             };
-            if let Some(found) =
+            if let Some(mut found) =
                 super::profile_frame::Evidence::of(feature, &ir.design, body.id.as_str(), &records)
             {
+                if let Some(before) = shared.then(|| stored.faces_before(id)).flatten() {
+                    found.note_made(body.id.as_str(), records, &before);
+                }
                 evidence.insert(id.to_owned(), found);
             }
         }

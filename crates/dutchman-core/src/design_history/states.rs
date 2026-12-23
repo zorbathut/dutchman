@@ -1156,18 +1156,40 @@ impl<'a> StateIndex<'a> {
     /// Sketches and datums before the step store no state of their own and change no body, so the
     /// state after the step before them is the input.
     fn held_before(&self, place: &Place<'_>) -> Option<BTreeSet<String>> {
+        match self.input_position(place)? {
+            Some(position) => bodies(self, place.scope, &position)
+                .map(|(_, bodies, _)| bodies.into_keys().collect()),
+            None => Some(BTreeSet::new()),
+        }
+    }
+
+    /// The faces the model holds right before `feature`, or `None` when no stored state says.
+    pub fn faces_before(&self, feature: &str) -> Option<BTreeSet<String>> {
+        let place = self.outputs.places.get(feature)?;
+        let Some(position) = self.input_position(place)? else {
+            return Some(BTreeSet::new());
+        };
+        let (_, _, state) = bodies(self, place.scope, &position)?;
+        let faces = &state.state.records().faces;
+        Some(
+            faces
+                .iter()
+                .map(|face| face.id.as_str().to_owned())
+                .collect(),
+        )
+    }
+
+    /// Where the state right before the step at `place` stands: `Some(None)` when the model holds
+    /// nothing there, and `None` when no stored state says.
+    fn input_position(&self, place: &Place<'_>) -> Option<Option<Position>> {
         if self.omits_around(place) {
             return None;
         }
-        let held = |position: &Position| {
-            bodies(self, place.scope, position)
-                .map(|(_, bodies, _)| bodies.into_keys().collect::<BTreeSet<_>>())
-        };
         if self.evaluations.at(place.scope, &place.before).is_some() {
-            return held(&place.before);
+            return Some(Some(place.before.clone()));
         }
         if let Some(earlier) = &place.input_after {
-            return held(&Position::After(Member::Feature(earlier.clone())));
+            return Some(Some(Position::After(Member::Feature(earlier.clone()))));
         }
         if !self.opens_history(place) {
             return None;
@@ -1178,8 +1200,7 @@ impl<'a> StateIndex<'a> {
             .filter(|start| self.evaluations.at(place.scope, start).is_some())
         {
             Some(start) if self.omits_at(place.scope, &start) => None,
-            Some(start) => held(&start),
-            None => Some(BTreeSet::new()),
+            start => Some(start),
         }
     }
 
