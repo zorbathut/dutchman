@@ -190,11 +190,13 @@ impl Index {
         }
     }
 
+    /// The index of a document whose states the reader reported nothing about.
+    #[cfg(test)]
     pub fn new(ir: &CadIr) -> Result<Self, String> {
         Self::doubting(ir, &Doubts::default())
     }
 
-    /// [`Index::new`], with what the reader reported as assumed in the states.
+    /// The index of a document, with what the reader reported as assumed in its states.
     pub fn doubting(ir: &CadIr, doubts: &Doubts) -> Result<Self, String> {
         let mut index = Self {
             ids: HashMap::new(),
