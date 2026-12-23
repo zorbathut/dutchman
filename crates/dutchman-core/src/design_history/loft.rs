@@ -60,8 +60,9 @@ pub(super) fn project(
     if feature.starts_with("onshape:") {
         drop_default_conditions(&mut settled);
     }
-    let settled = super::ops::every_body_operation(&settled, feature, plan)?;
+    let (settled, targets) = scoped(&settled, feature, plan)?;
     let mut row = normalize(&settled, &selections, binder)?;
+    super::boolean_scope::insert(&mut row, targets);
     super::sweep::held_sections(
         operation,
         &entities,
@@ -76,6 +77,27 @@ pub(super) fn project(
     let dependencies = super::sweep::dependencies(&row, feature, plan, _sketches)?;
     Ok((json!({"kind":"loft","value":row}), dependencies))
 }
+/// The loft without a list of named target bodies, and those bodies when they are only some of
+/// its input bodies. They are settled as an extrude's or a revolve's are.
+fn scoped(operation: &Value, feature: &str, plan: &Plan) -> Result<(Value, Option<Value>), String> {
+    let output = operation.get("output").unwrap_or(&Value::Null);
+    let named = output
+        .pointer("/boolean/targets/picks/kind")
+        .and_then(Value::as_str)
+        == Some("named");
+    if !named
+        || output.get("boolean").and_then(kind) != Some("apply")
+        || output.get("body").and_then(kind) == Some("sheet")
+    {
+        return Ok((
+            super::ops::every_body_operation(operation, feature, plan)?,
+            None,
+        ));
+    }
+    let targets = super::ops::boolean_subset(output, feature, plan)?;
+    Ok((super::boolean_scope::unscoped_operation(operation), targets))
+}
+
 /// As [`super::ops::settle_sole_body`], which reads a solid. A thin wall is a solid too, so it
 /// takes the only body by the same proof.
 fn settle_sole_body(output: &Value, feature: &str, plan: &Plan) -> Value {
@@ -266,6 +288,16 @@ impl Selections<'_> {
         }
         let mut sketch = None;
         let mut curves = Vec::new();
+        let is_spatial = |pick: &Value| {
+            pick.pointer("/target/kind").and_then(Value::as_str) == Some("spatial_sketch_entity")
+        };
+        let spatial = picks.iter().any(is_spatial);
+        if spatial && !picks.iter().all(is_spatial) {
+            return Err(
+                "a loft section or path mixes 3D sketch curves with other picks, which is not supported yet"
+                    .into(),
+            );
+        }
         // A sole native section the source did not resolve may carry the source's own
         // name for it. It stays a native section, which the mapper refuses as one.
         if let [pick] = picks.as_slice() {
@@ -279,7 +311,13 @@ impl Selections<'_> {
             }
         }
         for pick in picks {
-            if pick.as_object().is_none_or(|p| p.len() != 1) {
+            // The source's own name for a 3D curve and what it shows of it change no target.
+            let plain = if spatial {
+                super::pick::states_only(pick, super::pick::NAME_AND_WITNESS)
+            } else {
+                pick.as_object().is_some_and(|p| p.len() == 1)
+            };
+            if !plain {
                 return Err("loft selection contexts are not supported yet".into());
             }
             let target = pick.get("target").ok_or("a loft pick has no target")?;
@@ -323,7 +361,10 @@ impl Selections<'_> {
                 }
                 return Ok(super::sketch::whole_loops_as_profiles(selected));
             }
-            if !matches!(kind(target), Some("sketch" | "sketch_entity")) {
+            if !matches!(
+                kind(target),
+                Some("sketch" | "sketch_entity" | "spatial_sketch_entity")
+            ) {
                 return Err(format!(
                     "a loft section or path pick of kind {} is not supported yet; it does not identify one sketch profile",
                     kind(target).unwrap_or("unstated")
@@ -349,7 +390,16 @@ impl Selections<'_> {
                 return Err("a loft path crosses sketches".into());
             }
             sketch = Some(owner);
+            if spatial && curves.contains(&id) {
+                return Err("a loft section or path picks one 3D sketch curve twice".into());
+            }
             curves.push(id);
+        }
+        if spatial {
+            // The writer proves from the solved curves that a section closes and a path connects.
+            return Ok(
+                json!({"kind":"spatial_sketch_curves","value":{"sketch":sketch,"curves":curves}}),
+            );
         }
         if !path {
             let owner = sketch.ok_or("a loft section has no sketch")?;

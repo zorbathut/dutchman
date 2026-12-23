@@ -10,8 +10,8 @@
 //! - The input edge must be a straight line (its midpoint on the segment between its ends and
 //!   its tangent along that segment) or a circular arc (its tangent square to the radius of
 //!   the circle through its ends and midpoint, in that circle's plane). An open ellipse or
-//!   spline edge is picked where one rebuilt edge has its ends and a midpoint on its curve
-//!   ([`curve`]). Other curves and closed curves other than circles are refused. A closed
+//!   spline edge that neither test takes is picked where one rebuilt edge has its ends and a
+//!   midpoint on its curve ([`curve`]). Other curves and closed curves other than circles are refused. A closed
 //!   circle requires the exact carrier its input edge stores in the input topology, with a
 //!   full-turn parameter range.
 //! - Closed circles additionally require inspect.measure to confirm each rebuilt circular
@@ -112,7 +112,6 @@ const SQUARE: &str =
 const BESIDE_CURVE: &str = "45-degree distance-and-angle chamfers on straight edges beside curved edges need SolidCraft 0.46.1 or newer; choose a newer target to keep this feature editable";
 const OFFSET_SQUARE: &str = "its chamfer distances offset the faces, and SolidCraft's run along the faces: the two cut the same only where the faces meet at a right angle, which is not proven here; other faces are not supported yet";
 const OFFSET_BESIDE_CURVE: &str = "offset-face chamfers on straight edges beside curved edges need SolidCraft 0.46.1 or newer; choose a newer target to keep this feature editable";
-const OFFSET_ANGLE: &str = "its chamfer offsets the faces and states an angle other than 45 degrees, which is not supported yet: what that angle gives along the faces is not settled";
 const UNSHOWN: &str = "the source's final body has no chamfer face where either face order puts it, so which face takes the distance cannot be proven yet";
 const BOTH: &str = "the source's final body has a chamfer face both ways round, so which face takes the distance cannot be proven yet";
 /// Set by [`map`] on an edge group whose source set blends only the edges it lists.
@@ -1083,7 +1082,8 @@ fn group(
                 second_setback = Some(Second::Distance(second));
                 spec.get("first")
             }
-            Some("distance_angle") if offset_chamfer => return Err(OFFSET_ANGLE.to_owned()),
+            // Where offset faces meet square, the distance runs along the first face and the angle
+            // opens from it, as SolidCraft's do. `prove` refuses other faces.
             Some("distance_angle") => {
                 let angle = number(spec.get("angle"))
                     .filter(|a| *a > 0.0 && *a < std::f64::consts::FRAC_PI_2)
@@ -1168,7 +1168,13 @@ fn group(
                 ctx.blend_order
                     .get_or_init(|| dutchman_core::FeatureOrder::projected(&source.ir))
             };
-            let Some(state) = dutchman_core::resolved_blend_input(&source.ir, id, order)? else {
+            let Some(state) = dutchman_core::resolved_blend_input(
+                &source.ir,
+                id,
+                order,
+                &mut ctx.blend_states.borrow_mut(),
+            )?
+            else {
                 return Err(if selection.get("kind").and_then(Value::as_str) == Some("resolved") {
                     "its resolved edges are not proven members of an earlier stored feature result; that edge selection is not supported yet".to_owned()
                 } else {
@@ -1712,7 +1718,32 @@ fn stored_inputs(
                 slack,
                 curve: None,
             }
-        } else if let Some(curve) = curve::read(sample, point, ends, tangent)? {
+        } else if on_segment(point, ends) && parallel(sub(ends.1, ends.0), tangent) {
+            Input {
+                point,
+                ends,
+                tangent,
+                length: distance(ends.0, ends.1),
+                straight: true,
+                circle: None,
+                slack,
+                curve: None,
+            }
+        } else if let Some(length) =
+            arc_length(point, ends, tangent).filter(|_| !on_segment(point, ends))
+        {
+            Input {
+                point,
+                ends,
+                tangent,
+                length,
+                straight: false,
+                circle: None,
+                slack,
+                curve: None,
+            }
+        } else if let Some(curve) = curve::read(sample, point, ends) {
+            // Only what neither proof above takes is read by its carrier.
             Input {
                 point,
                 ends,
@@ -1724,33 +1755,12 @@ fn stored_inputs(
                 curve: Some(curve),
             }
         } else if on_segment(point, ends) {
-            if !parallel(sub(ends.1, ends.0), tangent) {
-                return Err(INPUT_SOURCE.to_owned());
-            }
-            Input {
-                point,
-                ends,
-                tangent,
-                length: distance(ends.0, ends.1),
-                straight: true,
-                circle: None,
-                slack,
-                curve: None,
-            }
+            return Err(INPUT_SOURCE.to_owned());
         } else {
-            let length = arc_length(point, ends, tangent).ok_or(
-                "blends on curved input edges other than circular arcs, ellipses and splines are not supported yet",
-            )?;
-            Input {
-                point,
-                ends,
-                tangent,
-                length,
-                straight: false,
-                circle: None,
-                slack,
-                curve: None,
-            }
+            return Err(
+                "blends on curved input edges other than circular arcs, ellipses and splines are not supported yet"
+                    .to_owned(),
+            );
         };
         // A curved edge's faces are proven square on SolidCraft's replay ([`prove`]).
         inputs.push(input);
@@ -5816,7 +5826,7 @@ mod tests {
     }
 
     #[test]
-    fn only_offset_face_distances_and_45_degrees_are_read_from_a_chamfer_measure() {
+    fn only_offset_faces_are_read_from_a_chamfer_measure() {
         let groups = |measure: &str| {
             [json!({"edges": picks(&["e"]), "measure": measure,
                 "spec": {"kind": "distance", "distance": 1.0}})]
@@ -5825,20 +5835,6 @@ mod tests {
         assert!(super::refuse_unmodeled(&definition, "chamfer", &groups("offset_faces")).is_ok());
         assert!(super::refuse_unmodeled(&definition, "chamfer", &groups("chord")).is_err());
         assert!(super::refuse_unmodeled(&definition, "fillet", &groups("offset_faces")).is_err());
-
-        let group = json!({"edges": picks(&["e"]), "measure": "offset_faces",
-            "spec": {"kind": "distance_angle", "distance": 1.0, "angle": 0.5}});
-        let model = json!({});
-        let error = super::group(
-            &json!({"id": "f"}),
-            "chamfer",
-            &group,
-            &mut Context::testing(&model),
-            &mut dutchman_core::Report::default(),
-            false,
-        )
-        .unwrap_err();
-        assert_eq!(error, super::OFFSET_ANGLE);
     }
 
     /// Offsetting two faces by one distance leaves that distance along them only where they
@@ -5849,18 +5845,69 @@ mod tests {
         let edges = json!({"kind": "carrier_edge", "value": {"edges": [{"curve": {
             "kind": "line", "origin": {"x": 0.0, "y": 0.0, "z": 5.0},
             "direction": {"x": 1.0, "y": 0.0, "z": 0.0}}}]}});
+        let chamfer = |spec: Value| {
+            super::group(
+                &json!({"id": "f"}),
+                "chamfer",
+                &json!({"edges": edges, "measure": "offset_faces", "spec": spec}),
+                &mut Context::testing(&document),
+                &mut dutchman_core::Report::default(),
+                false,
+            )
+            .unwrap()
+        };
+        let (mapped, equal) = chamfer(json!({"kind": "distance", "distance": 1.0}));
+        assert_eq!(mapped["distance"], "1 mm");
+        // The angle opens from the face that takes the distance; which one that is waits for the
+        // final body, as for every chamfer with two sizes.
+        let (mapped, angled) = chamfer(json!({"kind": "distance_angle", "distance": 2.0,
+            "angle": std::f64::consts::FRAC_PI_6}));
+        assert_eq!(mapped["distance"], "2 mm");
+        assert_eq!(mapped["angle"], "30 deg");
+        assert!(angled.unequal.is_some());
+        // The side faces run down from the edge, straight or leaning by `lean`.
+        let prism = |lean: f64| {
+            vec![(
+                "Prism".to_owned(),
+                vec![
+                    line([0.0, 0.0, 5.0], [10.0, 0.0, 5.0]),
+                    line([0.0, 0.0, 5.0], [0.0, 10.0, 5.0]),
+                    line([10.0, 0.0, 5.0], [10.0, 10.0, 5.0]),
+                    line([0.0, 0.0, 5.0], [0.0, lean, 0.0]),
+                    line([10.0, 0.0, 5.0], [10.0, lean, 0.0]),
+                ],
+            )]
+        };
+        for pending in [equal, angled] {
+            let square = super::prove(&pending, &prism(0.0), &[]).unwrap();
+            assert_eq!(square[0].points, vec![[5.0, 0.0, 5.0]]);
+            let slanted = super::prove(&pending, &prism(3.0), &[]).unwrap_err();
+            assert_eq!(slanted, super::OFFSET_SQUARE);
+        }
+    }
+
+    /// Where the faces meet square, an offset face leaves the distance along the other face, and
+    /// the angle gives the second setback from it as for distances along the faces.
+    #[test]
+    fn an_offset_face_chamfer_keeps_its_angle_on_square_faces_only() {
+        let document = blend_edges();
+        let edges = json!({"kind": "carrier_edge", "value": {"edges": [{"curve": {
+            "kind": "line", "origin": {"x": 0.0, "y": 0.0, "z": 5.0},
+            "direction": {"x": 1.0, "y": 0.0, "z": 0.0}}}]}});
         let (mapped, pending) = super::group(
             &json!({"id": "f"}),
             "chamfer",
-            &json!({"edges": edges, "measure": "offset_faces",
-                "spec": {"kind": "distance", "distance": 1.0}}),
+            &json!({"edges": edges, "measure": "offset_faces", "spec": {"kind": "distance_angle",
+                "distance": 1.0, "angle": std::f64::consts::FRAC_PI_6}}),
             &mut Context::testing(&document),
             &mut dutchman_core::Report::default(),
             false,
         )
         .unwrap();
         assert_eq!(mapped["distance"], "1 mm");
-        // The side faces run down from the edge, straight or leaning by `lean`.
+        assert_eq!(mapped["angle"], "30 deg");
+        assert!(pending.offset_chamfer);
+        assert!(pending.unequal.is_some());
         let prism = |lean: f64| {
             vec![(
                 "Prism".to_owned(),
@@ -6526,7 +6573,7 @@ mod tests {
             // A curve that is neither a line nor a circular arc.
             (
                 |sample| sample["interior"] = json!({"x": 4.0, "y": 1.0, "z": 1.0}),
-                "blends on curved input edges other than circular arcs are not supported yet",
+                "blends on curved input edges other than circular arcs, ellipses and splines are not supported yet",
             ),
         ];
         let read = |model: &Value| {

@@ -216,10 +216,20 @@ fn generated_names(
 /// A captured import can register final and historical ids under the same body name;
 /// these aliases describe one live SolidCraft body, not two input candidates.
 /// In a state with several bodies, a history slot or the one step that made a body names it.
-fn input_state_body(
+pub(super) fn input_state_body(
     source: &Value,
     selection: &Value,
     ctx: &Context,
+) -> Result<Vec<(Option<String>, String)>, String> {
+    input_state_body_with(&FirstCreators::new(), source, selection, ctx)
+}
+
+/// [`input_state_body`] for a caller that looks up several bodies.
+fn input_state_body_with<'a>(
+    creators: &FirstCreators<'a>,
+    source: &Value,
+    selection: &Value,
+    ctx: &Context<'a>,
 ) -> Result<Vec<(Option<String>, String)>, String> {
     const UNSUPPORTED: &str = "a body from an earlier history state is not supported yet \
         when that state holds several bodies";
@@ -250,7 +260,7 @@ fn input_state_body(
         }
     }
     if held_bodies.len() > 1 {
-        return slot_bodies(source, held_bodies, selection, ctx)
+        return slot_bodies_with(creators, source, held_bodies, selection, ctx)
             .or_else(|| made_bodies(source, held_bodies, selection, ctx))
             .ok_or_else(|| UNSUPPORTED.to_owned());
     }
@@ -345,35 +355,40 @@ const MAX_HELD: usize = 256;
 
 /// The name of `body`, one of the several bodies `state` holds as the input of `source`: the
 /// name its history slot, its own id or the one step that made it gives, or else the only live
-/// name left once every other held body has one. `None` when two names remain possible.
+/// name left once every other held body has one. `written` holds the features written before
+/// this one. `None` when two names remain possible.
 pub(super) fn held_body_name(
     source: &Value,
     state: &Value,
     held: &[Value],
     body: &Value,
+    written: &[Value],
     ctx: &Context,
 ) -> Option<String> {
+    let creators = FirstCreators::new();
     let named = |body: &Value| -> Option<String> {
         let selection = json!({"kind": "historical",
             "value": {"state": state.get("id"), "bodies": [body]}});
-        let names = slot_bodies(source, held, &selection, ctx)
-            .or_else(|| input_state_body(source, &selection, ctx).ok())?;
+        let names = slot_bodies_with(&creators, source, held, &selection, ctx)
+            .or_else(|| input_state_body_with(&creators, source, &selection, ctx).ok())?;
         match names.as_slice() {
             [(_, name)] => Some(name.clone()),
             _ => None,
         }
     };
-    named(body).or_else(|| remaining_name(source, held, body, &named, ctx))
+    named(body).or_else(|| remaining_name(&creators, source, held, body, &named, written, ctx))
 }
 
 /// The one live name that no other held body has. Every held body must be live, and every live
 /// name must be of a held body, so a body the history left out or could not name proves nothing.
-fn remaining_name(
+fn remaining_name<'a>(
+    creators: &FirstCreators<'a>,
     source: &Value,
     held: &[Value],
     body: &Value,
     named: &dyn Fn(&Value) -> Option<String>,
-    ctx: &Context,
+    written: &[Value],
+    ctx: &Context<'a>,
 ) -> Option<String> {
     if ctx.unnamed_bodies
         || !ctx.unnamed_mirror_copies.is_empty()
@@ -403,35 +418,77 @@ fn remaining_name(
         }
     }
     let name = live.pop_first().filter(|_| live.is_empty())?;
-    // What is stored about the two must not tell them apart.
+    // A count that fits proves nothing alone: the name can be that of a body that is gone. The
+    // step that made this body, where known, must be one that gave the name; else nothing may
+    // show that the named body is gone.
     let id = body.as_str()?;
     let known = |other: &str| held.iter().any(|held| held.as_str() == Some(other));
     let mut makers: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    let mut ids: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     for ((step, local), _) in ctx.generated_bodies.iter().filter(|(_, own)| own == name) {
         if known(local) {
             return None;
         }
         makers.insert(step);
+        ids.insert(local);
     }
     for (output, _) in ctx.named_bodies.iter().filter(|(_, own)| own == name) {
         if known(output) {
             return None;
         }
-        let first = ctx
-            .arena("features")
-            .iter()
-            .filter(|row| {
-                row.get("outputs")
-                    .and_then(Value::as_array)
-                    .is_some_and(|outputs| outputs.iter().any(|out| out.as_str() == Some(output)))
-            })
-            .min_by_key(|row| row.get("ordinal").and_then(Value::as_u64));
-        makers.extend(first.and_then(|row| row.get("id")?.as_str()));
+        let first = first_creators(creators, ctx).get(output.as_str());
+        makers.extend(first.and_then(|(_, row)| row.get("id")?.as_str()));
+        ids.insert(output);
     }
-    if maker(source, id, ctx).is_some_and(|step| !makers.is_empty() && !makers.contains(step)) {
-        return None;
-    }
-    Some(name.to_owned())
+    let settled = match maker(source, id, ctx) {
+        Some(step) => makers.contains(step),
+        None => !may_be_gone(source, name, &makers, &ids, written, ctx),
+    };
+    settled.then(|| name.to_owned())
+}
+
+/// Whether the body called `name`, made by one of `makers` and known by `ids`, may be gone
+/// before `source`: a written step takes it, or the source's stored states show that a step
+/// since its maker consumed or removed it. Without a maker or stored states that can't be
+/// ruled out.
+fn may_be_gone(
+    source: &Value,
+    name: &str,
+    makers: &std::collections::BTreeSet<&str>,
+    ids: &std::collections::BTreeSet<&str>,
+    written: &[Value],
+    ctx: &Context,
+) -> bool {
+    let taken = written.iter().any(|feature| {
+        let list = match feature.get("type").and_then(Value::as_str) {
+            Some("remove") => feature.get("bodies"),
+            Some("combine") if feature.get("keep_tools").and_then(Value::as_bool) != Some(true) => {
+                feature.get("tools")
+            }
+            _ => None,
+        };
+        list.and_then(Value::as_array)
+            .is_some_and(|list| list.iter().any(|body| body.as_str() == Some(name)))
+    });
+    let ordinal = |row: &Value| row.get("ordinal").and_then(Value::as_u64);
+    let made = makers
+        .iter()
+        .filter_map(|step| ordinal(ctx.row("features", step)?))
+        .min();
+    let (false, Some(made), Some(own), Some(states)) = (taken, made, ordinal(source), ctx.states())
+    else {
+        return true;
+    };
+    ctx.arena("features")
+        .iter()
+        .filter(|row| ordinal(row).is_some_and(|at| at > made && at < own))
+        .filter_map(|row| row.get("id").and_then(Value::as_str))
+        .any(|step| {
+            states
+                .consumed_by(step)
+                .iter()
+                .any(|body| ids.contains(body.id.as_str()))
+        })
 }
 
 /// The one step before `source` whose stored result lists `body` and that did not have it
@@ -523,6 +580,42 @@ pub(super) fn slot_bodies(
     selection: &Value,
     ctx: &Context,
 ) -> Option<Vec<(Option<String>, String)>> {
+    slot_bodies_with(&FirstCreators::new(), source, held, selection, ctx)
+}
+
+/// For each body id, the first step whose outputs list it, with that step's ordinal. Built on
+/// first use, once for all the bodies one caller looks up.
+type FirstCreators<'a> = std::cell::OnceCell<std::collections::BTreeMap<&'a str, (u64, &'a Value)>>;
+
+fn first_creators<'c, 'a>(
+    creators: &'c FirstCreators<'a>,
+    ctx: &Context<'a>,
+) -> &'c std::collections::BTreeMap<&'a str, (u64, &'a Value)> {
+    creators.get_or_init(|| {
+        let mut first = std::collections::BTreeMap::new();
+        for row in ctx.arena("features") {
+            let Some(ordinal) = row.get("ordinal").and_then(Value::as_u64) else {
+                continue;
+            };
+            let outputs = row.get("outputs").and_then(Value::as_array);
+            for output in outputs.into_iter().flatten().filter_map(Value::as_str) {
+                let entry = first.entry(output).or_insert((ordinal, row));
+                if ordinal < entry.0 {
+                    *entry = (ordinal, row);
+                }
+            }
+        }
+        first
+    })
+}
+
+fn slot_bodies_with<'a>(
+    creators: &FirstCreators<'a>,
+    source: &Value,
+    held: &[Value],
+    selection: &Value,
+    ctx: &Context<'a>,
+) -> Option<Vec<(Option<String>, String)>> {
     let own_ordinal = source.get("ordinal").and_then(Value::as_u64)?;
     let slot_of = |id: &str| id.rsplit(':').next()?.parse::<u64>().ok();
     let affected = |feature: &Value| -> Option<Vec<u64>> {
@@ -542,21 +635,10 @@ pub(super) fn slot_bodies(
         let slot = slot_of(body.as_str()?)?;
         let mut matches = Vec::new();
         for (id, name) in &ctx.named_bodies {
-            let creator = ctx
-                .arena("features")
-                .iter()
-                .filter(|row| {
-                    row.get("ordinal")
-                        .and_then(Value::as_u64)
-                        .is_some_and(|ordinal| ordinal < own_ordinal)
-                        && row
-                            .get("outputs")
-                            .and_then(Value::as_array)
-                            .is_some_and(|outputs| {
-                                outputs.iter().any(|out| out.as_str() == Some(id))
-                            })
-                })
-                .min_by_key(|row| row.get("ordinal").and_then(Value::as_u64));
+            let creator = first_creators(creators, ctx)
+                .get(id.as_str())
+                .filter(|(ordinal, _)| *ordinal < own_ordinal)
+                .map(|(_, row)| *row);
             if creator.and_then(affected) == Some(vec![slot]) {
                 matches.push((Some(id.clone()), name.clone()));
             }
@@ -2616,7 +2698,8 @@ mod tests {
             .collect();
         let geometry = |kind: &str| json!({"id": kind, "geometry": {"value": {"kind": kind}}});
         // Each result body has one face of the kind `side` and two vertices, at its X ends.
-        let split_with = |pieces: &[(&str, [f64; 2])], side: &str, extend: bool| {
+        // `lift` raises one corner of the tool face off its plane.
+        let split_with = |pieces: &[(&str, [f64; 2])], side: &str, extend: bool, lift: f64| {
             let mut model = json!({"bodies": [], "regions": [], "vertices": [], "points": [],
                 "faces": [{"id": "flat", "surface": "plane"}, {"id": "round", "surface": "cylinder"}],
                 "surfaces": [geometry("plane"), geometry("cylinder")],
@@ -2640,6 +2723,11 @@ mod tests {
                 let row = json!({"id": id, "name": id, "regions": held});
                 model["bodies"].as_array_mut().unwrap().push(row);
             }
+            if lift != 0.0 {
+                let edges = &mut model["feature_input_topologies"][0]["edge_geometry"];
+                edges[1]["end"]["x"] = json!(15.0 + lift);
+                edges[2]["start"]["x"] = json!(15.0 + lift);
+            }
             let mut ctx = Context::testing(&model);
             ctx.target_version = crate::SolidCraftVersion::V0_40_0;
             ctx.named_bodies.push(("before".into(), "Base".into()));
@@ -2649,27 +2737,34 @@ mod tests {
                     "value": {"state": "s", "faces": ["tool"]}}}});
             let outputs: Vec<&str> = pieces.iter().map(|(id, _)| *id).collect();
             let source = json!({"id": "split", "outputs": outputs});
-            let out = split(&source, &definition, &mut ctx).unwrap();
-            assert_eq!(out["plane"]["plane"]["origin"][0], json!(15.0));
-            ctx.topological_replay_required
+            split(&source, &definition, &mut ctx).map(|out| {
+                assert_eq!(out["plane"]["plane"]["origin"][0], json!(15.0));
+                ctx.topological_replay_required
+            })
         };
         // The face ends short of two plain pieces.
         let two = [("front", [15.0, 20.0]), ("behind", [10.0, 15.0])];
-        assert!(!split_with(&two, "flat", true));
+        assert_eq!(split_with(&two, "flat", true, 0.0), Ok(false));
         // Two posts cut off a base: three pieces.
         let posts = [
             ("left", [15.0, 20.0]),
             ("right", [15.0, 25.0]),
             ("base", [10.0, 15.0]),
         ];
-        assert!(!split_with(&posts, "flat", true));
+        assert_eq!(split_with(&posts, "flat", true, 0.0), Ok(false));
         // A curved piece, and one the plane leaves on both sides of itself.
-        assert!(!split_with(&two, "round", true));
+        assert_eq!(split_with(&two, "round", true, 0.0), Ok(false));
         let across = [("front", [15.0, 20.0]), ("behind", [10.0, 20.0])];
-        assert!(!split_with(&across, "flat", true));
+        assert_eq!(split_with(&across, "flat", true, 0.0), Ok(false));
         // Not extended, the face may have cut less than its plane: SolidCraft has to confirm.
-        assert!(split_with(&across, "flat", false));
-        assert!(split_with(&posts, "flat", false));
+        assert_eq!(split_with(&across, "flat", false, 0.0), Ok(true));
+        assert_eq!(split_with(&posts, "flat", false, 0.0), Ok(true));
+        // A face that is not flat has no plane to extend along.
+        let why = split_with(&two, "flat", true, 2.0).unwrap_err();
+        assert!(why.contains("\"Extend Splitting Tool\" on"), "{why}");
+        assert!(why.contains("the final shape is kept"), "{why}");
+        let off = split_with(&two, "flat", false, 2.0).unwrap_err();
+        assert!(!off.contains("Extend Splitting Tool"), "{off}");
     }
 
     #[test]
@@ -2788,69 +2883,6 @@ mod tests {
             .contains("several bodies"));
         let never = model(json!([made("f:two", &["two"])]));
         assert!(picked(&never, "one")
-            .unwrap_err()
-            .contains("several bodies"));
-    }
-
-    #[test]
-    fn a_cut_picks_one_or_two_of_three_live_bodies_by_what_made_each() {
-        let ids = ["one", "two", "three"];
-        let members = |bodies: &[&str]| -> Vec<Value> {
-            bodies
-                .iter()
-                .map(|id| json!({"kind": "body", "id": id}))
-                .collect()
-        };
-        let picked = |results: Value, pick: &[&str]| {
-            let model = json!({"features": [
-                    {"id": "f:one", "ordinal": 1, "outputs": []},
-                    {"id": "f:two", "ordinal": 2, "outputs": []},
-                    {"id": "f:three", "ordinal": 3, "outputs": []},
-                    {"id": "f:cut", "ordinal": 4, "outputs": []}],
-                "feature_input_topologies": [{"id": "s", "input_of": "f:cut", "bodies": ids}],
-                "feature_result_topologies": results});
-            let mut ctx = Context::testing(&model);
-            // Only a producer with one result body gives that body its name.
-            for (step, body, name) in [
-                ("f:one", "one", "Body 1"),
-                ("f:two", "two", "Body 2"),
-                ("f:three", "three", "Body 3"),
-            ] {
-                let sole = model["feature_result_topologies"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|row| {
-                        row["output_of"] == step
-                            && row["members"] == json!([{"kind": "body", "id": body}])
-                    });
-                if sole {
-                    ctx.generated_bodies
-                        .push(((step.into(), body.into()), name.into()));
-                }
-            }
-            let selection = json!({"kind": "historical",
-                "value": {"state": "s", "bodies": pick, "native": "n"}});
-            input_state_body(&json!({"id": "f:cut", "ordinal": 4}), &selection, &ctx)
-                .map(|names| names.into_iter().map(|(_, name)| name).collect::<Vec<_>>())
-        };
-        let result = |by: &str, bodies: &[&str]| json!({"id": format!("r:{by}"), "output_of": by, "members": members(bodies)});
-        let apart = json!([
-            result("f:one", &["one"]),
-            result("f:two", &["two"]),
-            result("f:three", &["three"])
-        ]);
-        assert_eq!(picked(apart.clone(), &["two"]).unwrap(), ["Body 2"]);
-        assert_eq!(
-            picked(apart, &["three", "one"]).unwrap(),
-            ["Body 3", "Body 1"]
-        );
-        // One step that made two bodies does not say which of them is which.
-        let pair = json!([
-            result("f:one", &["one", "two"]),
-            result("f:three", &["three"])
-        ]);
-        assert!(picked(pair, &["two"])
             .unwrap_err()
             .contains("several bodies"));
     }

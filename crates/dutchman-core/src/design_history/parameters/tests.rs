@@ -583,6 +583,7 @@ fn integer_occurrences_bind_as_numbers_but_boolean_flags_do_not() {
 
 // Keep the transactional reader's first refusal visible in the round-trip gate.
 #[test]
+#[cfg(feature = "freecad")]
 fn round_trip_parameter_diagnostics() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../dutchman-solidcraft/tests/fixtures/P09a.FCStd");

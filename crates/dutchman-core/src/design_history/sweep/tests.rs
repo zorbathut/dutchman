@@ -45,7 +45,7 @@ fn operand(doc: &Value) -> Result<Value, String> {
         topologies: &[],
     };
     let op = &design["features"][0]["definition"]["operation"]["value"];
-    normalize(op, &selections)
+    normalize(op, &selections, &Binder::new(design))
 }
 #[test]
 fn projects_source_operands_and_refuses_unknown_options() {
@@ -56,6 +56,67 @@ fn projects_source_operands_and_refuses_unknown_options() {
     doc["design"]["features"][0]["definition"]["operation"]["value"]["path"] =
         json!({"at":{"kind":"input"},"picks":{"kind":"unresolved"}});
     assert!(operand(&doc).is_err());
+}
+
+/// `document` with a parameter of `value` in the unit of `power` bound at `place`.
+fn bound(place: &str, power: Value, value: Value) -> Value {
+    let mut doc = document();
+    doc["design"]["parameters"] = json!([{
+        "id":"test:design:parameter#1", "name":"part",
+        "kind":{"kind":"quantity","value":power}, "value":value
+    }]);
+    let sweep = &mut doc["design"]["features"][0]["definition"]["operation"]["value"];
+    let dimension = json!({"kind":"parameter","value":"test:design:parameter#1"});
+    if place == "twist" {
+        sweep["controls"]["twist"] = json!({"kind":"angle","value":dimension});
+    } else {
+        sweep["extent"] = json!({"along":{"kind":"literal","value":1.0}});
+        sweep["extent"][place] = dimension;
+    }
+    doc
+}
+
+fn plain() -> Value {
+    json!({"length":0,"mass":0,"angle":0,"time":0})
+}
+
+#[test]
+fn values_bound_to_a_parameter_keep_their_number_and_name() {
+    let angle = json!({"length":0,"mass":0,"angle":1,"time":0});
+    for (place, power, value, at) in [
+        ("along", plain(), 1.0, "/path_extent/along_fraction"),
+        ("against", plain(), 0.0, "/path_extent/against_fraction"),
+        ("twist", angle, 0.5, "/twist"),
+    ] {
+        let doc = bound(place, power, json!({"kind":"number","value":value}));
+        let row = operand(&doc).unwrap();
+        assert_eq!(row.pointer(at), Some(&json!(value)), "{place}");
+        let design = &doc["design"];
+        let binder = Binder::new(design);
+        let operation = &design["features"][0]["definition"]["operation"];
+        super::project(
+            &operation["value"],
+            "sw",
+            &Plan::new(design).unwrap(),
+            &Sketches::new(design),
+            &binder,
+        )
+        .unwrap();
+        assert_eq!(binder.take(), ["part"], "{place}");
+        // SolidCraft has no field for the covered part of the path; a twist it can follow.
+        assert_eq!(fixed_dimensions(operation).is_empty(), place == "twist");
+    }
+}
+
+#[test]
+fn a_bound_value_without_a_number_stays_refused() {
+    let mut doc = bound("along", plain(), Value::Null);
+    doc["design"]["parameters"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("value");
+    let why = operand(&doc).unwrap_err();
+    assert!(why.contains("no resolved value"), "{why}");
 }
 
 #[test]

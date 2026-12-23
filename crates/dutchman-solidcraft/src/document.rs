@@ -857,6 +857,7 @@ mod history_tests {
             marker: None,
             last_builder: None,
             stop: None,
+            other_timelines: false,
             replayed_bodies: None,
             rest_from: None,
             sources: Default::default(),

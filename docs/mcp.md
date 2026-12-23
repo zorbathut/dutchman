@@ -1195,7 +1195,8 @@ apply to a chain are left out with an Info message; the geometry remains exact.
 An unsupported relation appears in `losses` as a counted `Degraded` sketch
 message with its reason, while the solved sketch remains mapped. Static sketch patterns
 retain point and radius associations; driving count and span parameters still produce a
-constraint loss.
+constraint loss. A relation to geometry outside its sketch is named in the loss with what it
+reaches.
 
 Whole-sketch hole placements exclude construction entities; explicit entity selections
 can still use construction points or circle centers.

@@ -42,6 +42,34 @@ pub(super) fn is_text(entity: &Value) -> bool {
     form(entity).and_then(kind) == Some("text") || native_form(entity) == Some("sldprt:text")
 }
 
+/// The family, bold and italic of a font. A font can be named by its file, as
+/// `Family-Style.ttf`; SolidCraft finds an installed family by its name, spaces aside, and
+/// reads a name with a font file extension as a path.
+fn face(font: &str) -> Option<(&str, bool, bool)> {
+    let Some((stem, extension)) = font.rsplit_once('.') else {
+        return Some((font, false, false));
+    };
+    if !["ttf", "otf"]
+        .iter()
+        .any(|known| extension.eq_ignore_ascii_case(known))
+    {
+        return Some((font, false, false));
+    }
+    if stem.contains(['/', '\\']) {
+        return None;
+    }
+    let Some((family, style)) = stem.rsplit_once('-') else {
+        return Some((stem, false, false));
+    };
+    match style {
+        "Regular" => Some((family, false, false)),
+        "Bold" => Some((family, true, false)),
+        "Italic" => Some((family, false, true)),
+        "BoldItalic" => Some((family, true, true)),
+        _ => None,
+    }
+}
+
 fn solved(entity: &Value) -> Option<&Value> {
     let definition = entity.get("definition")?;
     match kind(definition)? {
@@ -172,6 +200,12 @@ impl Sketches<'_> {
         let Some(font) = named("font") else {
             return left_out("states no font");
         };
+        let Some((family, bold, italic)) = face(font) else {
+            return left_out(
+                "names its font by a file whose family and style can't be told, so it is not \
+                 supported yet",
+            );
+        };
         let mut notes = Vec::new();
         let mut differs = None;
         let nominal = option(entity, "text_height")
@@ -201,13 +235,19 @@ impl Sketches<'_> {
             };
             rotation = angle;
         }
-        let mut geometry = json!({"kind": "text", "text": letters, "font_family": font,
+        let mut geometry = json!({"kind": "text", "text": letters, "font_family": family,
             "height": height, "placement": {"anchor": anchor, "rotation": rotation}});
         let mut put = |key: &str, value: Value| {
             if let Some(fields) = geometry.as_object_mut() {
                 fields.insert(key.to_owned(), value);
             }
         };
+        if bold {
+            put("font_weight", json!(700));
+        }
+        if italic {
+            put("italic", json!(true));
+        }
         if let Some(factor) = content.get("width_factor").filter(|value| !value.is_null()) {
             let factor = self.dimension(factor);
             if let Some(factor) = factor {

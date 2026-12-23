@@ -43,7 +43,7 @@ mod hidden;
 mod input_edges;
 
 #[doc(hidden)]
-pub use input_edges::{resolved_blend_input, FeatureOrder};
+pub use input_edges::{resolved_blend_input, BlendStates, FeatureOrder};
 #[allow(dead_code)] // Internal port boundary; converters retain their existing readers.
 mod ir_read;
 mod ir_retain;
@@ -109,6 +109,11 @@ pub use progress::{
     elapsed, FeatureGuard, FeatureStep, MeasureGuard, MemberEvent, MemberObserver, Progress,
     ProgressEvent, RunningStep, StepGuard, StepKind,
 };
+
+/// The key of [`Model::configuration_geometry`] that holds a part's design with the steps other
+/// components hold that change only its bodies. A writer uses it only when its replay matches
+/// the stored bodies; the model's own design does not hold them.
+pub const WITH_VISITING_STEPS: &str = "dutchman:with-visiting-steps";
 
 /// The neutral model every conversion passes through.
 #[derive(Clone, Debug)]
@@ -264,6 +269,39 @@ pub fn is_native_coordinate_system(kind: &str) -> bool {
 /// every body as it was.
 pub fn is_native_occurrence_item(kind: &str) -> bool {
     design_history::states::measures::OCCURRENCE_ITEMS.contains(&kind)
+}
+
+/// The native kinds of a Fusion step that makes or changes mesh bodies only.
+const MESH_ITEMS: [&str; 6] = [
+    "f3d:Mesh",
+    "f3d:MeshReduce",
+    "f3d:MeshRepair",
+    "f3d:MeshRemesh",
+    "f3d:MeshSmooth",
+    "f3d:MeshReverseNormals",
+];
+
+/// Whether an operation, as the document states it, makes or changes mesh bodies only: it leaves
+/// every solid as it was. A conversion makes a solid of a mesh, and is no such step.
+pub(crate) fn only_meshes(operation: &serde_json::Value) -> bool {
+    let text = |path: &str| operation.pointer(path).and_then(serde_json::Value::as_str);
+    match text("/kind") {
+        Some("native") => text("/value/kind").is_some_and(|kind| MESH_ITEMS.contains(&kind)),
+        Some("mesh") => matches!(
+            text("/value/kind/kind"),
+            Some(
+                "reduce"
+                    | "repair"
+                    | "remesh"
+                    | "smooth"
+                    | "reverse_normals"
+                    | "combine"
+                    | "plane_cut"
+                    | "remove"
+            )
+        ),
+        _ => false,
+    }
 }
 
 /// The largest input file Dutchman will open, in bytes. Native CAD files beyond this are

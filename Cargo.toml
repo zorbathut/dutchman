@@ -24,14 +24,14 @@ clap = { version = "4.5", default-features = false, features = ["std", "derive",
 dutchman-pilot = { git = "https://github.com/dutchman-cad/pilot", rev = "a91cadeeaadf22b343e936c38f9dd4fc007dcfc3" }
 aho-corasick = "1.1"
 # A commit of cadmpeg main.
-cadmpeg-codec-f3d = { git = "https://github.com/raykholo/cadmpeg", rev = "3fe3f525a2c2addb2fca7df5d200540e7107ea0e" }
-cadmpeg-codec-onshape = { git = "https://github.com/raykholo/cadmpeg", rev = "3fe3f525a2c2addb2fca7df5d200540e7107ea0e" }
-cadmpeg-core = { git = "https://github.com/raykholo/cadmpeg", rev = "3fe3f525a2c2addb2fca7df5d200540e7107ea0e" }
-cadmpeg-ir = { git = "https://github.com/raykholo/cadmpeg", rev = "3fe3f525a2c2addb2fca7df5d200540e7107ea0e" }
-cadmpeg-measure = { git = "https://github.com/raykholo/cadmpeg", rev = "3fe3f525a2c2addb2fca7df5d200540e7107ea0e" }
+cadmpeg-codec-f3d = { git = "https://github.com/raykholo/cadmpeg", rev = "3d671587b292cd405d53ffe166075bef13ac326a" }
+cadmpeg-codec-onshape = { git = "https://github.com/raykholo/cadmpeg", rev = "3d671587b292cd405d53ffe166075bef13ac326a" }
+cadmpeg-core = { git = "https://github.com/raykholo/cadmpeg", rev = "3d671587b292cd405d53ffe166075bef13ac326a" }
+cadmpeg-ir = { git = "https://github.com/raykholo/cadmpeg", rev = "3d671587b292cd405d53ffe166075bef13ac326a" }
+cadmpeg-measure = { git = "https://github.com/raykholo/cadmpeg", rev = "3d671587b292cd405d53ffe166075bef13ac326a" }
 # Each crate turns on the cadmpeg codecs it needs: dutchman-core per input format (its
 # `formats` feature for all of them), dutchman-solidcraft the STEP writer.
-cadmpeg-registry = { git = "https://github.com/raykholo/cadmpeg", rev = "3fe3f525a2c2addb2fca7df5d200540e7107ea0e", default-features = false }
+cadmpeg-registry = { git = "https://github.com/raykholo/cadmpeg", rev = "3d671587b292cd405d53ffe166075bef13ac326a", default-features = false }
 # The OpenSCAD language reader (clean-room, std and serde only), from SolidCraft's public repository.
 solidcraft-scad = { git = "https://github.com/raykholo/solidcraft", tag = "scad-2026-12-02" }
 getrandom = "0.4"

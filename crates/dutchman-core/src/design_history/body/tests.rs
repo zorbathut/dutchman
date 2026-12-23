@@ -90,12 +90,12 @@ fn fixed(matrix: &Value) -> Value {
 #[test]
 fn a_fixed_translation_keeps_its_stored_coordinates() {
     let matrix = json!([
-        [1.0, 0.0, 0.0, 12.300_000_000_000_001],
+        [1.0, 0.0, 0.0, 12.3],
         [0.0, 1.0, 0.0, -4.7],
         [0.0, 0.0, 1.0, 0.0]
     ]);
     let (delta, rotation) = motion(&fixed(&matrix)).unwrap();
-    assert_eq!(delta, [12.300_000_000_000_001, -4.7, 0.0]);
+    assert_eq!(delta, [12.3, -4.7, 0.0]);
     assert!(rotation.is_none());
 }
 
@@ -634,6 +634,53 @@ fn a_split_by_a_face_uses_its_input_topology_and_is_refused_when_partly_read() {
     mode.remove("kept");
     mode.insert("method".into(), json!({"kind":"intersect"}));
     assert!(project(&operation, "split", &plan, &sketches, &binder).is_ok());
+}
+
+#[test]
+fn a_split_tool_face_is_taken_only_where_its_cached_surface_agrees() {
+    let design = json!({"scopes":[{"definition":"part","roots":["root"]}],
+        "containers":[{"kind":"ordered","value":{"id":"root","kind":"timeline","members":[]}}]});
+    let mut plan = Plan::new(&design).unwrap();
+    let plane = |x: f64| {
+        json!({"kind":"plane","origin":{"x":x,"y":0.0,"z":0.0},
+            "normal":{"x":1.0,"y":0.0,"z":0.0},"u_axis":{"x":0.0,"y":1.0,"z":0.0}})
+    };
+    plan.input_topologies = vec![json!({"id":"input","input_of":"split",
+        "bodies":["test:model:body#1"],"faces":["test:model:face#tool"],
+        "face_geometry":[{"face":"test:model:face#tool","surface":plane(15.0)}]})];
+    let sketches = Sketches::new(&design);
+    let binder = Binder::new(&design);
+    // Fusion's form of a picked face: its record, the surface read for it, and the face.
+    let picking = |extension: &str, surface: Value, face: &str| {
+        let mut operation = split_by_a_face("body", "bodies", extension);
+        let picks = &mut operation["value"]["mode"];
+        picks["targets"]["picks"]["value"] = json!([{
+            "target":{"kind":"feature_result","value":"test:design:feature#1"},
+            "resolved":[{"kind":"body","value":"test:model:body#1"}]}]);
+        picks["tools"]["tools"]["picks"]["value"] = json!([{
+            "target":{"kind":"native","value":{}},
+            "native":{"codec":"f3d","value":{"kind":"integers","value":[3]}},
+            "witness":{"curves":[],"surface":surface},
+            "resolved":[{"kind":"face","value":face}]}]);
+        project(&operation, "split", &plan, &sketches, &binder)
+    };
+    let (row, _) = picking("extended", plane(15.0), "test:model:face#tool").unwrap();
+    assert_eq!(row["value"]["extend"], true);
+    assert_eq!(
+        row["value"]["tool"]["value"]["value"]["faces"],
+        json!(["test:model:face#tool"])
+    );
+    // Another plane, or a face the input state does not hold, leaves the tool's place open.
+    for (surface, face) in [
+        (plane(16.0), "test:model:face#tool"),
+        (plane(15.0), "test:model:face#gone"),
+    ] {
+        let why = picking("extended", surface.clone(), face).unwrap_err();
+        assert!(why.contains("\"Extend Splitting Tool\" on"), "{why}");
+        assert!(why.contains("the final shape is kept"), "{why}");
+        let off = picking("off", surface, face).unwrap_err();
+        assert!(!off.contains("Extend Splitting Tool"), "{off}");
+    }
 }
 
 #[test]
@@ -1843,6 +1890,12 @@ fn a_split_body_with_the_sources_record_beside_it_binds_in_the_input_state() {
         row["value"]["targets"],
         json!({"kind":"historical","value":{"state":"input","bodies":["test:model:body#1"]}})
     );
+    // The geometry cadmpeg may cache beside a body pick does not change which body it is.
+    let mut witnessed = operation.clone();
+    witnessed["value"]["mode"]["targets"]["picks"]["value"][0]["witness"] =
+        json!({"curves":[],"point":{"x":0.0,"y":0.0,"z":0.0}});
+    let (same, _) = project(&witnessed, "split", &plan, &sketches, &binder).unwrap();
+    assert_eq!(same["value"]["targets"], row["value"]["targets"]);
     // A body that is not in the split's input state is not taken from elsewhere.
     plan.input_topologies[0]["bodies"] = json!(["test:model:body#2"]);
     assert!(project(&operation, "split", &plan, &sketches, &binder).is_err());
@@ -2159,7 +2212,7 @@ fn touched_plan(operation: Value, held: &[&str], changed: &[&str], gone: &[&str]
             held: owned(held),
             changed: owned(changed),
             gone: owned(gone),
-            made: false,
+            made: Vec::new(),
         }),
     );
     plan
@@ -2203,11 +2256,64 @@ fn the_only_input_body_is_the_target_unless_the_step_made_another_beside_it() {
     let mut plan = touched_plan(join, &["a"], &[], &[]);
     assert_eq!(input_bodies(&targets, "consumer", &plan).unwrap(), ["a"]);
     if let Some(Ok(touched)) = plan.touched_bodies.get_mut("consumer") {
-        touched.made = true;
+        touched.made = vec!["new".to_owned()];
     }
     assert!(input_bodies(&targets, "consumer", &plan)
         .unwrap_err()
         .contains("a new body beside"));
+}
+
+#[test]
+fn the_states_around_a_move_settle_a_pick_of_a_body_its_input_does_not_hold() {
+    let stated = |id: &str| {
+        let mut pick = unread_pick(7);
+        pick["resolved"] = json!([{"kind":"body","value":id}]);
+        pick
+    };
+    let move_of = |mode: &str, picks: &[Value]| json!({"kind":"transform_bodies","value":{"mode":{"kind":mode},"bodies":named_picks(picks)}});
+    let held = ["a", "b", "c"];
+    let settle = |picks: &[Value], changed: &[&str], gone: &[&str], made: &[&str]| {
+        let operation = move_of("move", picks);
+        let mut plan = touched_plan(operation, &held, changed, gone);
+        assert!(needs_states(
+            plan.features["consumer"]
+                .pointer("/definition/operation")
+                .unwrap(),
+            &plan.input_topologies[0]
+        ));
+        if let Some(Ok(touched)) = plan.touched_bodies.get_mut("consumer") {
+            touched.made = made.iter().map(|id| (*id).to_owned()).collect();
+        }
+        input_bodies(&named_picks(picks), "consumer", &plan)
+    };
+    // The one moved body, under the same id or gone on under the one the pick states.
+    assert_eq!(settle(&[stated("later")], &["b"], &[], &[]).unwrap(), ["b"]);
+    assert_eq!(
+        settle(&[stated("later")], &[], &["b"], &["later"]).unwrap(),
+        ["b"]
+    );
+    assert_eq!(settle(&[unread_pick(7)], &["b"], &[], &[]).unwrap(), ["b"]);
+    let beside = [
+        stated("later"),
+        json!({"target":{"kind":"body","value":"c"}}),
+    ];
+    assert_eq!(settle(&beside, &["b", "c"], &[], &[]).unwrap(), ["b", "c"]);
+    let refused =
+        |picks: &[Value], changed: &[&str], gone: &[&str], made: &[&str], reason: &str| {
+            let why = settle(picks, changed, gone, made).unwrap_err();
+            assert!(why.contains(reason), "{why}");
+            assert!(why.starts_with(ABSENT), "{why}");
+        };
+    let one = [stated("later")];
+    refused(&one, &["a", "b"], &[], &[], "where it picks 1");
+    refused(&one, &[], &[], &[], "0 input bodies moved");
+    refused(&one, &[], &["b"], &[], "no pick names");
+    refused(&one, &[], &["b"], &["another"], "no pick names");
+    refused(&beside, &["a", "b"], &[], &[], "no change to a body");
+    // A copy leaves its body as it is, and a pick the input holds needs no states.
+    let input = json!({"bodies":held});
+    assert!(!needs_states(&move_of("copy", &[stated("later")]), &input));
+    assert!(!needs_states(&move_of("move", &[stated("a")]), &input));
 }
 
 #[test]
@@ -2524,6 +2630,36 @@ fn another_programs_split_without_a_stated_result_stays_refused() {
                     || why.contains("its split method is not supported yet"),
                 "{id}: {why}"
             );
+        }
+    }
+}
+
+/// Another program's projected split line stays what it was: only SolidWorks' one is read as a
+/// split face along its projected sketch.
+#[test]
+fn another_programs_projected_split_line_is_not_read_as_a_split_face() {
+    let line = json!({"kind":"split","value":{"native_options":{},"source_settings":{},
+        "mode":{"kind":"by_tools","targets":native_picks("face", &["test:model:face#flat"]),
+            "tools":{"kind":"geometry","tools":{"at":{"kind":"input"},"picks":{"kind":"named",
+                "value":[{"target":{"kind":"sketch","value":"test:model:sketch#absent"}}]}}},
+            "method":{"kind":"project","value":{"kind":"sketch_normal"}},
+            "kept":{"kind":"all","value":{}}}}});
+    let design: Value = serde_json::from_str(EMPTY_DESIGN).unwrap();
+    let plan = split_plan(&design);
+    for id in [
+        "f3d:model:feature#4",
+        "nx:model:feature#4",
+        "catia:design:feature#4",
+    ] {
+        let found = project(
+            &line,
+            id,
+            &plan,
+            &Sketches::new(&design),
+            &Binder::new(&design),
+        );
+        if let Ok((row, _)) = found {
+            assert_ne!(row["kind"], "split_face", "{id}: {row}");
         }
     }
 }

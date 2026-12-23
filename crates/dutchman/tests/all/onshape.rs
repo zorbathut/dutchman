@@ -3680,6 +3680,52 @@ fn assembly_fetch_lists_external_references_and_reports_the_missing_geometry() {
     })));
 }
 
+#[test]
+fn a_linked_part_whose_sketches_are_refused_is_listed_in_the_bundle_errors() {
+    let _integration_test = crate::parallel_test();
+    let dir = tempfile::tempdir().unwrap();
+    let mut mock = assembly_mock();
+    let mut definition: Value = serde_json::from_slice(&mock.replies.get(4).unwrap().body).unwrap();
+    definition["rootAssembly"]["instances"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "documentId": "aaaaaaaaaaaaaaaaaaaaaaaa",
+            "elementId": "bbbbbbbbbbbbbbbbbbbbbbbb",
+            "documentVersion": "cccccccccccccccccccccccc",
+            "configuration": "Size=big",
+            "partId": "linked"
+        }));
+    mock.replies.get_mut(4).unwrap().body = serde_json::to_vec(&definition).unwrap();
+    mock.replies.extend([
+        response(200, json!({"features": []})),
+        response(200, json!({"bodies": []})),
+        response(
+            200,
+            json!({"requestState": "DONE", "resultExternalDataIds": ["linked"]}),
+        ),
+        response(200, json!("ISO-10303-21;")),
+        response(403, json!({})),
+    ]);
+    let report = run(&mut mock, &dir, AS, 50).unwrap();
+    assert!(mock.replies.is_empty());
+    assert_eq!(
+        mock.sent.last().unwrap(),
+        &(
+            "GET".to_owned(),
+            "/api/v17/partstudios/d/aaaaaaaaaaaaaaaaaaaaaaaa/v/cccccccccccccccccccccccc/e/bbbbbbbbbbbbbbbbbbbbbbbb/sketches".to_owned(),
+            "configuration=Size%3Dbig".to_owned()
+        )
+    );
+    assert_eq!(report.notes, vec!["The solved sketches of 1 part from other Onshape documents could not be fetched; the bundle manifest lists why under errors."]);
+    let mut zip = open_bundle(&dir);
+    assert!(zip.by_name("external/0/export.step").is_ok());
+    assert!(zip.by_name("external/0/sketches.json").is_err());
+    let manifest = zip_value(&mut zip, "manifest.json");
+    assert_eq!(manifest["external"][0]["fetched"], "external/0");
+    assert_eq!(manifest["errors"][0]["member"], "external/0/sketches.json");
+}
+
 /// A mock with a virtual clock: each call takes 50 ms, and a sleep moves the clock on.
 struct Timed {
     mock: Mock,

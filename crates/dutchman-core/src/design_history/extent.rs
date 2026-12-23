@@ -14,8 +14,10 @@ pub(super) const PINNED_PLANE: &str = "pinned_plane";
 const PLANE_POSITION_MM: f64 = 1e-5;
 const PLANE_DIRECTION: f64 = 1e-5;
 
+mod extended;
 mod fixed;
 mod placed;
+pub(super) use extended::stored_plane as extended_plane;
 pub(super) use fixed::fix_ends;
 pub(super) use placed::{place_planes, starts_at_a_constructed_plane, Profile};
 
@@ -859,6 +861,52 @@ fn pinned_plane(
     Ok(json!({"kind": PINNED_PLANE, "plane": plane.row}))
 }
 
+/// The picks an extent's face selection lists: the named picks, or the result the source
+/// states for a rule. A rule whose result is not stated, or that also removes or extends
+/// faces, is not read from its seeds.
+fn listed_picks(picks: &Value) -> Result<Option<&Vec<Value>>, String> {
+    match kind(picks) {
+        Some("named") => Ok(picks.get("value").and_then(Value::as_array)),
+        Some("rule") => {
+            let rule = payload(picks);
+            super::ops::refuse_stated(rule, &["terms", "excluded", "resolved"], &[])?;
+            if rule
+                .get("excluded")
+                .and_then(Value::as_array)
+                .is_some_and(|excluded| !excluded.is_empty())
+            {
+                return Err(
+                    "its extent face selection rule removes faces, which is not supported yet"
+                        .into(),
+                );
+            }
+            let extends = rule
+                .get("terms")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .any(|term| {
+                    term.get("propagation").is_some_and(|propagation| {
+                        !propagation.is_null() && kind(propagation) != Some("off")
+                    })
+                });
+            if extends {
+                return Err(
+                    "its extent face selection rule extends past its picks, which is not supported yet"
+                        .into(),
+                );
+            }
+            rule.get("resolved")
+                .and_then(Value::as_array)
+                .map(Some)
+                .ok_or_else(|| {
+                    "its extent face selection is a rule whose result is not stated".into()
+                })
+        }
+        _ => Err("its extent faces are not named input picks".into()),
+    }
+}
+
 // Like blend edges, extent faces must belong to the consumer's stored input state.
 // Native labels are provenance, never topology identities.
 pub(super) fn input_faces(value: &Value, feature: &str, states: &[Value]) -> Result<Value, String> {
@@ -900,40 +948,10 @@ fn input_faces_in<'a>(
         Some("pinned") => true,
         _ => return Err("its extent faces are read in a state other than its input".into()),
     };
-    if kind(value.get("picks").unwrap_or(&Value::Null)) != Some("named") {
-        return Err("its extent faces are not named input picks".into());
-    }
-    let picks = value
-        .pointer("/picks/value")
-        .and_then(Value::as_array)
+    let picks = listed_picks(value.get("picks").unwrap_or(&Value::Null))?
         .filter(|rows| !rows.is_empty() && rows.len() <= 10_000)
         .ok_or("its extent face picks are missing or exceed the limit")?;
-    // Prefer the explicitly stored pin. Use the ordinary input only when its
-    // preceding feature proves the same anchor and no explicit pin is stored.
-    let stored_pin = pinned
-        && states.clone().any(|s| {
-            s.get("input_of").and_then(Value::as_str) == Some(feature)
-                && s.get("selection_at") == Some(at)
-        });
-    let mut inputs = states
-        .filter(|s| s.get("input_of").and_then(Value::as_str) == Some(feature))
-        .filter(|s| {
-            if pinned {
-                s.get("selection_at") == Some(at)
-                    || (!stored_pin
-                        && s.get("selection_at").is_none()
-                        && at_input(at, state_input_after(s)))
-            } else {
-                s.get("selection_at").is_none()
-            }
-        });
-    let state = inputs.next().ok_or("its input topology is missing")?;
-    if inputs.next().is_some() {
-        return Err("its input topology is ambiguous".into());
-    }
-    if state.get("selection_at") != Some(at) && !at_input(at, state_input_after(state)) {
-        return Err("its extent faces are not named input picks".into());
-    }
+    let state = input_state(at, pinned, feature, states)?;
     let members = state
         .get("faces")
         .and_then(Value::as_array)
@@ -1061,6 +1079,42 @@ fn input_faces_in<'a>(
     Ok(
         json!({"kind":"historical","value":{"state":state.get("id").ok_or("its input topology has no id")?,"faces":ids,"native":"design input faces"}}),
     )
+}
+
+/// The one stored state that the faces picked `at` this position of `feature` are faces of.
+fn input_state<'a>(
+    at: &Value,
+    pinned: bool,
+    feature: &str,
+    states: impl Iterator<Item = &'a Value> + Clone,
+) -> Result<&'a Value, String> {
+    // Prefer the explicitly stored pin. Use the ordinary input only when its
+    // preceding feature proves the same anchor and no explicit pin is stored.
+    let stored_pin = pinned
+        && states.clone().any(|s| {
+            s.get("input_of").and_then(Value::as_str) == Some(feature)
+                && s.get("selection_at") == Some(at)
+        });
+    let mut inputs = states
+        .filter(|s| s.get("input_of").and_then(Value::as_str) == Some(feature))
+        .filter(|s| {
+            if pinned {
+                s.get("selection_at") == Some(at)
+                    || (!stored_pin
+                        && s.get("selection_at").is_none()
+                        && at_input(at, state_input_after(s)))
+            } else {
+                s.get("selection_at").is_none()
+            }
+        });
+    let state = inputs.next().ok_or("its input topology is missing")?;
+    if inputs.next().is_some() {
+        return Err("its input topology is ambiguous".into());
+    }
+    if state.get("selection_at") != Some(at) && !at_input(at, state_input_after(state)) {
+        return Err("its extent faces are not named input picks".into());
+    }
+    Ok(state)
 }
 
 /// Checks the point and direction a pick caches against the face its name selects. They place
@@ -1212,11 +1266,24 @@ pub(super) fn mark_unsettled_offsets(
     Ok(())
 }
 
-/// Object limits retain historical face identities for the existing mapper's geometry proof.
+/// [`extrude_between`] where every face has to be read with its bounds.
+#[cfg(test)]
 pub(super) fn extrude_selected(
     span: &Value,
     binder: &Binder<'_>,
     resolve: impl Fn(&Value) -> Result<Value, String>,
+) -> Result<(Value, bool), String> {
+    extrude_between(span, binder, resolve, |_| None)
+}
+
+/// Object limits retain historical face identities for the existing mapper's geometry proof, as
+/// `resolve` reads them. An end that runs on past the bounds of its face
+/// needs only the face's surface, so `extended` may answer for a face `resolve` refuses.
+pub(super) fn extrude_between(
+    span: &Value,
+    binder: &Binder<'_>,
+    resolve: impl Fn(&Value) -> Result<Value, String>,
+    extended: impl Fn(&Value) -> Option<Result<Value, String>>,
 ) -> Result<(Value, bool), String> {
     let span = &*settle_zero_side(span, binder);
     let start = span.get("start").unwrap_or(&Value::Null);
@@ -1344,7 +1411,11 @@ pub(super) fn extrude_selected(
                 .and_then(Value::as_bool)
                 .ok_or("its limit extension is not resolved")?,
         };
-        let face = resolve(body.get("target").ok_or("its limit target is missing")?)?;
+        let target = body.get("target").ok_or("its limit target is missing")?;
+        let face = match resolve(target) {
+            Err(why) if extend => extended(target).unwrap_or(Err(why))?,
+            other => other?,
+        };
         let offset = match body.get("offset") {
             None => 0.0,
             Some(offset) if matches!(kind(offset), Some("translated" | "distance")) => {
@@ -1381,10 +1452,11 @@ pub(super) fn extrude_selected(
         if body.get("offset").is_none() && !extend {
             Ok(json!({"termination":{"kind":"to_shape","target":face}}))
         } else {
+            // The writer needs to know what the length is measured along.
             let mut termination = json!({"kind":"to_face","face":face,"offset":offset});
-            if body.get("offset").and_then(kind) == Some("distance") {
+            if let Some(offset_kind) = body.get("offset").and_then(kind) {
                 if let Some(fields) = termination.as_object_mut() {
-                    fields.insert("offset_kind".into(), json!("distance"));
+                    fields.insert("offset_kind".into(), json!(offset_kind));
                 }
             }
             if extend {
@@ -1812,6 +1884,21 @@ mod object_tests {
                 row["side"]["termination"]["target"],
                 json!({"face":"synthetic"})
             );
+        }
+        let mut moved = object.clone();
+        moved["value"]["offset"] =
+            json!({"kind":"translated","value":{"kind":"literal","value":-2.5}});
+        for (start, end, side) in [
+            (json!({"kind":"at_origin"}), moved.clone(), "side"),
+            (moved.clone(), json!({"kind":"at_origin"}), "side"),
+            (moved.clone(), object.clone(), "second"),
+            (object.clone(), moved, "first"),
+        ] {
+            let span = json!({"kind":"between","start":start,"end":end});
+            let (row, _) = extrude_selected(&span, &binder, |v| Ok(v.clone())).unwrap();
+            let termination = &row[side]["termination"];
+            assert_eq!(termination["offset"], -2.5);
+            assert_eq!(termination["offset_kind"], "translated");
         }
         let span = json!({"kind":"between","start":{"kind":"at_origin"},"end":{
             "kind":"to_geometry","value":{"target":{},"far":true}}});
@@ -2968,14 +3055,7 @@ mod normal_object_offset_tests {
                     let (row, against) = result.unwrap();
                     assert_eq!(against, reversed);
                     assert_eq!(row["side"]["termination"]["offset"], -2.5);
-                    assert_eq!(
-                        row["side"]["termination"]["offset_kind"],
-                        if offset_kind == "distance" {
-                            json!("distance")
-                        } else {
-                            Value::Null
-                        }
-                    );
+                    assert_eq!(row["side"]["termination"]["offset_kind"], offset_kind);
                 }
             }
         }
@@ -3059,5 +3139,82 @@ mod normal_object_offset_tests {
         }
         let reason = marked(&origin, &object, option, json!({"kind":"text"})).unwrap_err();
         assert!(reason.contains(option), "{reason}");
+    }
+}
+
+#[cfg(test)]
+mod rule_tests {
+    use super::*;
+
+    fn surface(z: u32) -> Value {
+        json!({"kind":"plane","origin":{"x":0,"y":0,"z":z},"normal":{"x":0,"y":0,"z":1}})
+    }
+
+    // Two bodies in the input state: faces `a-low` and `a-top`, and `b-top`.
+    fn states() -> Vec<Value> {
+        vec![json!({"id":"input","input_of":"f","bodies":["a","b"],
+            "faces":["a-low","a-top","b-top"],
+            "face_geometry":[{"face":"a-low","surface":surface(1)},
+                {"face":"a-top","surface":surface(2)},{"face":"b-top","surface":surface(3)}]})]
+    }
+
+    fn resolved(face: &str) -> Value {
+        json!({"target":{"kind":"native"},"resolved":[{"kind":"face","value":face}]})
+    }
+
+    fn rule(value: Value) -> Result<Value, String> {
+        let selection = json!({"at":{"kind":"input"},"picks":{"kind":"rule","value":value}});
+        input_faces(&selection, "f", &states())
+    }
+
+    #[test]
+    fn a_stated_rule_result_reads_faces_of_the_input_state() {
+        for (pick, face) in [
+            // A face of the profile's own body, and one of another body.
+            (resolved("a-top"), "a-top"),
+            (resolved("b-top"), "b-top"),
+            // A later cut divides the face: the final identity is not in the input state,
+            // and the witness names the one face the input state holds.
+            (
+                json!({"target":{"kind":"native"},"witness":{"surface":surface(2)},
+                    "resolved":[{"kind":"face","value":"a-top-divided"}]}),
+                "a-top",
+            ),
+        ] {
+            let row = rule(json!({"terms":[{"seeds":[{"target":{"kind":"native"}}]}],
+                    "excluded":[],"resolved":[pick]}))
+            .unwrap();
+            assert_eq!(row["value"]["faces"], json!([face]));
+        }
+    }
+
+    #[test]
+    fn an_unproven_rule_is_refused_with_its_reason() {
+        for (value, why) in [
+            (json!({"terms":[],"excluded":[]}), "result is not stated"),
+            (
+                json!({"terms":[],"excluded":[{}],"resolved":[resolved("a-top")]}),
+                "removes faces",
+            ),
+            (
+                json!({"terms":[{"propagation":{"kind":"connected"}}],"excluded":[],
+                    "resolved":[resolved("a-top")]}),
+                "extends past its picks",
+            ),
+            (
+                json!({"terms":[],"excluded":[],"resolved":[resolved("later")]}),
+                "not a unique member of the input topology",
+            ),
+        ] {
+            let reason = rule(value).unwrap_err();
+            assert!(reason.contains(why), "{reason}");
+        }
+        let mut shared = states();
+        shared[0]["face_geometry"][0]["surface"] = surface(2);
+        let selection = json!({"at":{"kind":"input"},"picks":{"kind":"rule","value":{
+            "terms":[],"excluded":[],"resolved":[
+                {"target":{"kind":"native"},"witness":{"surface":surface(2)}}]}}});
+        let reason = input_faces(&selection, "f", &shared).unwrap_err();
+        assert!(reason.contains("more than one input face"), "{reason}");
     }
 }

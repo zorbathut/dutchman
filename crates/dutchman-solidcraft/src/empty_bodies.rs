@@ -171,6 +171,8 @@ pub(crate) struct Filled {
     removed: BTreeSet<u64>,
     /// The imports the search stopped before looking at.
     unsearched: usize,
+    /// What it says when time stopped it.
+    ran_out: Option<String>,
 }
 
 impl Filled {
@@ -244,12 +246,16 @@ impl Filled {
             );
         }
         if self.unsearched > 0 {
+            let why = self
+                .ran_out
+                .as_ref()
+                .map_or_else(String::new, |why| format!(" ({why})"));
             say(
                 Severity::Degraded,
                 "geometry",
                 "geometry/empty-body-search-stopped",
                 format!(
-                    "the search for bodies without geometry stopped early, with {} imports not looked at, so one of them may be written without geometry. To be sure, {EXPORT_STEP}",
+                    "the search for bodies without geometry stopped early{why}, with {} imports not looked at, so one of them may be written without geometry. To be sure, {EXPORT_STEP}",
                     self.unsearched
                 ),
             );
@@ -413,7 +419,7 @@ fn probe(
         .ok()?;
     let result = cli
         .measure(&design, timeout, "empty-body")
-        .map_err(|why| *timed_out |= why.contains("timed out"))
+        .map_err(|why| *timed_out |= crate::evaluator::out_of_time(&why))
         .ok()
         .filter(|result| result.get("evaluation_failed").is_none())?;
     let mut items: BTreeMap<u64, Seen> = BTreeMap::new();
@@ -786,6 +792,7 @@ pub(crate) fn drop_bare(design: &[u8]) -> Option<Filled> {
         shapeless: Vec::new(),
         removed: removed_features,
         unsearched: 0,
+        ran_out: None,
     })
 }
 
@@ -874,6 +881,7 @@ pub(crate) fn fill(
         .collect();
     let order = candidates(&held, &suspects);
     let mut unsearched = order.len().saturating_sub(MAX_IMPORTS);
+    let mut ran_out = None;
 
     let mut blobs = BTreeMap::new();
     let mut found = Vec::new();
@@ -887,6 +895,7 @@ pub(crate) fn fill(
     {
         let left = timeout.saturating_sub(started.elapsed());
         if left.is_zero() {
+            ran_out = Some(crate::evaluator::ran_out(started.elapsed()));
             unsearched = unsearched.saturating_add(searching.saturating_sub(looked_at));
             break;
         }
@@ -901,7 +910,10 @@ pub(crate) fn fill(
         let Some(first) = step::restate_items(&text, &none, &none, true)
             .and_then(|marked| probe(cli, left, &doc, &marked, &mut timed_out))
         else {
-            unsearched = unsearched.saturating_add(usize::from(timed_out));
+            if timed_out {
+                unsearched = unsearched.saturating_add(1);
+                ran_out = Some(crate::evaluator::ran_out(started.elapsed()));
+            }
             continue;
         };
         // A solid is rewritten only when SolidCraft states it has no faces; a surface model
@@ -925,7 +937,10 @@ pub(crate) fn fill(
             let Some(second) = step::restate_items(&text, &tried, &none, true)
                 .and_then(|marked| probe(cli, left, &doc, &marked, &mut timed_out))
             else {
-                unsearched = unsearched.saturating_add(usize::from(timed_out));
+                if timed_out {
+                    unsearched = unsearched.saturating_add(1);
+                    ran_out = Some(crate::evaluator::ran_out(started.elapsed()));
+                }
                 continue;
             };
             Some(second)
@@ -1023,6 +1038,7 @@ pub(crate) fn fill(
         shapeless,
         removed: removed_features,
         unsearched,
+        ran_out,
     })
 }
 

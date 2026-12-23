@@ -127,6 +127,11 @@ fn same_bodies(number: &[Placed], named: &[Placed]) -> bool {
         })
 }
 
+/// The time all replays that try names share after a first one that took `took`.
+pub(crate) fn names_time(took: Duration, ceiling: Duration) -> Duration {
+    took.saturating_mul(REPLAY_MULTIPLE).min(ceiling)
+}
+
 /// What is left for the replays that try names.
 struct Allowance {
     time: Duration,
@@ -146,7 +151,7 @@ impl Allowance {
             }
         } else {
             Allowance {
-                time: took.saturating_mul(REPLAY_MULTIPLE).min(ceiling),
+                time: names_time(took, ceiling),
                 unmeasured: None,
             }
         }

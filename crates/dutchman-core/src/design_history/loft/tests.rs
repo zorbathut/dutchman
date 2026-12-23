@@ -926,3 +926,120 @@ fn a_lofted_flange_joins_the_only_body_before_it() {
     let refusal = settled(&doc).unwrap_err();
     assert!(refusal.contains("combination targets"), "{refusal}");
 }
+
+/// A document whose last section, or whose guide with `path`, is 3D sketch curves `picks`.
+fn spatial(picks: Value, path: bool) -> Result<Value, String> {
+    let doc = document();
+    let design = &doc["design"];
+    let sketches: Vec<Value> = ["b", "loft"]
+        .iter()
+        .enumerate()
+        .map(|(n, owner)| json!({"id":format!("test:design:spatial-sketch#{n}"),"owner":owner}))
+        .collect();
+    let entities: Vec<Value> = [0, 0, 1]
+        .iter()
+        .enumerate()
+        .map(|(n, sketch)| {
+            json!({"id":format!("test:design:spatial-sketch-entity#{n}"),
+                "sketch":format!("test:design:spatial-sketch#{sketch}")})
+        })
+        .collect();
+    let projected = Sketches::new(design);
+    let selections = Selections {
+        input_after: None,
+        own: &[],
+        profile: &|_| Err("this document has no mapped profile".to_owned()),
+        faces: &|_| Err("this document has no input topology".to_owned()),
+        projected: &projected,
+        sketches: &index(&sketches)?,
+        entities: &index(&entities)?,
+        positions: &BTreeMap::from([("a", 0), ("b", 1), ("loft", 2)]),
+        consumer: 2,
+    };
+    selections.selection(
+        &json!({"at":{"kind":"input"},"picks":{"kind":"named","value":picks}}),
+        path,
+    )
+}
+
+fn curve_pick(n: usize) -> Value {
+    json!({"target":{"kind":"spatial_sketch_entity",
+        "value":format!("test:design:spatial-sketch-entity#{n}")}})
+}
+
+#[test]
+fn curves_of_one_3d_sketch_are_a_loft_section_or_rail() {
+    let mut named = curve_pick(1);
+    named["native"] = json!({"codec":"f3d","value":{"kind":"integers","value":[4]}});
+    named["witness"] = json!({"curves":[]});
+    for path in [false, true] {
+        assert_eq!(
+            spatial(json!([curve_pick(0), named]), path).unwrap(),
+            json!({"kind":"spatial_sketch_curves","value":{
+                "sketch":"test:design:spatial-sketch#0",
+                "curves":["test:design:spatial-sketch-entity#0",
+                    "test:design:spatial-sketch-entity#1"]}})
+        );
+    }
+}
+
+#[test]
+fn a_3d_section_or_rail_that_is_not_one_earlier_sketch_is_refused() {
+    let mut elsewhere = curve_pick(1);
+    elsewhere["context"] = json!({});
+    let planar = json!({"target":{"kind":"sketch","value":"test:design:sketch#1"}});
+    for (picks, reason) in [
+        (json!([curve_pick(0), curve_pick(0)]), "twice"),
+        (json!([curve_pick(0), planar]), "mixes"),
+        (json!([curve_pick(0), elsewhere]), "contexts"),
+        (json!([curve_pick(2)]), "not available before"),
+        (json!([curve_pick(7)]), "missing"),
+    ] {
+        for path in [false, true] {
+            let refusal = spatial(picks.clone(), path).unwrap_err();
+            assert!(refusal.contains(reason), "{refusal}");
+        }
+    }
+}
+
+#[test]
+fn a_loft_settles_its_target_bodies_as_an_extrude_does() {
+    use super::super::states::Touched;
+    let pick = |n: u32| {
+        json!({"target":{"kind":"native","value":{}},
+            "native":{"codec":"f3d","value":{"kind":"integers","value":[n]}}})
+    };
+    let loft = |picks: Value| {
+        json!({"output":{"body":{"kind":"solid"},"boolean":{"kind":"apply","op":{"kind":"join"},
+            "targets":{"kind":"selected","at":{"kind":"input"},
+                "picks":{"kind":"named","value":picks}}}}})
+    };
+    let settled = |picks: Value, changed: &[&str]| {
+        let mut doc = document();
+        let operation = loft(picks);
+        doc["design"]["features"][2]["definition"]["operation"]["value"] = operation.clone();
+        let mut plan = Plan::new(&doc["design"]).unwrap();
+        plan.input_topologies = vec![json!({"id":"in","input_of":"loft","bodies":["a","b","c"]})];
+        plan.touched_bodies.insert(
+            "loft".into(),
+            Ok(Touched {
+                held: ["a", "b", "c"].map(str::to_owned).into(),
+                changed: changed.iter().map(|id| (*id).to_owned()).collect(),
+                gone: Vec::new(),
+                made: Vec::new(),
+            }),
+        );
+        scoped(&operation, "loft", &plan)
+    };
+    let (row, targets) = settled(json!([pick(1)]), &["b"]).unwrap();
+    assert!(row["output"]["boolean"].get("targets").is_none());
+    assert_eq!(
+        targets.unwrap(),
+        json!({"kind":"historical","value":{"state":"in","bodies":["b"]}})
+    );
+    // Every input body needs no list.
+    let every = settled(json!([pick(1), pick(2), pick(3)]), &["a", "b", "c"]).unwrap();
+    assert_eq!(every.1, None);
+    // Two bodies changed for one pick: either could be the target.
+    assert!(settled(json!([pick(1)]), &["a", "b"]).is_err());
+}

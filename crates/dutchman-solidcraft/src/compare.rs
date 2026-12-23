@@ -3,7 +3,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use cadmpeg_ir::geometry::SolvedSurfaceGeometry;
-use dutchman_core::{Model, Report, Writer};
+use dutchman_core::{time::Instant, Model, Report, Writer};
 use serde_json::{json, Value};
 
 use crate::{verify, SolidCraftWriter, Verification};
@@ -103,8 +103,8 @@ pub fn models(
     verification: &Verification,
     timeout: Duration,
 ) -> Value {
-    let result = (|| {
-        let cli = verify::usable_cli(verification).map_err(|_| ())?;
+    let result = (|| -> Result<Value, Option<String>> {
+        let cli = verify::usable_cli(verification).map_err(no_answer)?;
         let writer = SolidCraftWriter::new()
             .import_only(true)
             .sketches(false)
@@ -114,18 +114,41 @@ pub fn models(
             let mut bytes = Vec::new();
             writer
                 .write(model, &mut bytes, &mut Report::default())
-                .map_err(|_| ())?;
-            Ok::<_, ()>(bytes)
+                .map_err(no_answer)?;
+            Ok::<_, Option<String>>(bytes)
         };
-        let dir = tempfile::tempdir().map_err(|_| ())?;
+        let dir = tempfile::tempdir().map_err(no_answer)?;
+        let started = Instant::now();
         let a = verify::evaluate_json(&cli, timeout, dir.path(), "source", &encode(source)?)
-            .map_err(|_| ())?;
+            .map_err(|why| time_only(&why, started.elapsed()))?;
+        let started = Instant::now();
         let b = verify::evaluate_json(&cli, timeout, dir.path(), "reference", &encode(reference)?)
-            .map_err(|_| ())?;
-        compare_values(&a, &b)
+            .map_err(|why| time_only(&why, started.elapsed()))?;
+        compare_values(&a, &b).map_err(no_answer)
     })();
-    result.unwrap_or_else(|()| json!({"status": "unavailable", "parts": [],
-        "reason": "Stored geometry could not be measured. Install a current SolidCraft CLI and try again."}))
+    result.unwrap_or_else(|why| {
+        unavailable(
+            why,
+            "Stored geometry could not be measured. Install a current SolidCraft CLI and try again.",
+        )
+    })
+}
+
+/// A failure whose message stays private.
+fn no_answer<E>(_: E) -> Option<String> {
+    None
+}
+
+/// A reason only when a time limit ran out after `time`, and then in our own words: the error's
+/// words can name a file.
+fn time_only(why: &str, time: Duration) -> Option<String> {
+    crate::evaluator::out_of_time(why).then(|| crate::evaluator::ran_out(time))
+}
+
+/// Nothing was compared, because time ran out as `why` says or for the reason `otherwise`.
+fn unavailable(why: Option<String>, otherwise: &str) -> Value {
+    json!({"status": "unavailable", "parts": [],
+        "reason": why.unwrap_or_else(|| otherwise.to_owned())})
 }
 
 /// Compare a written design with the original stored geometry, under one kernel.
@@ -140,8 +163,8 @@ pub fn stored_output(
     timeout: Duration,
     preview: &Path,
 ) -> Value {
-    let result = (|| {
-        let cli = verify::usable_cli(verification).map_err(|_| ())?;
+    let result = (|| -> Result<Value, Option<String>> {
+        let cli = verify::usable_cli(verification).map_err(no_answer)?;
         let mut original = Vec::new();
         SolidCraftWriter::new()
             .import_only(true)
@@ -149,13 +172,15 @@ pub fn stored_output(
             .joints(joints)
             .verification(Verification::Off)
             .write(source, &mut original, &mut Report::default())
-            .map_err(|_| ())?;
-        let dir = tempfile::tempdir().map_err(|_| ())?;
+            .map_err(no_answer)?;
+        let dir = tempfile::tempdir().map_err(no_answer)?;
+        let started = Instant::now();
         let a = verify::evaluate_json(&cli, timeout, dir.path(), "original", &original)
-            .map_err(|_| ())?;
+            .map_err(|why| time_only(&why, started.elapsed()))?;
+        let started = Instant::now();
         let b = verify::evaluate_json(&cli, timeout, dir.path(), "converted", design)
-            .map_err(|_| ())?;
-        let mut report = compare_values(&a, &b)?;
+            .map_err(|why| time_only(&why, started.elapsed()))?;
+        let mut report = compare_values(&a, &b).map_err(no_answer)?;
         if let Some(rows) = report.get_mut("parts").and_then(Value::as_array_mut) {
             for row in rows {
                 if let Some(codes) = row.get_mut("findings").and_then(Value::as_array_mut) {
@@ -182,10 +207,14 @@ pub fn stored_output(
                 json!(if rendered { "available" } else { "unavailable" }),
             );
         }
-        Ok::<_, ()>(report)
+        Ok(report)
     })();
-    result.unwrap_or_else(|()| json!({"status": "unavailable", "parts": [],
-        "reason": "Stored and converted geometry could not be measured. Install a current SolidCraft CLI and retry."}))
+    result.unwrap_or_else(|why| {
+        unavailable(
+            why,
+            "Stored and converted geometry could not be measured. Install a current SolidCraft CLI and retry.",
+        )
+    })
 }
 
 /// Render two stored models for local visual review. No path enters the anonymous report.
@@ -470,6 +499,16 @@ mod tests {
         json!({"name": "private", "volume_mm3": volume, "area_mm2": 600.0,
             "bbox": {"min": [x,0,0], "max": [x+10.0,10,10]}, "faces": 6})
     }
+    #[test]
+    fn a_time_limit_is_reported_without_the_error_s_own_words() {
+        let time = Duration::from_secs(90);
+        assert_eq!(
+            time_only("cannot run /made-up/folder/solidcraft-cli: timed out", time),
+            Some(crate::evaluator::ran_out(time))
+        );
+        assert_eq!(time_only("cannot read /made-up/folder/a.sc", time), None);
+    }
+
     #[test]
     fn matches_reordered_geometry_and_flags_moved_body_worst_first() {
         let result = compare_values(

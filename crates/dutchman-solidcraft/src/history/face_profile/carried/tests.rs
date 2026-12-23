@@ -143,14 +143,25 @@ fn extruded(row: Value) -> Value {
 /// Maps `definition` with the step's own mapper after a block, proves it on `before`, and gives
 /// the written features, or the reason the history stops at the step.
 fn written(kind: &str, definition: &Value, before: &Replay) -> Result<Vec<Value>, String> {
-    let model = json!({});
-    let mut ctx = Context::testing(&model);
+    written_in(&json!({}), kind, definition, before)
+}
+
+/// [`written`] for a step of `model`.
+fn written_in(
+    model: &Value,
+    kind: &str,
+    definition: &Value,
+    before: &Replay,
+) -> Result<Vec<Value>, String> {
+    let mut ctx = Context::testing(model);
     ctx.target_version = "0.69.0".parse().unwrap();
     ctx.builds = true;
     let feature = json!({"id": "step", "name": "Step"});
     let first = json!({"id": 1000, "name": "Block", "type": "extrude"});
     let main = match kind {
-        "offset" | "move" => move_face::map(&feature, definition, &mut ctx),
+        "offset" | "move" => {
+            move_face::map(&feature, definition, &mut ctx, std::slice::from_ref(&first))
+        }
         "delete" => delete_face::map(&feature, definition, &mut ctx),
         "shell" => shell::map(&feature, definition, &mut ctx, std::slice::from_ref(&first)),
         _ => extrude::map(&feature, definition, &mut ctx, std::slice::from_ref(&first)),
@@ -159,9 +170,13 @@ fn written(kind: &str, definition: &Value, before: &Replay) -> Result<Vec<Value>
     features.append(&mut ctx.extra);
     features.push(main);
     let mut blends = std::mem::take(&mut ctx.blends);
-    assert_eq!(blends.len(), 1);
-    blends[0].feature = features.len() - 1;
-    blends[0].outcome = 1;
+    // Faces an input state resolves are proven on their own when they turn or slide.
+    let proofs = 1 + usize::from(kind == "move" && definition["faces"]["kind"] == "historical");
+    assert_eq!(blends.len(), proofs);
+    for blend in &mut blends {
+        blend.feature = features.len() - 1;
+        blend.outcome = 1;
+    }
     let sources: BTreeMap<u64, usize> = features
         .iter()
         .enumerate()
@@ -209,6 +224,7 @@ fn written(kind: &str, definition: &Value, before: &Replay) -> Result<Vec<Value>
         |_, _| infer::Fit::Unknown,
         |_, _, _, _| Ok(infer::Fit::Unknown),
         |_, _, _| Ok(infer::Fit::Unknown),
+        |_, _| Err(String::new()),
     );
     let history = mapping.result.unwrap();
     match mapping.features[1].reason.clone() {
@@ -398,6 +414,68 @@ fn faces_of_several_bodies_are_told_apart_by_their_planes() {
     assert_eq!(features.last().unwrap()["body"], "Low");
     let deleted = json!({"faces": picks(&[face]), "heal": true});
     refused("delete", &deleted, &stacked, "cannot name its body");
+}
+
+/// A model whose step has the top of a block, `low` to `high`, as its face, in an input state of
+/// two bodies that no step names.
+fn unnamed_owner(low: [f64; 2], high: [f64; 2], z: f64) -> Value {
+    let corners = [
+        [low[0], low[1], z],
+        [high[0], low[1], z],
+        [high[0], high[1], z],
+        [low[0], high[1], z],
+    ];
+    let edges: Vec<Value> = (0..4)
+        .map(|k| {
+            let (a, b) = (corners[k], corners[(k + 1) % 4]);
+            json!({"edge": format!("edge{k}"), "faces": ["top"], "start": xyz(a), "end": xyz(b),
+                "interior": xyz(scale(add(a, b), 0.5)), "tangent": xyz(sub(b, a))})
+        })
+        .collect();
+    json!({"feature_input_topologies": [{"id": "before", "input_of": "step",
+        "bodies": ["body:4", "body:6"], "faces": ["top"], "edge_geometry": edges,
+        "face_owners": [{"face": "top", "body": "body:6"}]}]})
+}
+
+#[test]
+fn a_moved_face_of_a_body_no_step_names_finds_that_body_by_its_boundary() {
+    let faces = json!({"kind": "historical", "value": {"state": "before", "faces": ["top"]}});
+    let along = json!({"faces": faces, "motion": {"kind": "offset", "distance": 2.0}});
+    let across = json!({"faces": faces, "motion": {"kind": "translate",
+        "direction": xyz([1.0, 0.0, 0.0]), "distance": 3.0}});
+    let apart = replay(&[
+        ("Low", &[("", [0.0; 3], [10.0; 3])]),
+        ("High", &[("", [20.0, 0.0, 0.0], [34.0, 10.0, 10.0])]),
+    ]);
+    let model = unnamed_owner([20.0, 0.0], [34.0, 10.0], 10.0);
+    for (kind, definition, step) in [
+        ("offset", &along, "offset_face"),
+        ("move", &across, "transform_face"),
+    ] {
+        let features = written_in(&model, kind, definition, &apart).unwrap();
+        let written = features.last().unwrap();
+        assert_eq!(written["type"], step);
+        assert_eq!(written["body"], "High", "{written}");
+    }
+    let refused = |model: &Value, before: &Replay, expected: &str| {
+        let reason = written_in(model, "offset", &along, before).unwrap_err();
+        assert!(
+            reason.contains("not one body an earlier feature named") && reason.contains(expected),
+            "{reason}"
+        );
+    };
+    // No rebuilt face has the stored boundary.
+    refused(&unnamed_owner([20.0, 0.0], [33.0, 10.0], 10.0), &apart, "");
+    // Two touching bodies have the same face, so neither is proven to be the owner.
+    let stacked = replay(&[
+        ("Low", &[("", [0.0; 3], [10.0; 3])]),
+        ("High", &[("", [0.0, 0.0, 10.0], [10.0, 10.0, 15.0])]),
+    ]);
+    refused(
+        &unnamed_owner([0.0; 2], [10.0; 2], 10.0),
+        &stacked,
+        "matches several faces",
+    );
 }
 
 #[test]

@@ -8,7 +8,7 @@ geometry resolvers as extent faces and blends. A witness alone does not name
 a whole body. A pick that lies in a sketch is part of that sketch, so its witness
 never selects a body face or edge. Instance and domain selections remain unsupported.
 
-Helical sweeps, coils, and solid primitives resolve their Boolean targets the same way, and so
+Lofts, helical sweeps, coils, and solid primitives resolve their Boolean targets the same way, and so
 does a sweep whose own reader does not take the list. When the list names only some of the
 input bodies, the projected row keeps it as `targets`: a `historical` selection of the input
 state and its bodies. A list of every input body is left out of the row.

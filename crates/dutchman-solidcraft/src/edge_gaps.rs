@@ -206,17 +206,30 @@ pub(crate) fn record(
     }
     if !cut.is_empty() {
         let started = Instant::now();
+        let mut stopped = false;
         for step in step_blobs(design, &cut).unwrap_or_default() {
             let remaining = budget.saturating_sub(started.elapsed());
             if remaining.is_zero() {
+                stopped = true;
                 break;
             }
-            for warning in cli
-                .import_warnings(&step, remaining, "edge-gaps")
-                .unwrap_or_default()
-            {
+            let warnings = cli.import_warnings(&step, remaining, "edge-gaps");
+            stopped |= warnings.is_none() && started.elapsed() >= budget;
+            for warning in warnings.unwrap_or_default() {
                 found.extend(parse(&warning));
             }
+        }
+        if stopped {
+            report.push_coded_at(
+                Stage::SolidCraft,
+                Severity::Info,
+                GEOMETRY,
+                crate::evaluator::OUT_OF_TIME,
+                format!(
+                    "not every edge off its faces is listed: {}",
+                    crate::evaluator::ran_out(started.elapsed())
+                ),
+            );
         }
     }
     let gaps = judge(found, &diagonals(result));

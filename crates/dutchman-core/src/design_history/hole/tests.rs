@@ -1641,7 +1641,7 @@ fn the_walls_of_a_hole_are_coaxial_and_of_its_size() {
         |normal: [f64; 3]| json!({"kind": "plane", "origin": xyz(UP), "normal": xyz(normal)});
     let check = |new_faces: Vec<Value>, omitted_faces: Vec<Value>| {
         super::drilled::prove(
-            row.as_object().unwrap(),
+            &[row.as_object().unwrap().clone()],
             &HoleChange {
                 body: FIRST.to_owned(),
                 new_faces,
@@ -1690,4 +1690,156 @@ fn a_picked_sketch_point_gives_the_axis_of_a_hole() {
         Some([2.0, 2.0, 10.0])
     );
     assert_eq!(sketches.point_in_model("test:design:sketch-entity#9"), None);
+}
+
+#[test]
+fn the_walls_of_one_step_are_compared_with_the_holes_of_all_its_sketches() {
+    use super::super::states::HoleChange;
+
+    let row = |x: f64| {
+        let row = json!({
+            "placements": [{"kind": "directed", "position": xyz([x, 5.0, 10.0]),
+                "direction": xyz(DOWN)}],
+            "shape": {"diameter": 4.0, "construction": {"value": {"kind": {"kind": "simple"}}}}});
+        row.as_object().unwrap().clone()
+    };
+    let round = |x: f64| json!({"kind": "cylinder", "origin": xyz([x, 5.0, 2.0]), "axis": xyz(UP), "radius": 2.0});
+    let design = json!({});
+    let sketches = super::Sketches::new(&design);
+    let change = HoleChange {
+        body: FIRST.to_owned(),
+        new_faces: vec![round(5.0), round(15.0)],
+        omitted_faces: vec![],
+    };
+    let check = |rows: &[_]| super::drilled::prove(rows, &change, &sketches);
+    assert_eq!(check(&[row(5.0), row(15.0)]), Ok(()));
+    // One of the two holes alone does not explain both walls, and a third has no wall.
+    assert!(check(&[row(5.0)]).is_err());
+    assert!(check(&[row(5.0), row(15.0), row(25.0)]).is_err());
+}
+
+/// A blind countersunk hole at a point of each of two sketches of one plane.
+fn two_sketch_hole(change: impl FnOnce(&mut Value)) -> Value {
+    let shape = json!({"kind": "bore", "diameter": lit(json!(2.0)),
+        "near_chamfer": {"diameter": lit(json!(3.0)), "angle": lit(json!(1.5))}});
+    hole(shape, |hole| {
+        let pick = |id: &str| json!({"target": {"kind": "sketch_entity", "value": id}});
+        hole["positions"]["value"] = json!({"points": {"at": {"kind": "input"},
+            "picks": {"kind": "named", "value": [
+                pick("test:design:sketch-entity#21"), pick("test:design:sketch-entity#31")]}}});
+        hole["extent"] = json!({"kind": "amount", "value": lit(json!(6.0))});
+        hole["start"] = json!({"at": {"kind": "input"}, "picks": {"kind": "named", "value": [{
+            "target": {"kind": "sketch_frame",
+                "value": {"sketch": sketch_id(3), "entity": "xy_plane"}},
+            "native": {"codec": "f3d", "value": {"kind": "integers", "value": [42]}}}]}});
+        change(hole);
+    })
+}
+
+/// The projection of `operation` when the second sketch has its one point at `at` and lies at
+/// the height `up`.
+fn over_two_sketches(
+    operation: &Value,
+    at: [f64; 2],
+    up: f64,
+) -> Result<(Value, Vec<String>), String> {
+    let (first, mut entities) = hole_sketch();
+    let mut second = first.clone();
+    second["id"] = json!(sketch_id(3));
+    second["owner"] = json!(feature_id(3));
+    second["plane"]["resolved"]["origin"]["z"] = json!(up);
+    let mut point = entities[0].clone();
+    point["id"] = json!("test:design:sketch-entity#31");
+    point["sketch"] = json!(sketch_id(3));
+    point["definition"]["value"]["value"] = json!({"u": at[0], "v": at[1]});
+    entities.push(point);
+    let step = |n: u32, operation: Value| json!({"id": feature_id(n), "definition": {"operation": operation}});
+    let member = |n: u32| json!({"kind": "feature", "value": feature_id(n)});
+    let design = json!({"scopes": [{"definition": "part", "roots": ["root"]}],
+        "containers": [{"kind": "ordered", "value": {"id": "root", "kind": "timeline",
+            "members": [member(2), member(3), member(4)]}}],
+        "features": [step(2, json!({"kind": "sketch", "value": sketch_id(2)})),
+            step(3, json!({"kind": "sketch", "value": sketch_id(3)})),
+            step(4, operation.clone())],
+        "sketches": [first, second], "sketch_entities": entities});
+    super::super::ops::project(
+        operation,
+        &feature_id(4),
+        &super::Plan::new(&design).unwrap(),
+        &super::Sketches::new(&design),
+        &super::Binder::new(&Value::Null),
+    )
+}
+
+#[test]
+fn points_in_two_sketches_of_one_plane_become_a_hole_for_each_sketch() {
+    let (row, dependencies) =
+        over_two_sketches(&two_sketch_hole(|_| {}), [8.0, 2.0], 10.0).unwrap();
+    assert_eq!(row["kind"], "hole");
+    // The step reads both sketches.
+    assert_eq!(dependencies, [feature_id(2), feature_id(3)]);
+    let [other] = row["value"]["additional_holes"]
+        .as_array()
+        .unwrap()
+        .as_slice()
+    else {
+        panic!("one more hole for the second sketch");
+    };
+    assert_eq!(other["kind"], "hole");
+    for (value, sketch, entity) in [(&row["value"], 2, 21), (&other["value"], 3, 31)] {
+        assert_eq!(
+            value["profile"],
+            json!({"kind": "sketch_entities", "value": {"sketch": sketch_id(sketch),
+                "entities": [format!("test:design:sketch-entity#{entity}")]}})
+        );
+        assert_eq!(value["direction"], xyz([0.0, 0.0, -1.0]));
+        assert_eq!(value["shape"]["diameter"], 2.0);
+        assert_eq!(value["extent"], json!({"kind": "blind", "length": 6.0}));
+        assert!(value.get("face").is_none());
+    }
+    assert_eq!(other["value"]["shape"], row["value"]["shape"]);
+}
+
+#[test]
+fn points_in_several_sketches_stop_without_proof_of_each_hole() {
+    let refused = |change: &dyn Fn(&mut Value), at: [f64; 2], up: f64, reason: &str| {
+        let why = over_two_sketches(&two_sketch_hole(change), at, up).unwrap_err();
+        assert!(why.contains(reason), "{why}");
+    };
+    let apart = [8.0, 2.0];
+    refused(&|_| {}, apart, 12.0, "not in one plane");
+    // Closer than the head is wide, though the bores leave a wall.
+    refused(&|_| {}, [5.0, 7.5], 10.0, "touch each other");
+    refused(
+        &|hole| {
+            hole.as_object_mut().unwrap().remove("direction");
+        },
+        apart,
+        10.0,
+        "direction is not stated",
+    );
+    refused(
+        &|hole| hole["extent"] = json!({"kind": "to_first"}),
+        apart,
+        10.0,
+        "stated depth or a hole through all",
+    );
+    refused(
+        &|hole| {
+            hole["start"]["picks"]["value"][0]["target"]["value"]["entity"] = json!("xz_plane");
+        },
+        apart,
+        10.0,
+        "somewhere other than on their plane",
+    );
+    // A whole sketch beside a point of another keeps the earlier reason.
+    refused(
+        &|hole| {
+            hole["positions"]["value"]["points"]["picks"]["value"][0] =
+                json!({"target": {"kind": "sketch", "value": sketch_id(2)}});
+        },
+        apart,
+        10.0,
+        "its points lie in several sketches",
+    );
 }

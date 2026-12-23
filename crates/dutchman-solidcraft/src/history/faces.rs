@@ -25,6 +25,18 @@ pub(super) fn pick(
     normal: V3,
     slanted: bool,
 ) -> Result<(V3, bool), String> {
+    planar_pick(ctx, feature, selection, normal, slanted).map(|(point, tilted, _)| (point, tilted))
+}
+
+/// [`pick`], with the unit normal of the picked face in model space. The normal is `None` when
+/// the body's placement does not give one.
+fn planar_pick(
+    ctx: &Context,
+    feature: &Value,
+    selection: Option<&Value>,
+    normal: V3,
+    slanted: bool,
+) -> Result<(V3, bool, Option<V3>), String> {
     let selection = selection.ok_or("its face selection is missing")?;
     if selection.get("kind").and_then(Value::as_str) == Some("historical") {
         let (point, face_normal) = super::face_profile::planar_face(
@@ -33,7 +45,7 @@ pub(super) fn pick(
             ctx,
         )?;
         let tilted = flat_face(face_normal, normal, slanted)?;
-        return Ok((point, tilted));
+        return Ok((point, tilted, super::sketch::unit(face_normal)));
     }
     let ids = match selection.get("kind").and_then(Value::as_str) {
         Some("faces") => selection.get("value"),
@@ -147,17 +159,14 @@ pub(super) fn pick(
             }
             .to_owned());
         }
-        let tilted = flat_face(
-            placed_normal(body, face_normal)
-                .ok_or("its selected face has no resolved placed normal")?,
-            normal,
-            slanted,
-        )?;
+        let placed_face = placed_normal(body, face_normal)
+            .ok_or("its selected face has no resolved placed normal")?;
+        let tilted = flat_face(placed_face, normal, slanted)?;
         return surface
             .get("geometry")
             .and_then(|geometry| uv::point(ctx, face, geometry))
             .and_then(|point| placed(body, point))
-            .map(|point| (point, tilted))
+            .map(|point| (point, tilted, Some(placed_face)))
             .ok_or_else(|| {
                 if curved {
                     "its circular face boundary has no resolved planar interior point"
@@ -169,22 +178,31 @@ pub(super) fn pick(
     }
     let tilted = flat_face(face_normal, normal, slanted)?;
     point_on(ctx, face)
-        .map(|point| (point, tilted))
+        .map(|point| (point, tilted, placed_normal(body, face_normal)))
         .ok_or_else(|| "its face has no resolved planar interior point".to_owned())
+}
+
+/// The surface an extrude ends at.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum EndSurface {
+    /// A flat face, with its unit normal in model space where the source gives one.
+    Flat(Option<V3>),
+    Curved,
 }
 
 /// To Object can terminate on analytic curved surfaces in SolidCraft 0.52.
 /// Unlike a start, an end needs no single flat start height. Never substitute
-/// the vertex-only appearance fallback for an unresolved curved trim.
+/// the vertex-only appearance fallback for an unresolved curved trim. The returned surface
+/// says what an offset from the face can be measured against.
 pub(super) fn end_pick(
     ctx: &Context,
     feature: &Value,
     selection: Option<&Value>,
     normal: V3,
     slanted: bool,
-) -> Result<V3, String> {
-    let why = match pick(ctx, feature, selection, normal, slanted) {
-        Ok((point, _)) => return Ok(point),
+) -> Result<(V3, EndSurface), String> {
+    let why = match planar_pick(ctx, feature, selection, normal, slanted) {
+        Ok((point, _, face)) => return Ok((point, EndSurface::Flat(face))),
         Err(why) => why,
     };
     let selection = selection.ok_or_else(|| why.clone())?;
@@ -240,6 +258,7 @@ pub(super) fn end_pick(
     }
     uv::point(ctx, face, geometry)
         .and_then(|point| placed(body, point))
+        .map(|point| (point, EndSurface::Curved))
         .ok_or_else(|| "its curved terminating face has no resolved interior trim point".to_owned())
 }
 
@@ -291,7 +310,8 @@ pub(super) fn historical_surface<'a>(
         .as_str()
 }
 
-fn historical_carrier<'a>(
+/// The row that states the surface of the one face a historical selection `value` names.
+pub(super) fn historical_carrier<'a>(
     ctx: &'a Context,
     feature: &Value,
     value: Option<&Value>,
@@ -617,10 +637,14 @@ pub(super) fn circular_start_candidates(feature: &Value, ctx: &Context) -> Optio
     Some(candidates)
 }
 
+/// How close to the sketch normal (as a cosine) a face's normal must be for the face to count as
+/// parallel to the sketch.
+pub(super) const PARALLEL_FACE: f64 = 1.0 - 1e-9;
+
 /// Whether a flat face is at a slant to the sketch, refusing what the target cannot reach.
 fn flat_face(face_normal: V3, normal: V3, slanted: bool) -> Result<bool, String> {
     let along = dot(face_normal, normal).abs();
-    if along >= 1.0 - 1e-9 {
+    if along >= PARALLEL_FACE {
         return Ok(false);
     }
     if !slanted {

@@ -2,9 +2,12 @@
 //!
 //! The source draws no profile: its section is a circle centered on the path and square to
 //! it. SolidCraft's sweep takes a sketch profile, so one circle of the stated diameter is
-//! drawn on the plane through a free end of the path. An open path has two free ends; a round
-//! section swept from either fills the same tube, so the choice between them states nothing
-//! the source leaves open. A closed path has no such end, and is refused.
+//! drawn on the plane through a free end of the path. An open path has two free ends; in a
+//! plain sweep, or one with a twist, a round section swept from either fills the same tube, so
+//! the choice between them states nothing the source leaves open. The twist changes nothing
+//! either, and is not written. With a fixed direction, an end scale or a guide rail the shape
+//! depends on the end it starts at, so the sweep mapping refuses those. A closed path has no
+//! free end, and is refused.
 
 use serde_json::{json, Value};
 

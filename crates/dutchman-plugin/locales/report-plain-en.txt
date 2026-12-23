@@ -7,6 +7,7 @@ Which part of a sketch a feature uses could not be matched with the source, so t
 Dutchman worked out which part of a sketch a feature uses and the result matched the source; check it if the shape looks wrong.
 Dutchman worked out which part of a sketch a feature uses by trying the candidates in SolidCraft; check it if the shape looks wrong.
 Dutchman worked out which edge a flange is on, and its bend position or width where those weren't read, and the result matched the source; check it if the shape looks wrong.
+Dutchman worked out which faces a flange's height is measured from, because the file doesn't state it, and the result matched the source; check it if the shape looks wrong.
 Dutchman read on which side of its sketch a flat sheet lies from the faces of the saved body, because the file doesn't state it; check it if the shape looks wrong.
 A modeled thread was kept in the shape but is not an editable thread feature yet.
 Dutchman confirmed which bodies a feature acts on; there is nothing to do.

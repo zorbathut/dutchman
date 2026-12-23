@@ -995,6 +995,9 @@ pub(crate) struct PreparedHistory {
     pub(crate) report: Report,
     pub(crate) checked: Option<verify::Outcome>,
     partial_check: Option<Check>,
+    /// The part the history is of, when it is not the part as sliced: the one with the steps
+    /// other components hold that change only its bodies.
+    visited: Option<Box<Model>>,
 }
 
 /// The decode losses the source reported for `part`'s own design. cadmpeg prefixes a loss from
@@ -1008,7 +1011,115 @@ fn own_losses(name: &str, losses: &[dutchman_core::Loss]) -> Vec<dutchman_core::
         .collect()
 }
 
+/// `part`'s history: with the steps other components hold that change only its bodies when the
+/// replay with them matches the stored bodies, and without them otherwise.
 pub(crate) fn prepare_history(
+    writer: &SolidCraftWriter,
+    design: &DesignStates<'_>,
+    part: &Model,
+    step: &str,
+    source_losses: &[dutchman_core::Loss],
+    progress: Option<&dutchman_core::Progress<'_>>,
+) -> Result<PreparedHistory, Error> {
+    let prepare =
+        |part: &Model| prepare_sliced_history(writer, design, part, step, source_losses, progress);
+    let Some(ir) = part
+        .configuration_geometry
+        .get(dutchman_core::WITH_VISITING_STEPS)
+    else {
+        return prepare(part);
+    };
+    let mut visited = part.clone();
+    visited.ir = part.ir.beside(ir.as_ref().clone());
+    visited
+        .configuration_geometry
+        .remove(dutchman_core::WITH_VISITING_STEPS);
+    // The part's own history may hold such a step as a refused one, which is not the step.
+    let stated = |feature: &cadmpeg_ir::design::feature::Feature| {
+        serde_json::to_value(&feature.definition).ok()
+    };
+    let held: BTreeMap<&str, Option<Value>> = part
+        .ir
+        .design
+        .features
+        .iter()
+        .map(|feature| (feature.id.as_str(), stated(feature)))
+        .collect();
+    let added: Vec<String> = visited
+        .ir
+        .design
+        .features
+        .iter()
+        .filter(|feature| held.get(feature.id.as_str()) != Some(&stated(feature)))
+        .map(|feature| feature.id.as_str().to_owned())
+        .collect();
+    let mut with = prepare(&visited)?;
+    let rebuilt = rebuilds(&with.mapping.features, &added);
+    if rebuilt && verified_whole(&with) {
+        with.visited = Some(Box::new(visited));
+        return Ok(with);
+    }
+    let mut without = prepare(part)?;
+    if rebuilt && !verified_whole(&without) && keeps_more(&with, &without) {
+        with.visited = Some(Box::new(visited));
+        return Ok(with);
+    }
+    without.report.push_coded(
+        Severity::Degraded,
+        HISTORY,
+        "history/visiting-step-unmatched",
+        "steps of other components that change this part are left out: its history with them \
+         could not be shown to match the original bodies",
+    );
+    Ok(without)
+}
+
+/// Whether the history is complete and its replay matches the original.
+fn verified_whole(prepared: &PreparedHistory) -> bool {
+    matches!(prepared.checked, Some(verify::Outcome::Matches))
+        && prepared
+            .mapping
+            .result
+            .as_ref()
+            .is_ok_and(|history| history.stop.is_none())
+}
+
+/// Whether each of the `added` rows was rebuilt and, but for a sketch, compared.
+fn rebuilds(rows: &[FeatureOutcome], added: &[String]) -> bool {
+    !added.is_empty()
+        && added.iter().all(|id| {
+            rows.iter()
+                .find(|row| row.source_id.as_ref() == Some(id))
+                .is_some_and(|row| {
+                    row.status == FeatureStatus::Mapped && !row.body_unchecked
+                        || row.kind == "sketch" && row.status != FeatureStatus::Blocked
+                })
+        })
+}
+
+/// Whether the partial history `with` was compared and keeps every step `without` keeps.
+fn keeps_more(with: &PreparedHistory, without: &PreparedHistory) -> bool {
+    if !matches!(with.partial_check, Some(Check::Partial(_))) || with.mapping.result.is_err() {
+        return false;
+    }
+    if without.mapping.result.is_err() {
+        return true;
+    }
+    without
+        .mapping
+        .features
+        .iter()
+        .filter(|row| matches!(row.status, FeatureStatus::Mapped | FeatureStatus::Frozen))
+        .all(|row| {
+            with.mapping.features.iter().any(|other| {
+                other.source_id == row.source_id
+                    && (other.status == row.status || other.status == FeatureStatus::Mapped)
+                    && (!other.body_unchecked || row.body_unchecked)
+            })
+        })
+}
+
+fn prepare_sliced_history(
     writer: &SolidCraftWriter,
     design: &DesignStates<'_>,
     part: &Model,
@@ -1068,6 +1179,7 @@ pub(crate) fn prepare_history(
         report: part_report,
         checked,
         partial_check,
+        visited: None,
     })
 }
 
@@ -1903,6 +2015,7 @@ impl Builder<'_> {
             report: mut part_report,
             checked,
             partial_check,
+            visited,
         } = match prepared {
             Some(prepared) => prepared,
             None => prepare_history(
@@ -1914,6 +2027,14 @@ impl Builder<'_> {
                 self.progress,
             )?,
         };
+        let part = visited.as_deref().unwrap_or(part);
+        if visited.is_some() && self.writer.sketches {
+            for sketch in &part.ir.design.sketches {
+                self.slice_sketches
+                    .entry(sketch.id.to_string())
+                    .or_insert(component);
+            }
+        }
         let outcome_start = self.outcomes.len();
         self.outcomes
             .extend(mapping.features.iter().cloned().map(|mut feature| {

@@ -290,6 +290,7 @@ pub const LOSS_CODES: &[&str] = &[
     "onshape/member.not-supported",
     "onshape/privacy",
     "onshape/sketch.constraint-not-supported",
+    "onshape/sketch.solution-unread",
     "step/attribute.source-record-not-written",
     "step/decode.opaque-record-preserved",
     "step/export.no-exportable-solids",

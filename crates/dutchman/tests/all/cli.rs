@@ -4141,6 +4141,7 @@ fn without_target_line(stdout: &str) -> Vec<&str> {
         .filter(|line| {
             !(line.starts_with("Found SolidCraft ")
                 && line.contains("newer than the supported range "))
+                && !line.starts_with("This file needs SolidCraft ")
         })
         .collect()
 }
@@ -4154,6 +4155,46 @@ fn target_line_filter_drops_the_whole_newer_version_notice() {
     let newer = format!("{major}.{}.0", minor + 1);
     let stdout = format!("Target SolidCraft 0.69\nFound SolidCraft {newer}, newer than the supported range {range}. Designs are written for 0.69 and open fine in {newer}. If a check fails, install a newer Dutchman. You can also choose a solidcraft-cli in that range.\nConverted design\n");
     assert_eq!(without_target_line(&stdout), vec!["Converted design"]);
+}
+
+#[test]
+fn a_conversion_without_solidcraft_says_once_which_release_the_file_needs() {
+    let _integration_test = crate::parallel_test();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        fixture("generated_unit_cube.f3d"),
+        dir.path().join("part.f3d"),
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_dutchman"))
+            .current_dir(dir.path())
+            .args(["convert", "part.f3d", "--replace", "--no-verify"])
+            .args(args)
+            .env("PATH", "")
+            .env("DUTCHMAN_SOLIDCRAFT_SEARCH", "none")
+            .env_remove("SOLIDCRAFT_CLI")
+            .test_output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let needs = |stdout: &str| {
+        stdout
+            .matches("This file needs SolidCraft 0.69 or newer")
+            .count()
+    };
+    let json: serde_json::Value = serde_json::from_str(&run(&["--json"])).unwrap();
+    assert_eq!(json["solidcraft"]["target_reason"], "no_cli");
+    assert_eq!(json["solidcraft"]["target"], "0.69");
+    let none = run(&[]);
+    assert_eq!(needs(&none), 1, "{none}");
+    let picked = run(&["--solidcraft-version", "0.60.0"]);
+    assert!(!picked.contains("This file needs"), "{picked}");
 }
 
 #[test]

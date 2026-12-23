@@ -117,7 +117,10 @@ impl Copies<'_> {
                 // repeated at every nesting level. Copy only this model's own data.
                 let unchanged = !mirrored
                     && part.assembly.is_none()
-                    && part.configuration_geometry.is_empty()
+                    && part
+                        .configuration_geometry
+                        .keys()
+                        .all(|key| key == dutchman_core::WITH_VISITING_STEPS)
                     && self.shared.insert(std::ptr::from_ref(part) as usize);
                 let copy = if unchanged {
                     None
@@ -129,7 +132,16 @@ impl Copies<'_> {
                         source_file: part.source_file.clone(),
                         assembly: None,
                         source_step: part.source_step.clone(),
-                        configuration_geometry: Default::default(),
+                        // A mirrored definition keeps no history, so none with other
+                        // components' steps either.
+                        configuration_geometry: part
+                            .configuration_geometry
+                            .iter()
+                            .filter(|(key, _)| {
+                                !mirrored && key.as_str() == dutchman_core::WITH_VISITING_STEPS
+                            })
+                            .map(|(key, ir)| (key.clone(), ir.clone()))
+                            .collect(),
                         preview: None,
                         linked_copies: Default::default(),
                         merge_bodies: part.merge_bodies,

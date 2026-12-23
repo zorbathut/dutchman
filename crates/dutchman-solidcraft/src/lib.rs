@@ -59,7 +59,7 @@ pub use verdicts::{FeatureVerdict, PartVerdicts, Verdict};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use dutchman_core::design_history::states::measures::DesignStates;
+use dutchman_core::design_history::states::measures::{DesignStates, StoredStep};
 use dutchman_core::{
     Check, Error, FeatureOutcome, FeatureStatus, Mode, Model, Outcome, Report, Severity,
     SourceShape, Stage, Writer,
@@ -79,6 +79,17 @@ pub use verify::{hide_console, watch_check_memory};
 
 use document::Live;
 pub use replay::replay_script;
+
+/// Why a part was not opened by itself. Low memory is said as such, also when the time of all
+/// parts, `budget`, ran out too. The whole limit is named, not each part's own moment, so parts
+/// with one reason are named together.
+fn part_left_closed(low_memory: bool, budget: Duration, no_memory: &str) -> String {
+    if low_memory {
+        no_memory.to_owned()
+    } else {
+        evaluator::ran_out(budget)
+    }
+}
 
 /// Debug-only fixture hook; release builds never read this variable.
 #[cfg(all(debug_assertions, not(target_family = "wasm")))]
@@ -808,9 +819,8 @@ impl SolidCraftWriter {
         if matches!(live, Live::Partial | Live::PartialHidden | Live::Unverified) {
             // Linked-root originals need explicit names even without appearance overrides.
             let namespace_original = live == Live::Partial
-                && history.stop.as_deref().is_some_and(|reason| {
-                    reason.contains("cross-root") || reason.contains("multiple modeling timelines")
-                })
+                && history.stop.is_some()
+                && history.other_timelines
                 && model
                     .ir
                     .design
@@ -856,6 +866,7 @@ impl SolidCraftWriter {
                     |_, _| history::infer::Fit::Unknown,
                     |_, _, _, _| Ok(history::infer::Fit::Unknown),
                     |_, _, _| Ok(history::infer::Fit::Unknown),
+                    |_, _| Err(why.clone()),
                 );
             }
         }
@@ -1130,6 +1141,31 @@ impl SolidCraftWriter {
                 )
             },
             |history, id, source| self.after_feature_fit(model, history, id, source, progress),
+            |history, id| {
+                if let Some(why) = self.memory_refusal() {
+                    return Err(why);
+                }
+                let cli = self
+                    .selected_evaluator(&self.replay)
+                    .map_err(|why| why.to_string())?;
+                let script = history
+                    .features
+                    .iter()
+                    .find(|feature| feature.get("id").and_then(Value::as_u64) == Some(id))
+                    .and_then(history::naming_script)
+                    .ok_or("the mapped emboss is missing")?;
+                let prefix = through_last(history, &[id]);
+                let history = prefix.as_ref().unwrap_or(history);
+                let design = self
+                    .history_design(model, history, step, Live::History, false)
+                    .map_err(|why| why.to_string())?;
+                let counted = evaluator::Counted {
+                    evaluator: cli.as_ref(),
+                    work: &work,
+                };
+                let results = counted.run(&design, &script, remaining, "emboss face")?;
+                history::picked_name(&results)
+            },
         );
         if let Ok(history) = &mapping.result {
             keep_listed_references(&history.features, &mut mapping.references, &listed);
@@ -1305,6 +1341,8 @@ impl SolidCraftWriter {
         progress: Option<&dutchman_core::Progress<'_>>,
         report: &mut Report,
     ) {
+        // How long the first replay took, and those that try names together.
+        let (mut first, mut trials) = (None, Duration::ZERO);
         let kept = history::settle(history, self.timeout, |trial, timeout| {
             let started = dutchman_core::time::Instant::now();
             let replay = || {
@@ -1326,15 +1364,32 @@ impl SolidCraftWriter {
                 verify::replay(cli.as_ref(), timeout, &design).1
             };
             let bodies = replay();
-            (bodies, started.elapsed())
+            let took = started.elapsed();
+            if first.is_none() {
+                first = Some(took);
+            } else {
+                trials = trials.saturating_add(took);
+            }
+            (bodies, took)
         });
         if kept > 0 {
+            let late = first
+                .filter(|first| !first.is_zero())
+                .is_some_and(|first| trials >= history::names_time(first, self.timeout));
+            let why = if late {
+                format!(
+                    "; {}",
+                    evaluator::ran_out(first.unwrap_or_default() + trials)
+                )
+            } else {
+                String::new()
+            };
             report.push(
                 Severity::Info,
                 HISTORY,
                 format!(
                     "{kept} feature value(s) kept as numbers: not confirmed to rebuild the same \
-                     with the parameter's name"
+                     with the parameter's name{why}"
                 ),
             );
         }
@@ -2335,7 +2390,7 @@ impl SolidCraftWriter {
             work: &work,
         };
         let steps = history::stored_states::steps(history);
-        let (agreements, holes) = self.compared_states(model, history, step, &cli, &steps);
+        let (agreements, holes, replays) = self.compared_states(model, history, step, &cli, &steps);
         walk.confirmed = steps
             .iter()
             .zip(&agreements)
@@ -2373,7 +2428,16 @@ impl SolidCraftWriter {
                 _ => None,
             })
             .collect();
-        let Some(cut) = verify::states::cut(&agreements, short, import) else {
+        let cut = verify::states::cut(&agreements, short, import);
+        // The states on both sides of a step prove more than the one after it: which step went
+        // wrong. An earlier difference still comes first.
+        let idle = idle_boolean(history, &steps, &replays)
+            .filter(|(at, _)| cut.is_none_or(|cut| *at <= cut.differs));
+        if let Some((at, reason)) = idle {
+            walk.stop = steps.get(at).map(|(_, row)| (*row, reason));
+            return walk;
+        }
+        let Some(cut) = cut else {
             return walk;
         };
         let (Some((first, row)), Some((id, _)), Some(Agreement::Differs(why))) = (
@@ -2399,7 +2463,8 @@ impl SolidCraftWriter {
 
     /// How the replay after each of `steps` compares with the state the source stores there: many
     /// to a launch where SolidCraft rolls its timeline between measurements. Where each step
-    /// takes a launch, at most [`STATE_LAUNCHES`] of them are compared ([`search`]).
+    /// takes a launch, at most [`STATE_LAUNCHES`] of them are compared ([`search`]). Also the
+    /// replay's bodies after each step that was measured.
     ///
     /// [`search`]: verify::states::search
     fn compared_states(
@@ -2412,6 +2477,7 @@ impl SolidCraftWriter {
     ) -> (
         Vec<verify::states::Agreement>,
         std::collections::BTreeSet<usize>,
+        Vec<Option<Replay>>,
     ) {
         use verify::states::Agreement;
         let design = |last: u64| {
@@ -2428,6 +2494,7 @@ impl SolidCraftWriter {
         let mut agreements = vec![Agreement::Unknown; steps.len()];
         // The positions whose stored state also proves that no hole was filled.
         let mut holes = std::collections::BTreeSet::new();
+        let mut replays: Vec<Option<Replay>> = vec![None; steps.len()];
         // Each step with a stored state: its position, its feature's id and the state.
         let stated: Vec<_> = steps
             .iter()
@@ -2437,7 +2504,7 @@ impl SolidCraftWriter {
         let mut alone = Vec::new();
         for chunk in stated.chunks(verify::checkpoints::LIMIT) {
             if self.memory_refusal().is_some() {
-                return (agreements, holes);
+                return (agreements, holes, replays);
             }
             let ids: Vec<u64> = chunk.iter().map(|(_, id, _)| *id).collect();
             let batch = ids
@@ -2455,11 +2522,25 @@ impl SolidCraftWriter {
                     if verify::states::proves_holes(stored, bodies) {
                         holes.insert(*at);
                     }
+                    if let Some(entry) = replays.get_mut(*at) {
+                        *entry = Some(bodies.clone());
+                    }
                 }
             }
         }
         // One launch that runs out of time says how slow the design is: the rest would too.
         let expired = std::cell::Cell::new(false);
+        let measure = |id: u64, stored: &StoredStep| {
+            if expired.get() || self.memory_refusal().is_some() {
+                return None;
+            }
+            let design = design(id)?;
+            let started = dutchman_core::time::Instant::now();
+            let bodies = verify::states::replay(cli, self.timeout, &design);
+            expired.set(bodies.is_none() && started.elapsed() >= self.timeout);
+            let bodies = bodies?;
+            Some((verify::states::compare(stored, &bodies), bodies))
+        };
         let launched = verify::states::search(
             alone.len(),
             STATE_LAUNCHES,
@@ -2471,23 +2552,19 @@ impl SolidCraftWriter {
                 let Some((at, id, stored)) = alone.get(index) else {
                     return Agreement::Unknown;
                 };
-                if expired.get() || self.memory_refusal().is_some() {
-                    return Agreement::Unknown;
-                }
-                let Some(design) = design(*id) else {
+                let Some((agreement, bodies)) = measure(*id, stored) else {
                     return Agreement::Unknown;
                 };
-                let started = dutchman_core::time::Instant::now();
-                let bodies = verify::states::replay(cli, self.timeout, &design);
-                expired.set(bodies.is_none() && started.elapsed() >= self.timeout);
-                bodies.map_or(Agreement::Unknown, |bodies| {
-                    if verify::states::proves_holes(stored, &bodies) {
-                        holes.insert(*at);
-                    }
-                    verify::states::compare(stored, &bodies)
-                })
+                if verify::states::proves_holes(stored, &bodies) {
+                    holes.insert(*at);
+                }
+                if let Some(entry) = replays.get_mut(*at) {
+                    *entry = Some(bodies);
+                }
+                agreement
             },
         );
+        let mut left = STATE_LAUNCHES.saturating_sub(launched.len());
         for (index, agreement) in launched {
             let entry = alone
                 .get(index)
@@ -2496,7 +2573,41 @@ impl SolidCraftWriter {
                 *entry = agreement;
             }
         }
-        (agreements, holes)
+        // The search skips steps. A Boolean before the first difference that changes the source
+        // may be where it began, which only the replays on both sides of it can tell.
+        let differs = agreements
+            .iter()
+            .position(|agreement| matches!(agreement, Agreement::Differs(_)));
+        for at in (1..=differs.unwrap_or(0)).rev() {
+            if boolean_change(history, steps, at).is_none() {
+                continue;
+            }
+            for side in [at.saturating_sub(1), at] {
+                let missing = replays.get(side).is_some_and(Option::is_none);
+                let Some((_, id, stored)) =
+                    alone.iter().find(|(step, ..)| missing && *step == side)
+                else {
+                    continue;
+                };
+                if left == 0 {
+                    return (agreements, holes, replays);
+                }
+                left = left.saturating_sub(1);
+                let Some((agreement, bodies)) = measure(*id, stored) else {
+                    continue;
+                };
+                if verify::states::proves_holes(stored, &bodies) {
+                    holes.insert(side);
+                }
+                if let (Some(compared), Some(replay)) =
+                    (agreements.get_mut(side), replays.get_mut(side))
+                {
+                    *compared = agreement;
+                    *replay = Some(bodies);
+                }
+            }
+        }
+        (agreements, holes, replays)
     }
 
     /// Walk source checkpoints in order; never keep an edit across a missing or
@@ -4025,6 +4136,55 @@ fn through_last(history: &history::History, after: &[u64]) -> Option<history::Hi
 /// The most launches of SolidCraft that check one step each, where it can't check many in one.
 const STATE_LAUNCHES: usize = 16;
 
+/// The bodies of a replay rolled to one step.
+type Replay = Vec<verify::states::Replayed>;
+
+/// The first of `steps` that joins, cuts or intersects, changes nothing in the replay and changes
+/// a body in the source, and why the history has to stop there: it was given the wrong body, or
+/// lies in the wrong place. A step that changes nothing in the source either is right as it is.
+fn idle_boolean(
+    history: &history::History,
+    steps: &[(u64, usize)],
+    replays: &[Option<Replay>],
+) -> Option<(usize, String)> {
+    steps.iter().enumerate().find_map(|(at, (id, _))| {
+        let (what, before, after) = boolean_change(history, steps, at)?;
+        let replayed = |at: usize| replays.get(at)?.as_deref();
+        let (old, new) = verify::states::idle(
+            verify::states::Side {
+                stored: before,
+                replayed: replayed(at.checked_sub(1)?)?,
+            },
+            verify::states::Side {
+                stored: after,
+                replayed: replayed(at)?,
+            },
+        )?;
+        let reason = format!(
+            "{}: this {what} changes nothing in the rebuilt design, but in the source it changes \
+             a body's volume from {old:.6} mm³ to {new:.6} mm³",
+            step_name(history, *id)
+        );
+        Some((at, reason))
+    })
+}
+
+/// What kind of Boolean step `at` of `steps` is and the states the source stores before and
+/// after it, when it is one and changes a body there for certain.
+fn boolean_change<'a>(
+    history: &'a history::History,
+    steps: &[(u64, usize)],
+    at: usize,
+) -> Option<(&'static str, &'a StoredStep, &'a StoredStep)> {
+    let (_, row) = steps.get(at)?;
+    let (_, earlier) = steps.get(at.checked_sub(1)?)?;
+    let what = history.boolean_of(*row)?;
+    let before = history.stored_states.get(earlier)?;
+    let after = history.stored_states.get(row)?;
+    verify::states::changed(before, after).next()?;
+    Some((what, before, after))
+}
+
 /// What comparing a history with the source's stored states found.
 #[derive(Clone, Debug, Default)]
 struct StateWalk {
@@ -4615,10 +4775,19 @@ impl SolidCraftWriter {
         match opened {
             Some(opened) => shape::compare(model, opened, report),
             None if !matches!(self.verification, Verification::Off) => {
-                shape::skipped(model, report, "SolidCraft did not open the result");
+                let why = self.unopened("SolidCraft did not open the result");
+                shape::skipped(model, report, &why);
             }
             None => {}
         }
+    }
+
+    /// Why SolidCraft gave no answer about a design: a time limit that ran out, or `otherwise`.
+    fn unopened(&self, otherwise: &str) -> String {
+        self.construction_failure
+            .get()
+            .filter(|why| evaluator::out_of_time(why))
+            .map_or_else(|| otherwise.to_owned(), Clone::clone)
     }
 
     /// Judges the parts of an assembly one by one: all of them when the opened design leaves
@@ -4646,7 +4815,10 @@ impl SolidCraftWriter {
             for (part, source) in parts.iter().zip(&sources) {
                 missing::unchecked(part, report);
                 if compares && source.is_ok() {
-                    uncompared.add(&part.name, "SolidCraft did not open the result");
+                    uncompared.add(
+                        &part.name,
+                        self.unopened("SolidCraft did not open the result"),
+                    );
                 }
             }
             uncompared.report(report);
@@ -4683,7 +4855,7 @@ impl SolidCraftWriter {
         let mut surfaces_not_compared = None;
         let short = missing::surface_shortage(&parts, &totals, opened).unwrap_or_else(|why| {
             // Parts in doubt are each compared by themselves.
-            surfaces_not_compared = Some(why).filter(|_| !doubt);
+            surfaces_not_compared = (!doubt).then(|| why.to_owned());
             None
         });
         let surfaces = short
@@ -4731,19 +4903,21 @@ impl SolidCraftWriter {
                 continue;
             }
             let remaining = budget.saturating_sub(started.elapsed());
-            if remaining.is_zero() || self.memory_refusal().is_some() {
+            let low_memory = self.memory_refusal().is_some();
+            if remaining.is_zero() || low_memory {
+                let why = |no_memory: &str| part_left_closed(low_memory, budget, no_memory);
                 if judge {
                     missing::unchecked(part, report);
                     if surface {
-                        surfaces_not_compared.get_or_insert(
-                            "there was no time or memory left to open their parts by themselves",
-                        );
+                        surfaces_not_compared.get_or_insert_with(|| {
+                            why("there was no memory left to open their parts by themselves")
+                        });
                     }
                 }
                 if compare.is_some() {
                     uncompared.add(
                         &part.name,
-                        "there was no time or memory left to open it by itself",
+                        why("there was no memory left to open it by itself"),
                     );
                 }
                 continue;
@@ -4781,13 +4955,18 @@ impl SolidCraftWriter {
                             if judge {
                                 missing::unchecked(part, report);
                                 if surface {
-                                    surfaces_not_compared.get_or_insert(
-                                        "SolidCraft did not open their parts by themselves",
-                                    );
+                                    surfaces_not_compared.get_or_insert_with(|| {
+                                        self.unopened(
+                                            "SolidCraft did not open their parts by themselves",
+                                        )
+                                    });
                                 }
                             }
                             if compare.is_some() {
-                                uncompared.add(&part.name, "SolidCraft did not open it by itself");
+                                uncompared.add(
+                                    &part.name,
+                                    self.unopened("SolidCraft did not open it by itself"),
+                                );
                             }
                         }
                     }
@@ -4820,7 +4999,7 @@ impl SolidCraftWriter {
         }
         uncompared.report(report);
         match (surfaces_not_compared, short) {
-            (Some(why), _) => missing::surfaces_not_compared(report, why),
+            (Some(why), _) => missing::surfaces_not_compared(report, &why),
             (None, Some(short)) if !explained => missing::only_in_assembly(report, &short),
             _ => {}
         }
@@ -5449,6 +5628,22 @@ impl Writer for SolidCraftWriter {
                     .map_or(error, |why| Error::Encode(why.clone())))
             }
         };
+        if let Some(why) = builder
+            .construction_failure
+            .get()
+            .filter(|why| evaluator::out_of_time(why))
+        {
+            report.push_coded_at(
+                Stage::SolidCraft,
+                Severity::Info,
+                "verification",
+                evaluator::OUT_OF_TIME,
+                format!(
+                    "{why}; the steps after that were not checked, so some may be kept as \
+                     finished shapes"
+                ),
+            );
+        }
         if !self.construction {
             self.verify_written(model, &bytes, report, progress);
         }
@@ -5546,6 +5741,7 @@ fn map_unreplayed(model: &Model, report: &mut Report) -> history::Mapping {
         |_, _| history::infer::Fit::Unknown,
         |_, _, _, _| Ok(history::infer::Fit::Unknown),
         |_, _, _| Ok(history::infer::Fit::Unknown),
+        |_, _| Err("only a SolidCraft design is replayed to name it".to_owned()),
     );
     mapping.withdraw_notes(report);
     for feature in &mut mapping.features {

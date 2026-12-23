@@ -110,6 +110,11 @@ pub const PLAIN_NOTES: &[PlainNote] = &[
         Shown::Yes,
     ),
     coded(
+        "history/flange-datum-inferred",
+        "Dutchman worked out which faces a flange's height is measured from, because the file doesn't state it, and the result matched the source; check it if the shape looks wrong.",
+        Shown::Yes,
+    ),
+    coded(
         "history/sheet-side-from-body",
         "Dutchman read on which side of its sketch a flat sheet lies from the faces of the saved body, because the file doesn't state it; check it if the shape looks wrong.",
         Shown::Yes,

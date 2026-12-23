@@ -1,5 +1,5 @@
 //! Design operands projected for the existing history mapper.
-use super::json::{kind, number, payload, text, vector, xyz};
+use super::json::{kind, payload, text, vector, xyz};
 use super::{boolean_scope, parameters::Binder, sketch::Sketches, Plan};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -82,7 +82,7 @@ pub(super) fn project(
     } else {
         None
     };
-    let mut row = normalize(&normalized, &selections)?;
+    let mut row = normalize(&normalized, &selections, _binder)?;
     boolean_scope::insert(&mut row, scope);
     if let Some(section) = section {
         if let Some(shape) = row.get_mut("shape").and_then(Value::as_object_mut) {
@@ -805,7 +805,11 @@ fn targets(value: &Value) -> Result<Option<Value>, String> {
     Ok(Some(json!({"kind":"bodies","value":bodies})))
 }
 
-fn normalize(op: &Value, selections: &Selections<'_>) -> Result<Value, String> {
+fn normalize(
+    op: &Value,
+    selections: &Selections<'_>,
+    binder: &Binder<'_>,
+) -> Result<Value, String> {
     let section = op
         .get("section")
         .ok_or("its sweep section is not resolved")?;
@@ -854,7 +858,7 @@ fn normalize(op: &Value, selections: &Selections<'_>) -> Result<Value, String> {
         fields.insert("targets".into(), targets);
     }
     if let Some(extent) = op.get("extent") {
-        fields.insert("path_extent".into(), extent_row(extent)?);
+        fields.insert("path_extent".into(), extent_row(extent, binder)?);
     }
     if op
         .get("placement")
@@ -906,23 +910,23 @@ fn normalize(op: &Value, selections: &Selections<'_>) -> Result<Value, String> {
         if kind(twist) != Some("angle") {
             return Err("sweep twist laws are not supported yet".into());
         }
-        fields.insert("twist".into(), json!(number(payload(twist))?));
+        fields.insert("twist".into(), json!(binder.angle(payload(twist))?));
     }
     if let Some(scaling) = controls.get("scaling") {
         match kind(scaling) {
             Some("taper") => {
-                fields.insert("taper".into(), json!(number(payload(scaling))?));
+                fields.insert("taper".into(), json!(binder.angle(payload(scaling))?));
             }
             Some("law") if kind(payload(scaling)) == Some("linear") => {
                 let law = payload(payload(scaling));
-                let start = number(
+                let start = binder.plain(
                     law.get("start")
                         .ok_or("its sweep start scale is not resolved")?,
                 )?;
                 if start != 1.0 {
                     return Err("sweeps with a scaled start section are not supported yet".into());
                 }
-                let end = number(
+                let end = binder.plain(
                     law.get("end")
                         .ok_or("its sweep end scale is not resolved")?,
                 )?;
@@ -942,7 +946,7 @@ fn normalize(op: &Value, selections: &Selections<'_>) -> Result<Value, String> {
         let mut rail = json!({"path":selections.read(guide.get("path").ok_or("its guide rail is missing")?, "guide rail")?});
         if let Some(extent) = guide.get("extent") {
             if let Some(fields) = rail.as_object_mut() {
-                fields.insert("extent".into(), extent_row(extent)?);
+                fields.insert("extent".into(), extent_row(extent, binder)?);
             }
         }
         fields.insert("guide_rail".into(), rail);
@@ -950,14 +954,40 @@ fn normalize(op: &Value, selections: &Selections<'_>) -> Result<Value, String> {
     Ok(row)
 }
 
-fn extent_row(extent: &Value) -> Result<Value, String> {
+fn extent_row(extent: &Value, binder: &Binder<'_>) -> Result<Value, String> {
     let mut row = serde_json::Map::new();
     for (source, target) in [("along", "along_fraction"), ("against", "against_fraction")] {
         if let Some(value) = extent.get(source) {
-            row.insert(target.into(), json!(number(value)?));
+            row.insert(target.into(), json!(binder.plain(value)?));
         }
     }
     Ok(Value::Object(row))
+}
+
+/// What a sweep states by a parameter that no SolidCraft sweep can follow. The row keeps the
+/// parameter's value.
+pub(super) fn fixed_dimensions(operation: &Value) -> Vec<&'static str> {
+    let bound = |at: &str| {
+        operation
+            .pointer(at)
+            .and_then(kind)
+            .is_some_and(|kind| matches!(kind, "parameter" | "negated"))
+    };
+    let any = |places: &[&str]| places.iter().any(|at| bound(at));
+    let mut fixed = Vec::new();
+    if any(&["/value/extent/along", "/value/extent/against"]) {
+        fixed.push("the part of its path that it covers");
+    }
+    if any(&["/value/controls/scaling/value"]) {
+        fixed.push("its taper");
+    }
+    if any(&[
+        "/value/controls/scaling/value/value/start",
+        "/value/controls/scaling/value/value/end",
+    ]) {
+        fixed.push("its scale");
+    }
+    fixed
 }
 
 /// Name every sketch carrier read by the normalized operand and verify its rows.

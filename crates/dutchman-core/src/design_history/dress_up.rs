@@ -484,7 +484,7 @@ fn recorded_face(
 }
 
 /// Preserve selection order; reject instances, partial rules and picks at another state.
-fn selection_ids(
+pub(super) fn selection_ids(
     selection: &Value,
     target_kind: &str,
     topology: &Value,
@@ -766,7 +766,7 @@ pub(super) fn thin_operands(
         .all(|p| p.pointer("/target/kind").and_then(Value::as_str) == Some("sketch_region"))
     {
         for pick in picks {
-            refuse_stated(pick, &["target"], &[])?;
+            refuse_stated(pick, &["target", "native"], &[])?;
         }
         return Ok((operands, None));
     }
@@ -774,7 +774,8 @@ pub(super) fn thin_operands(
     let mut sketch = None;
     let mut seen = BTreeSet::new();
     for pick in picks {
-        refuse_stated(pick, &["target"], &[])?;
+        // The source's record of a curve pick is provenance: the target names the curve.
+        refuse_stated(pick, &["target", "native"], &[])?;
         let target = pick.get("target").ok_or("its profile target is missing")?;
         if kind(target) != Some("sketch_entity") {
             return Err("its thin profile is not a sketch curve selection".into());

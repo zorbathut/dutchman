@@ -3,8 +3,12 @@
 //!
 //! An edge of the shape before is consumed when no edge after it runs through its middle, and
 //! one new face lies along it, with a rail on each of the two faces the edge was between. It is
-//! kept when an edge after still runs through its middle. Anything else is not known, and
-//! proves nothing.
+//! kept when an edge after still runs through its middle. It is gone when neither holds but a
+//! new face lies beside it: that alone does not say it was picked, only a full count does.
+//! Anything else is not known, and proves nothing.
+//!
+//! Bodies that touch can hold an edge each in one place, so an edge is only compared with what
+//! its own body has after the step.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -259,14 +263,33 @@ fn assign(
         return;
     }
     let mut consumed = Vec::new();
+    let mut gone = 0_usize;
     for edge in pool {
         match shapes.judge(edge) {
             Fate::Consumed => consumed.push(*edge),
+            Fate::Gone => gone += 1,
             Fate::Kept => {}
             Fate::Unknown => return,
         }
     }
     let witnessed = |row: &Listed<'_>| row.pick.get("witness").filter(|w| !w.is_null()).cloned();
+    if gone > 0 {
+        // A blend can take a small edge beside its picks with it, so an edge that is gone may
+        // not be a pick. As many picks as candidates, none of them left, are all of them.
+        if candidates > 0
+            && rows.len() == pool.len()
+            && consumed.len().saturating_add(gone) == pool.len()
+            && rows.iter().all(|row| witnessed(row).is_none())
+        {
+            for (row, edge) in rows.iter().zip(pool) {
+                found.insert(
+                    (row.set, row.list.clone(), row.at),
+                    vec![(*edge).to_owned()],
+                );
+            }
+        }
+        return;
+    }
     if consumed.len() == rows.len() {
         let fits = rows.iter().zip(&consumed).all(|(row, edge)| {
             witnessed(row).is_none_or(|witness| {
@@ -300,6 +323,8 @@ fn assign(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Fate {
     Consumed,
+    /// No longer there, with a new face beside it that is not proved to be its own.
+    Gone,
     Kept,
     Unknown,
 }
@@ -447,6 +472,41 @@ impl Run {
     }
 }
 
+/// Whether an edge after the step is an edge before it, or another stretch of its curve that
+/// still holds its middle. For curves other than lines and circles.
+fn still_there(before: &Value, after: &Value) -> bool {
+    const CURVE: &str = "/carrier/curve";
+    if text(before, "curve_kind") != text(after, "curve_kind") {
+        return false;
+    }
+    let near = |a: Point, b: Point| length(sub(a, b)) <= NEAR;
+    let place = |sample: &Value| {
+        Some((
+            point(sample, "start")?,
+            point(sample, "end")?,
+            point(sample, "interior")?,
+        ))
+    };
+    let same = place(before)
+        .zip(place(after))
+        .is_some_and(|((a, b, middle), (c, d, other))| {
+            near(middle, other) && ((near(a, c) && near(b, d)) || (near(a, d) && near(b, c)))
+        });
+    let range = |sample: &Value| {
+        let from = sample.pointer("/carrier/range/0")?.as_f64()?;
+        Some((from, sample.pointer("/carrier/range/1")?.as_f64()?))
+    };
+    same || range(before)
+        .zip(range(after))
+        .is_some_and(|((a, b), (from, to))| {
+            let middle = a * 0.5 + b * 0.5;
+            from < middle
+                && middle < to
+                && before.pointer(CURVE).is_some()
+                && before.pointer(CURVE) == after.pointer(CURVE)
+        })
+}
+
 fn same_surface(a: &Value, b: &Value) -> bool {
     if kind(a) == Some("plane") && kind(b) == Some("plane") {
         if let (Some((o, n)), Some((p, m))) =
@@ -464,6 +524,17 @@ fn surfaces(state: &Value) -> HashMap<&str, &Value> {
         .filter_map(|key| state.get(*key)?.as_array())
         .flatten()
         .filter_map(|row| Some((text(row, "face")?, row.get("surface")?)))
+        .collect()
+}
+
+/// The body each face belongs to.
+fn owners(state: &Value) -> HashMap<&str, &str> {
+    state
+        .get("face_owners")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|row| Some((text(row, "face")?, text(row, "body")?)))
         .collect()
 }
 
@@ -486,8 +557,13 @@ fn faces_of(sample: &Value) -> Vec<&str> {
 struct Shapes<'a> {
     before: HashMap<&'a str, &'a Value>,
     before_surfaces: HashMap<&'a str, &'a Value>,
-    after: Vec<(&'a Value, Run)>,
+    before_owners: HashMap<&'a str, &'a str>,
+    /// Every edge after the step, with its line or circle.
+    after: Vec<(&'a Value, Option<Run>)>,
     after_surfaces: HashMap<&'a str, &'a Value>,
+    after_owners: HashMap<&'a str, &'a str>,
+    /// The faces after the step that have an edge which could not be read.
+    after_unread: Vec<&'a str>,
     /// The edges after the step of each face whose surface the shape before did not have.
     new_faces: BTreeMap<&'a str, Vec<usize>>,
 }
@@ -505,9 +581,17 @@ impl<'a> Shapes<'a> {
             })
             .map(|(face, _)| *face)
             .collect();
-        let after: Vec<(&Value, Run)> = samples(after)?
+        let after_owners = owners(after);
+        let after_unread = after
+            .get("unsampled_faces")
+            .and_then(Value::as_array)
             .into_iter()
-            .filter_map(|sample| Some((sample, Run::of(sample)?)))
+            .flatten()
+            .filter_map(|row| text(row, "face"))
+            .collect();
+        let after: Vec<(&Value, Option<Run>)> = samples(after)?
+            .into_iter()
+            .map(|sample| (sample, Run::of(sample)))
             .collect();
         let mut new_faces: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
         for (at, (sample, _)) in after.iter().enumerate() {
@@ -523,8 +607,11 @@ impl<'a> Shapes<'a> {
                 .filter_map(|sample| Some((text(sample, "edge")?, sample)))
                 .collect(),
             before_surfaces,
+            before_owners: owners(before),
             after,
             after_surfaces,
+            after_owners,
+            after_unread,
             new_faces,
         })
     }
@@ -533,21 +620,40 @@ impl<'a> Shapes<'a> {
         self.before.get(id).copied()
     }
 
+    /// The one body that holds all of `faces`, when the shape after the step has it too.
+    fn body(&self, faces: &[&str]) -> Option<&'a str> {
+        let mut bodies = faces
+            .iter()
+            .map(|face| self.before_owners.get(face).copied());
+        let body = bodies.next()??;
+        (bodies.all(|other| other == Some(body))
+            && self.after_owners.values().any(|held| *held == body))
+        .then_some(body)
+    }
+
     fn judge(&self, id: &str) -> Fate {
         let Some(sample) = self.edge(id) else {
             return Fate::Unknown;
         };
-        let (Some(run), Some(middle)) = (Run::of(sample), point(sample, "interior")) else {
+        let Some(middle) = point(sample, "interior") else {
             return Fate::Unknown;
         };
-        if self
-            .after
-            .iter()
-            .any(|(_, other)| run.same_curve(other) && other.spans(middle))
-        {
+        let run = Run::of(sample);
+        let beside = faces_of(sample);
+        let body = self.body(&beside);
+        // Where the body is not known, every body counts.
+        let own = |face: &str| body.is_none_or(|body| self.after_owners.get(face) == Some(&body));
+        let kept = self.after.iter().any(|(rail, other)| {
+            let there = match (&run, other) {
+                (Some(run), Some(other)) => run.same_curve(other) && other.spans(middle),
+                (None, None) => still_there(sample, rail),
+                _ => false,
+            };
+            there && (body.is_none() || faces_of(rail).into_iter().any(own))
+        });
+        if kept {
             return Fate::Kept;
         }
-        let beside = faces_of(sample);
         let [first, second] = beside.as_slice() else {
             return Fate::Unknown;
         };
@@ -560,32 +666,72 @@ impl<'a> Shapes<'a> {
         if same_surface(first, second) {
             return Fate::Unknown;
         }
-        let along = self
+        let on = |face: &str, surface: &Value| {
+            own(face)
+                && self
+                    .after_surfaces
+                    .get(face)
+                    .is_some_and(|held| same_surface(held, surface))
+        };
+        // The edge itself may be one that could not be read.
+        if self
+            .after_unread
+            .iter()
+            .any(|face| on(face, first) || on(face, second))
+        {
+            return Fate::Unknown;
+        }
+        // For each new face of the body, whether it has a rail on either face of the edge.
+        let rails = self
             .new_faces
             .iter()
-            .filter(|(face, edges)| {
-                [first, second].iter().all(|surface| {
-                    edges.iter().any(|at| {
-                        let Some((rail, other)) = self.after.get(*at) else {
-                            return false;
-                        };
-                        // A rail runs beside a piece of the edge when either reaches the other.
-                        run.beside(other)
-                            && (other.spans(middle)
-                                || point(rail, "interior").is_some_and(|at| run.spans(at)))
-                            && faces_of(rail).iter().any(|next| {
-                                next != *face
-                                    && self
-                                        .after_surfaces
-                                        .get(next)
-                                        .is_some_and(|held| same_surface(held, surface))
-                            })
-                    })
+            .filter(|(face, _)| own(face))
+            .map(|(face, edges)| {
+                [first, second].map(|surface| {
+                    edges
+                        .iter()
+                        .filter_map(|at| self.after.get(*at))
+                        .any(|(rail, other)| {
+                            // A rail runs beside a piece of the edge when either reaches the other.
+                            // Beside another curve only the faces can be compared.
+                            let along = match (&run, other) {
+                                (Some(run), Some(other)) => {
+                                    run.beside(other)
+                                        && (other.spans(middle)
+                                            || point(rail, "interior")
+                                                .is_some_and(|at| run.spans(at)))
+                                }
+                                (Some(_), None) => false,
+                                (None, _) => true,
+                            };
+                            along
+                                && faces_of(rail)
+                                    .into_iter()
+                                    .any(|next| next != *face && on(next, surface))
+                        })
                 })
-            })
-            .count();
-        if along == 1 {
-            Fate::Consumed
+            });
+        let (mut both, mut either) = (0_usize, false);
+        for [one, other] in rails {
+            both += usize::from(one && other);
+            either |= one || other;
+        }
+        if run.is_some() {
+            return match (both, either) {
+                (1, _) => Fate::Consumed,
+                (_, true) => Fate::Gone,
+                _ => Fate::Unknown,
+            };
+        }
+        // Another edge between the same two faces may be what is left of this one.
+        let between = self.after.iter().any(|(rail, _)| {
+            let faces = faces_of(rail);
+            [first, second]
+                .iter()
+                .all(|surface| faces.iter().any(|face| on(face, surface)))
+        });
+        if both > 0 && !between {
+            Fate::Gone
         } else {
             Fate::Unknown
         }

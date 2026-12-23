@@ -109,15 +109,6 @@ pub(crate) fn project(model: &mut Value) -> Result<(), String> {
     Ok(())
 }
 
-/// The source identity of a later copy's occurrence, as [`Products::fresh_id`] wrote it.
-/// Design paths name the source identity in every copy.
-pub(super) fn source_id(id: &str) -> Option<String> {
-    let (pair, _) = id.rsplit_once("]:")?;
-    serde_json::from_str::<(String, usize)>(&format!("{pair}]"))
-        .ok()
-        .map(|(source, _)| source)
-}
-
 /// The scope of a Fusion native identity's namespace, the part that names the record kind
 /// (`model:component`, `xref:reference`): the namespace of an identity of the root file is
 /// `f3d:<scope>`, of one read from an archive member `f3d:<member key>@<scope>`, and of one
@@ -309,6 +300,30 @@ fn file_containers(model: &mut Value) -> Result<(), String> {
         fields.insert("occurrences".to_owned(), Value::Array(occurrences));
     }
     Ok(())
+}
+
+/// The placed rows that are a source occurrence: that occurrence, or it again in another copy of
+/// the component that holds it (see `Products::fresh_id`).
+pub(super) struct Uses<'a> {
+    original: &'a str,
+    /// What the ids of its other uses start with.
+    again: String,
+}
+
+impl<'a> Uses<'a> {
+    pub(super) fn of(original: &'a str) -> Self {
+        Self {
+            original,
+            again: format!("[{},", json!(original)),
+        }
+    }
+
+    pub(super) fn include(&self, id: &str) -> bool {
+        id == self.original
+            || id.starts_with(&self.again)
+                // A joint alias is such an id with a native key after it.
+                && id.rsplit_once("]:").is_some_and(|(_, key)| !key.contains('#'))
+    }
 }
 
 /// Marks a placed row whose occurrence states no transform, its overrides included.
@@ -583,6 +598,28 @@ mod tests {
             assert!(row.get("file_root_component").is_none());
         }
         assert_eq!(rows[1]["transform"][0][3], 17);
+    }
+
+    #[test]
+    fn an_occurrence_used_again_is_known_by_its_source_id() {
+        for original in ["f3d:model:occurrence#a", "x#q\"]:b", "[\"x\",1]:x"] {
+            let mut tree = Products {
+                definitions: &BTreeMap::new(),
+                rows: &BTreeMap::new(),
+                overrides: BTreeMap::new(),
+                used: BTreeSet::new(),
+                seen: BTreeSet::new(),
+                out: Vec::new(),
+                path: Vec::new(),
+                level: 0,
+            };
+            let (first, second) = (tree.fresh_id(original), tree.fresh_id(original));
+            assert_ne!(first, second);
+            let uses = Uses::of(original);
+            assert!(uses.include(&first) && uses.include(&second));
+            assert!(!uses.include(&format!("{second}#GUID")));
+            assert!(!Uses::of("f3d:model:occurrence#b").include(&second));
+        }
     }
 
     #[test]

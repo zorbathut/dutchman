@@ -168,7 +168,16 @@ fn visit_rule(
     }
     match value {
         Value::Object(fields) => {
-            for child in fields.values_mut() {
+            // A rule over the edges of its seeds is seeded with faces, not with edges.
+            let of_edges = fields.get("rule").is_some_and(|rule| {
+                kind(rule) == Some("of") && kind(payload(rule)) == Some("edge")
+            });
+            for (key, child) in fields.iter_mut() {
+                let expected = if of_edges && key == "seeds" {
+                    Some("face")
+                } else {
+                    expected
+                };
                 visit_rule(child, feature, states, depth + 1, expected, many);
             }
         }

@@ -44,6 +44,15 @@ pub(crate) const STORED_SAMPLED: (f64, f64) = (1.0, 0.02);
 /// by the same SolidCraft, so only rounding separates two measurements of one solid.
 pub(crate) const SAME_SOLID_RELATIVE: f64 = 1e-6;
 
+/// Two measurements of one replay, before and after a step: the most a body's volume may differ,
+/// as a share of it, and its box, in millimeters, when the step changed nothing. SolidCraft
+/// measures both the same way, so its mesh's error is in both alike.
+pub(crate) const STEP_IDLE: (f64, f64) = (1e-7, 1e-6);
+
+/// The share of a stored body's volume that a step has to change, beyond the errors stated for
+/// the volumes before and after it, to count as a change in the source.
+pub(crate) const STEP_CHANGE_RELATIVE: f64 = 1e-6;
+
 /// A body volume, in cubic millimeters, below which SolidCraft gives the body none.
 pub(crate) const NO_VOLUME_MM3: f64 = 1e-6;
 
@@ -160,6 +169,9 @@ pub fn report() -> Value {
             "step_box": "both corners of each body's box, by the exact box numbers",
             "step_volume_relative": VOLUME_RELATIVE,
             "step_volume": "the measuring mesh's allowance applies where it is larger, and the error stated for the stored volume is added",
+            "step_idle_volume_relative": STEP_IDLE.0,
+            "step_idle_box_mm": STEP_IDLE.1,
+            "step_change_volume_relative": STEP_CHANGE_RELATIVE,
             "step_centroid": "the position numbers of `replay`, plus what the allowed difference in volume can shift the center of mass and the error stated for the stored one",
             "step_face_count": "counting adjacent pieces of one surface once; another count alone is no difference but leaves the step unconfirmed; not compared for a body with a face that is not a plane, cylinder, cone, or sphere",
         },
@@ -211,6 +223,8 @@ mod tests {
         assert_eq!(AREA_RELATIVE, 1e-3);
         assert_eq!(STORED_EXACT, (0.5, 0.01));
         assert_eq!(STORED_SAMPLED, (1.0, 0.02));
+        assert_eq!(STEP_IDLE, (1e-7, 1e-6));
+        assert_eq!(STEP_CHANGE_RELATIVE, 1e-6);
         assert_eq!(NO_VOLUME_MM3, 1e-6);
         assert_eq!(NO_CAVITY_MM, 1e-3);
         assert_eq!(
@@ -263,6 +277,9 @@ mod tests {
             0.02
         );
         assert_eq!(report["stored_bodies"]["step_volume_relative"], 1e-4);
+        assert_eq!(report["stored_bodies"]["step_idle_volume_relative"], 1e-7);
+        assert_eq!(report["stored_bodies"]["step_idle_box_mm"], 1e-6);
+        assert_eq!(report["stored_bodies"]["step_change_volume_relative"], 1e-6);
         assert!(report["stored_bodies"]["step_face_count"].is_string());
         assert_eq!(report["edge_proof"]["position_mm"], 1e-6);
         assert_eq!(report["face_proof"]["area_relative_curved"], 0.02);

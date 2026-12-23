@@ -1,4 +1,4 @@
-//! Exact planar loops selected from a spatial sketch for extrusion.
+//! Exact planar loops selected from a spatial sketch, for an extrusion or a loft section.
 
 use std::collections::BTreeSet;
 
@@ -127,7 +127,7 @@ impl Frame {
             }
             _ => {
                 return Err(format!(
-                    "a 3D sketch extrude profile with {kind} geometry is not supported yet"
+                    "a 3D sketch profile with {kind} geometry is not supported yet"
                 ))
             }
         };
@@ -173,12 +173,229 @@ fn map_limited(
         .and_then(Value::as_array)
         .filter(|p| !p.is_empty() && p.len() <= 256)
         .ok_or("its 3D profile selection is empty or exceeds the profile limit")?;
-    let first_profile = selected
-        .first()
-        .and_then(Value::as_u64)
-        .and_then(|i| usize::try_from(i).ok())
-        .and_then(|i| profiles.get(i))
+    let selected = selected
+        .iter()
+        .map(|index| {
+            index
+                .as_u64()
+                .and_then(|i| usize::try_from(i).ok())
+                .and_then(|i| profiles.get(i))
+        })
+        .collect::<Option<Vec<_>>>()
         .ok_or("its 3D profile is missing")?;
+    copy(
+        sketch,
+        &selected,
+        "3D sketch extrude profile",
+        ctx,
+        constraint_limit,
+    )
+}
+
+/// The most curves one loft section takes from a 3D sketch.
+const MAX_SECTION: usize = 1000;
+
+/// A loft section of curves picked in a 3D sketch. SolidCraft lofts the profiles of planar
+/// sketches, so the curves are copied exactly to one, as for an extrude. The picks state neither
+/// a plane nor an order: both follow from the solved curves, which must form one closed loop
+/// in one plane.
+pub(in crate::history) fn section(
+    value: Option<&Value>,
+    ctx: &mut Context,
+) -> Result<(String, Value), String> {
+    let malformed = || "its loft section in a 3D sketch is malformed".to_owned();
+    let value = value.ok_or_else(malformed)?;
+    let sketch = value
+        .get("sketch")
+        .and_then(Value::as_str)
+        .ok_or_else(malformed)?;
+    let picked = value
+        .get("curves")
+        .and_then(Value::as_array)
+        .filter(|curves| !curves.is_empty())
+        .ok_or_else(malformed)?;
+    if picked.len() > MAX_SECTION {
+        return Err(format!(
+            "a loft section of more than {MAX_SECTION} 3D sketch curves is not supported yet"
+        ));
+    }
+    if ctx.target_version < crate::SolidCraftVersion::V0_69_0 {
+        return Err("a loft section drawn in a 3D sketch needs SolidCraft 0.69 or newer; choose a newer target to keep this feature editable".to_owned());
+    }
+    let mapped = ctx
+        .spatial
+        .get(sketch)
+        .ok_or("its loft section's sketch is not an earlier mapped 3D sketch")?;
+    let mut curves = Vec::with_capacity(picked.len());
+    for id in picked {
+        let id = id.as_str().ok_or_else(malformed)?;
+        let geometry = ctx
+            .row("spatial_sketch_entities", id)
+            .filter(|row| row.get("sketch").and_then(Value::as_str) == Some(sketch))
+            .and_then(|row| row.get("geometry"))
+            .filter(|_| mapped.wires.contains_key(id))
+            .ok_or("its loft section uses a curve the 3D sketch does not carry")?;
+        if !matches!(
+            geometry.get("kind").and_then(Value::as_str),
+            Some("line" | "arc" | "circle" | "nurbs")
+        ) {
+            return Err("its loft section picks a 3D sketch entity that is not a curve".to_owned());
+        }
+        curves.push((id, geometry));
+    }
+    let ends = curves
+        .iter()
+        .map(|(_, geometry)| {
+            let ends = super::ends(geometry)?;
+            Ok(ends.map(|[start, end]| [start.at, end.at]))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let boundary: Vec<Value> = closed_loop(&ends)?
+        .into_iter()
+        .filter_map(|(index, reversed)| {
+            let (id, _) = curves.get(index)?;
+            Some(json!({"entity": id, "reversed": reversed}))
+        })
+        .collect();
+    let geometries: Vec<&Value> = curves.iter().map(|(_, geometry)| *geometry).collect();
+    let (origin, normal, x) = plane_of(&geometries, &ends)?;
+    let row = json!({"origin": xyz(origin), "normal": xyz(normal), "u_axis": xyz(x),
+        "boundary": boundary});
+    copy(
+        sketch,
+        &[&row],
+        "3D sketch loft section",
+        ctx,
+        super::constraints::MAX_CONSTRAINTS,
+    )
+}
+
+fn xyz([x, y, z]: V3) -> Value {
+    json!({"x": x, "y": y, "z": z})
+}
+
+fn length(v: V3) -> f64 {
+    dot(v, v).sqrt()
+}
+
+/// The order in which curves with these ends run around one closed loop, each with whether the
+/// loop runs against it. `None` for ends is a curve that closes on itself.
+fn closed_loop(ends: &[Option<[V3; 2]>]) -> Result<Vec<(usize, bool)>, String> {
+    let meet = |a: V3, b: V3| length(sub(a, b)) <= COINCIDENT;
+    if let [only] = ends {
+        return match only {
+            Some([start, end]) if !meet(*start, *end) => Err(OPEN.to_owned()),
+            _ => Ok(vec![(0, false)]),
+        };
+    }
+    let ends: Vec<[V3; 2]> = ends
+        .iter()
+        .map(|ends| ends.filter(|[start, end]| !meet(*start, *end)))
+        .collect::<Option<_>>()
+        .ok_or(BRANCHED)?;
+    // The one other curve end that meets each curve end.
+    let mut joined = Vec::with_capacity(ends.len());
+    for (index, curve) in ends.iter().enumerate() {
+        let mut both = [None, None];
+        for (slot, point) in both.iter_mut().zip(curve) {
+            for (other, points) in ends.iter().enumerate() {
+                for (side, at) in points.iter().enumerate() {
+                    if other != index && meet(*point, *at) && slot.replace((other, side)).is_some()
+                    {
+                        return Err(BRANCHED.to_owned());
+                    }
+                }
+            }
+        }
+        let [Some(before), Some(after)] = both else {
+            return Err(OPEN.to_owned());
+        };
+        joined.push([before, after]);
+    }
+    // Enter each curve at one end and leave it at the other, back to the first.
+    let mut order = vec![(0, false)];
+    let mut at = joined.first().map(|[_, after]| *after);
+    while let Some((curve, entered)) = at.filter(|(curve, _)| *curve != 0) {
+        if order.len() >= ends.len() {
+            return Err(BRANCHED.to_owned());
+        }
+        order.push((curve, entered == 1));
+        at = joined
+            .get(curve)
+            .map(|[before, after]| if entered == 0 { *after } else { *before });
+    }
+    if order.len() == ends.len() {
+        Ok(order)
+    } else {
+        Err(BRANCHED.to_owned())
+    }
+}
+
+const OPEN: &str = "its loft section in a 3D sketch is not closed: a curve end meets no other \
+picked curve; lofts through open curves are not supported yet";
+
+const BRANCHED: &str = "its loft section in a 3D sketch is not one closed loop: the picked curves \
+branch or form several loops, which is not supported yet";
+
+/// The plane that a closed loop of solved curves lies in, as its origin, normal and an axis.
+/// Whether every curve lies in it is checked where the curves are copied.
+fn plane_of(curves: &[&Value], ends: &[Option<[V3; 2]>]) -> Result<(V3, V3, V3), String> {
+    const FLAT: &str = "its loft section in a 3D sketch encloses no area";
+    let mut points: Vec<V3> = ends.iter().flatten().flatten().copied().collect();
+    let mut normal = None;
+    for curve in curves {
+        match curve.get("kind").and_then(Value::as_str) {
+            Some("circle" | "arc") => {
+                normal = normal.or_else(|| v3(curve.get("normal")).and_then(unit));
+                if let (Some(center), Some(reference)) = (
+                    v3(curve.get("center")),
+                    v3(curve.get("reference_direction")),
+                ) {
+                    points.push(center);
+                    points.push(sub(center, reference));
+                }
+            }
+            Some("nurbs") => points.extend(
+                curve
+                    .pointer("/curve/poles/points")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|pole| v3(pole.get("point").or(Some(pole)))),
+            ),
+            _ => {}
+        }
+    }
+    let origin = *points.first().ok_or(FLAT)?;
+    let longest = |vectors: &mut dyn Iterator<Item = V3>| {
+        vectors.max_by(|a, b| length(*a).total_cmp(&length(*b)))
+    };
+    let span = longest(&mut points.iter().map(|point| sub(*point, origin)))
+        .and_then(unit)
+        .ok_or(FLAT)?;
+    let normal = match normal {
+        Some(normal) => normal,
+        None => longest(&mut points.iter().map(|point| cross(span, sub(*point, origin))))
+            .filter(|normal| length(*normal) > COINCIDENT)
+            .and_then(unit)
+            .ok_or(FLAT)?,
+    };
+    let off = dot(span, normal);
+    let x = unit(sub(span, normal.map(|part| part * off)))
+        .ok_or("its 3D sketch profile boundary is not planar")?;
+    Ok((origin, normal, x))
+}
+
+/// A planar sketch named `title` that holds exact copies of the boundaries `selected` of the 3D
+/// sketch `sketch`, each a row with its plane and the curves it runs along.
+fn copy(
+    sketch: &str,
+    selected: &[&Value],
+    title: &str,
+    ctx: &mut Context,
+    constraint_limit: usize,
+) -> Result<(String, Value), String> {
+    let first_profile = selected.first().ok_or("its 3D profile is missing")?;
     let origin = v3(first_profile.get("origin")).ok_or("its 3D profile origin is missing")?;
     let normal = v3(first_profile.get("normal"))
         .and_then(unit)
@@ -196,12 +413,9 @@ fn map_limited(
         y,
     };
     let mut entities = Vec::new();
-    for index in selected {
-        let ring = index
-            .as_u64()
-            .and_then(|i| usize::try_from(i).ok())
-            .and_then(|i| profiles.get(i))
-            .and_then(|profile| profile.get("boundary"))
+    for profile in selected {
+        let ring = profile
+            .get("boundary")
             .and_then(Value::as_array)
             .filter(|r| !r.is_empty() && r.len() <= 2000)
             .ok_or("its 3D profile is not a resolved bounded loop")?;
@@ -237,8 +451,7 @@ fn map_limited(
         rings.push(boundary);
     }
     let id = ctx.id();
-    let (mut feature, mapped) =
-        synthesized(id, "3D sketch extrude profile", (origin, x, y), &entities)?;
+    let (mut feature, mapped) = synthesized(id, title, (origin, x, y), &entities)?;
     // Check the source traversal after exact curve conversion, including chains of spline pieces.
     for ring in &rings {
         let mut first = None;
@@ -509,5 +722,99 @@ mod tests {
             .geometry(&source)
             .unwrap_err()
             .contains("not planar"));
+    }
+
+    /// A 3D sketch `s` of lines between `corners`, one for each pair of `edges`.
+    fn wireframe(corners: &[V3], edges: &[[usize; 2]]) -> Value {
+        json!({
+            "spatial_sketches":[{"id":"s","profiles":[]}],
+            "spatial_sketch_entities":edges.iter().enumerate().map(|(i, [a, b])| json!({
+                "id":format!("e{i}"),"sketch":"s","geometry":{"kind":"line",
+                    "start":xyz(corners[*a]),"end":xyz(corners[*b])}})).collect::<Vec<_>>(),
+            "spatial_sketch_constraints":[]
+        })
+    }
+
+    fn sectioned(source: &Value, picked: &[&str]) -> (Result<(String, Value), String>, Vec<Value>) {
+        let mut ctx = Context::testing(source);
+        ctx.target_version = crate::SolidCraftVersion::V0_69_0;
+        let wires = source["spatial_sketch_entities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| (row["id"].as_str().unwrap().to_owned(), vec!["w".to_owned()]))
+            .collect();
+        ctx.spatial
+            .insert("s".to_owned(), super::super::Mapped { feature: 1, wires });
+        let result = section(Some(&json!({"sketch":"s","curves":picked})), &mut ctx);
+        (result, ctx.extra)
+    }
+
+    const CORNERS: [V3; 6] = [
+        [0.0, 0.0, 2.0],
+        [6.0, 0.0, 2.0],
+        [6.0, 0.0, 7.0],
+        [0.0, 0.0, 7.0],
+        [9.0, 0.0, 9.0],
+        [6.0, 3.0, 7.0],
+    ];
+
+    #[test]
+    fn a_loft_section_orders_the_curves_of_one_closed_loop() {
+        // Drawn in either direction and picked out of order, in the plane y = 0.
+        let source = wireframe(&CORNERS, &[[0, 1], [3, 2], [2, 1], [3, 0], [2, 4]]);
+        let (result, extra) = sectioned(&source, &["e0", "e1", "e2", "e3"]);
+        let (_, profiles) = result.unwrap();
+        assert_eq!(profiles["type"], "curves");
+        assert_eq!(profiles["loops"][0].as_array().unwrap().len(), 4);
+        assert_eq!(extra.len(), 1);
+        assert_eq!(extra[0]["name"], "3D sketch loft section");
+        assert_eq!(extra[0]["sketch"]["curves"].as_array().unwrap().len(), 4);
+
+        let mut circle = wireframe(&CORNERS, &[[0, 1]]);
+        circle["spatial_sketch_entities"][0]["geometry"] = json!({"kind":"circle",
+            "center":xyz([1.0, 2.0, 3.0]),"normal":xyz([0.0, 1.0, 0.0]),
+            "reference_direction":xyz([1.0, 0.0, 0.0]),"radius":2.0});
+        assert!(sectioned(&circle, &["e0"]).0.is_ok());
+    }
+
+    #[test]
+    fn a_loft_section_that_is_no_closed_planar_loop_is_refused() {
+        let ring = [[0, 1], [1, 2], [2, 3], [3, 0], [2, 4], [2, 5], [5, 3]];
+        let mut source = wireframe(&CORNERS, &ring);
+        for (picked, reason) in [
+            (&["e0"][..], "not closed"),
+            (&["e0", "e1", "e2"][..], "not closed"),
+            (&["e0", "e1", "e2", "e3", "e4"][..], "branch"),
+            (&["e0", "e1", "e5", "e6", "e3"][..], "not planar"),
+            (&["e9"][..], "does not carry"),
+        ] {
+            let (result, extra) = sectioned(&source, picked);
+            let refusal = result.unwrap_err();
+            assert!(refusal.contains(reason), "{picked:?}: {refusal}");
+            assert!(extra.is_empty());
+        }
+        source["spatial_sketch_entities"][3]["geometry"] =
+            json!({"kind":"native","native_kind":"unread"});
+        let refusal = sectioned(&source, &["e0", "e1", "e2", "e3"]).0.unwrap_err();
+        assert!(refusal.contains("not a curve"), "{refusal}");
+    }
+
+    #[test]
+    fn two_separate_loops_are_not_one_section() {
+        let at = |x: f64, z: f64| [x, 0.0, z];
+        let corners = [
+            at(0.0, 0.0),
+            at(1.0, 0.0),
+            at(0.0, 1.0),
+            at(5.0, 0.0),
+            at(6.0, 0.0),
+            at(5.0, 1.0),
+        ];
+        let source = wireframe(&corners, &[[0, 1], [1, 2], [2, 0], [3, 4], [4, 5], [5, 3]]);
+        let refusal = sectioned(&source, &["e0", "e1", "e2", "e3", "e4", "e5"])
+            .0
+            .unwrap_err();
+        assert!(refusal.contains("one closed loop"), "{refusal}");
     }
 }

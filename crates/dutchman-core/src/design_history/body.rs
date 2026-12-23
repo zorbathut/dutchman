@@ -6,7 +6,9 @@ use std::borrow::Cow;
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 
 mod entries;
+mod moves;
 mod touched;
+pub(super) use moves::{needs_states, stated_motion};
 pub(super) use touched::reads_touched_bodies;
 
 type Projection = Result<(Value, Vec<String>), String>;
@@ -238,9 +240,13 @@ pub(super) fn project(
                         );
                     }
                     Some("faces") => {
+                        let extend = row.get("extend") == Some(&json!(true));
                         json!({"kind":"faces","value":historical(Some(payload(tool)), feature, plan).map_err(|reason| {
-                            if reason == "its input topology is missing" {
+                            let reason = if reason == "its input topology is missing" {
                                 "a splitting face selection in this form is not supported yet".to_owned()
+                            } else { reason };
+                            if extend {
+                                format!("its face tool with \"Extend Splitting Tool\" on cannot be placed: {reason}; the final shape is kept")
                             } else { reason }
                         })?})
                     }
@@ -1199,6 +1205,8 @@ pub(super) fn input_body_list(
 
 const NATIVE_UNRESOLVED: &str = "a native body reference is not supported yet: its body is not resolved in this feature's earlier input evaluation; provide a resolved input body or face/edge witness";
 
+const ABSENT: &str = "its body pick names a body that this step's input does not hold";
+
 /// The picked bodies: as the picks resolve, or else as the states around the step prove them.
 fn picked_bodies(
     value: &Value,
@@ -1207,7 +1215,8 @@ fn picked_bodies(
     list: bool,
 ) -> Result<Vec<String>, String> {
     resolved_bodies(value, feature, plan, list).or_else(|reason| {
-        if reason != NATIVE_UNRESOLVED {
+        // Only a move is settled where a pick states a body its input does not hold.
+        if reason != NATIVE_UNRESOLVED && !(reason == ABSENT && moves_bodies(feature, plan)) {
             return Err(reason);
         }
         match touched::proven(value, feature, plan) {
@@ -1215,6 +1224,14 @@ fn picked_bodies(
             None => Err(reason),
         }
     })
+}
+
+fn moves_bodies(feature: &str, plan: &Plan) -> bool {
+    plan.features
+        .get(feature)
+        .and_then(|row| row.pointer("/definition/operation"))
+        .and_then(kind)
+        == Some("transform_bodies")
 }
 
 /// The picked bodies in the order the selection states them.
@@ -1333,7 +1350,7 @@ fn resolved_bodies(
         }
         let Some(body) = body.filter(|id| held.iter().any(|v| v.as_str() == Some(id))) else {
             return Err(if kind(entity) == Some("body") {
-                "its body pick names a body that this step's input does not hold".into()
+                ABSENT.into()
             } else {
                 refusal.into()
             });

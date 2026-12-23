@@ -873,6 +873,19 @@ fn options_the_script_would_ignore_are_refused_with_a_reason() {
 }
 
 #[test]
+fn a_sketch_is_drawn_without_the_constraints_the_script_leaves_out() {
+    let rows = [
+        json!({"type": "sketch", "name": "Ring", "sketch": {"constraints": [
+        {"type": "point_circle_distance"}, {"type": "pattern_point"}]}}),
+    ];
+    let left = generate::left_behind(&rows);
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(left[0].1.contains("left out"), "{left:?}");
+    let script = generate::history(&rows).unwrap();
+    assert!(!script.contains("point_circle_distance"), "{script}");
+}
+
+#[test]
 fn what_a_rebuilt_feature_loses_is_reported() {
     let rows = [
         json!({"type": "hole", "name": "Tapped", "thread": "M4x0.7"}),

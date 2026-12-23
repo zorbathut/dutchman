@@ -132,12 +132,20 @@ fn places(row: &Value) -> bool {
 
 /// Whether an operand of the step is not read, so that it can be any body.
 fn leaves_open(row: &Value) -> bool {
-    if matches!(
+    unread(row) || reads_open(row, false)
+}
+
+/// Whether the step's operation itself is not read.
+fn unread(row: &Value) -> bool {
+    matches!(
         row.pointer("/operation/kind").and_then(Value::as_str),
         Some("native" | "unresolved")
-    ) {
-        return true;
-    }
+    )
+}
+
+/// Whether a pick of the step is not read. With `meshes`, only one that can name a mesh body: a
+/// mesh has no faces or edges, and a Boolean of solids that lists no targets takes none.
+fn reads_open(row: &Value, meshes: bool) -> bool {
     let mut pending = vec![(row, 0_usize)];
     while let Some((value, depth)) = pending.pop() {
         if depth > MAX_NESTED {
@@ -155,11 +163,17 @@ fn leaves_open(row: &Value) -> bool {
                 .and_then(Value::as_array)
                 .is_some_and(|found| !found.is_empty())
         };
-        if (kind("target") == Some("native") && !resolved()) || kind("picks") == Some("unread") {
+        // A face or edge pick the source did not resolve can be one of any body.
+        if ((kind("target") == Some("native")
+            || !meshes && kind("resolution") == Some("unresolved"))
+            && !resolved())
+            || kind("picks") == Some("unread")
+        {
             return true;
         }
         // A Boolean that doesn't list its bodies works on any it meets.
-        if value.get("kind").and_then(Value::as_str) == Some("apply")
+        if !meshes
+            && value.get("kind").and_then(Value::as_str) == Some("apply")
             && value.get("op").is_some()
             && kind("targets") != Some("selected")
         {
@@ -173,6 +187,88 @@ fn leaves_open(row: &Value) -> bool {
         }
     }
     false
+}
+
+/// Whether the step can make a solid of a mesh, or take one as an operand.
+fn may_take_mesh(feature: &Feature, row: &Value) -> bool {
+    if draws(feature)
+        || places(row)
+        || matches!(
+            feature.definition.operation,
+            Operation::Stored { .. } | Operation::DeleteBodies(_)
+        )
+    {
+        return false;
+    }
+    let operation = row.pointer("/operation");
+    if operation.is_some_and(crate::only_meshes) {
+        return false;
+    }
+    let kind = row.pointer("/operation/kind").and_then(Value::as_str);
+    let converts = kind == Some("mesh")
+        && row
+            .pointer("/operation/value/kind/kind")
+            .and_then(Value::as_str)
+            != Some("section");
+    converts || unread(row) || reads_open(row, true)
+}
+
+/// The steps that make or change meshes only, when no step after them can make a solid of a mesh
+/// or use one. A step of another timeline has no place in this one, so it can come after.
+pub(crate) fn idle_meshes(ir: &CadIr) -> BTreeSet<String> {
+    let meshes: BTreeSet<&str> = ir
+        .design
+        .features
+        .iter()
+        .filter(|feature| {
+            matches!(
+                feature.definition.operation,
+                Operation::Native { .. } | Operation::Mesh(_)
+            ) && serde_json::to_value(&feature.definition.operation)
+                .is_ok_and(|operation| crate::only_meshes(&operation))
+        })
+        .map(|feature| feature.id.as_str())
+        .collect();
+    let mut idle = BTreeSet::new();
+    if meshes.is_empty() {
+        return idle;
+    }
+    let Some(histories) = crate::design_history::histories(&ir.design) else {
+        return idle;
+    };
+    let takers: BTreeSet<&str> = ir
+        .design
+        .features
+        .iter()
+        .filter(|feature| !suppressed(feature))
+        .filter(|feature| {
+            serde_json::to_value(&feature.definition)
+                .map_or(true, |row| may_take_mesh(feature, &row))
+        })
+        .map(|feature| feature.id.as_str())
+        .collect();
+    let running = |history: &ScopeHistory, step: &String| {
+        takers.contains(step.as_str()) && !history.rolled_back.contains(step)
+    };
+    for (own, history) in histories.iter().enumerate() {
+        for (at, step) in history.members.iter().enumerate() {
+            if !meshes.contains(step.as_str()) {
+                continue;
+            }
+            let taken = histories.iter().enumerate().any(|(other, history)| {
+                let after = if other == own { at + 1 } else { 0 };
+                history
+                    .members
+                    .iter()
+                    .skip(after)
+                    .any(|step| running(history, step))
+            });
+            if !taken {
+                idle.insert(step.clone());
+            }
+        }
+    }
+    idle
 }
 
 fn suppressed(feature: &Feature) -> bool {
@@ -336,12 +432,15 @@ pub(super) fn find(
         let removal = history.members.iter().enumerate().find_map(|(at, step)| {
             let (_, row, _) = rows.get(step.as_str())?;
             let at = at.saturating_add(1);
-            let changed_later = history
-                .members
-                .iter()
-                .skip(at)
-                .any(|step| touching.contains(step.as_str()));
-            (at > start && !changed_later && removes(row).contains(&body.as_str())).then_some(at)
+            // The scan of the later steps is the costly part.
+            (at > start
+                && removes(row).contains(&body.as_str())
+                && !history
+                    .members
+                    .iter()
+                    .skip(at)
+                    .any(|step| touching.contains(step.as_str())))
+            .then_some(at)
         });
         let Some(until) = removal.or_else(|| gone_after(ir, history, life, states, body, omits))
         else {
@@ -368,17 +467,22 @@ pub(super) fn find(
             let drawn = draws(feature);
             let reads = makers.contains(step.as_str())
                 || !(places(row)
+                    || row.pointer("/operation").is_some_and(crate::only_meshes)
                     || matches!(
                         feature.definition.operation,
                         Operation::Stored { .. } | Operation::DeleteBodies(_)
                     ));
             // The step a body vanishes in can have used it up without naming it.
+            // A step of another timeline has no place in this one, so it can come at any time.
             let open = !drawn
-                && at.is_some_and(|at| {
-                    at > start
-                        && at <= until
-                        && (at > life.last && removal.is_none() || leaves_open(row))
-                });
+                && at.map_or_else(
+                    || leaves_open(row),
+                    |at| {
+                        at > start
+                            && at <= until
+                            && (at > life.last && removal.is_none() || leaves_open(row))
+                    },
+                );
             if reads && (stated || open) {
                 users.push(User {
                     step: step.clone(),
@@ -537,5 +641,24 @@ impl Consumed {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::leaves_open;
+
+    #[test]
+    fn an_unresolved_face_or_edge_pick_leaves_its_body_open() {
+        let row = |resolution: serde_json::Value| {
+            json!({"operation":{"kind":"extrude","value":{"extent":{"face":{"picks":{
+                "kind":"named","value":[{"resolution":resolution}]}}}}}})
+        };
+        assert!(leaves_open(&row(
+            json!({"kind":"unresolved","reason":"not_found"})
+        )));
+        assert!(!leaves_open(&row(json!({"kind":"alias"}))));
     }
 }

@@ -20,11 +20,13 @@
 //! machine, never for anything shared.
 
 use cadmpeg_ir::design::edit::EditError;
-use cadmpeg_ir::design::evaluation::{StateBase, StateContent, StateDelta};
+use cadmpeg_ir::design::evaluation::{EvaluationStatus, StateBase, StateContent, StateDelta};
 use cadmpeg_ir::design::feature::FeatureOperation;
 use cadmpeg_ir::design::refs::{Evaluated, Member, Position};
 use cadmpeg_ir::report::strictness::Strictness;
+use cadmpeg_ir::topology::Unstated;
 use serde_json::Value;
+use std::collections::BTreeSet;
 
 use crate::{Assembly, Model};
 
@@ -434,8 +436,8 @@ fn cut_history(model: &mut Model, number: usize) -> Result<(), PastTheEnd> {
         }
         doomed.push(member);
     }
-    release_finished_shape(&mut ir, &definition).map_err(&refuse)?;
-    drop_colors_of_removed_shapes(&mut ir, &doomed).map_err(&refuse)?;
+    let released = release_finished_shape(&mut ir, &definition, &doomed).map_err(&refuse)?;
+    drop_colors_of_removed_shapes(&mut ir, &doomed, released.records).map_err(&refuse)?;
     let mut editor = ir
         .edit(&Strictness::default())
         .map_err(|why| refuse(why.to_string()))?;
@@ -458,8 +460,40 @@ fn cut_history(model: &mut Model, number: usize) -> Result<(), PastTheEnd> {
             break;
         }
     }
+    if released.unread && reads_a_dropped_state(&model.ir, &ir).map_err(&refuse)? {
+        return Err(refuse(
+            "a kept feature reads a stored state that cannot be read".to_owned(),
+        ));
+    }
     model.ir = ir;
     Ok(())
+}
+
+/// Whether `cut` has a pick that states what it resolved to in a state the document does not
+/// store, where `whole` has no such finding.
+fn reads_a_dropped_state(
+    whole: &cadmpeg_ir::CadIr,
+    cut: &cadmpeg_ir::CadIr,
+) -> Result<bool, String> {
+    let unstored = |ir: &cadmpeg_ir::CadIr| -> Result<Vec<_>, String> {
+        Ok(cadmpeg_ir::validate::validate_neutral(ir)
+            .map_err(|why| why.to_string())?
+            .findings
+            .into_iter()
+            .filter(|finding| {
+                matches!(
+                    finding.rule.as_str(),
+                    "design.resolved-without-stored-state"
+                        | "design.candidates-without-stored-state"
+                )
+            })
+            .map(|finding| (finding.rule.as_str().to_owned(), finding.entity))
+            .collect())
+    };
+    let before = unstored(whole)?;
+    Ok(unstored(cut)?
+        .iter()
+        .any(|finding| !before.contains(finding)))
 }
 
 /// Why cadmpeg refused an edit, with the first problem named where it only counts them.
@@ -473,15 +507,44 @@ fn edit_refusal(why: &EditError) -> String {
     }
 }
 
+/// Whether the state `of` goes with the features in `doomed`.
+fn goes(of: &Evaluated, doomed: &[Member]) -> bool {
+    match of {
+        Evaluated::State(Position::After(member)) => doomed.contains(member),
+        Evaluated::Tool(id) => doomed.contains(&Member::Feature(id.clone())),
+        Evaluated::State(_) => false,
+    }
+}
+
+/// What [`release_finished_shape`] could not carry over.
+struct Released {
+    /// Whether a stored state could not be read, and is no longer stored.
+    unread: bool,
+    /// The ids of the records those states stated.
+    records: BTreeSet<String>,
+}
+
 /// States that no feature of the scope `definition` makes the finished shape, so features can
-/// be removed from the end of the history while that shape stays. A scope's current state is the one after its last
-/// feature. Left in place, it would come to describe the feature the cut ends at, whose own
-/// stored state says otherwise, and cadmpeg refuses two states for one moment.
+/// be removed from the end of the history while that shape stays. A scope's current state is the
+/// one after its last feature. Left in place, it would come to describe the feature the cut ends
+/// at, whose own stored state says otherwise, and cadmpeg refuses two states for one moment.
 ///
 /// Fusion, Inventor and SolidWorks files describe earlier states as changes from the finished
-/// one. Those based on it directly get their records in full first, so every state still
-/// resolves to what it did.
-fn release_finished_shape(ir: &mut cadmpeg_ir::CadIr, definition: &str) -> Result<(), String> {
+/// one, or from each other in a chain that starts there. Those based on it directly get their
+/// records in full first, so every state of the chain still resolves to what it did.
+///
+/// The bodies of the finished shape are then listed as bodies no feature produces. cadmpeg
+/// allows no stored state to hold such a body, and none of them to have a structured name. Where
+/// a state that stays holds one (the chained formats keep a body's id from state to state), or
+/// the shape has such names, the scope is marked as not stating its members instead.
+///
+/// A state based on the finished shape that cannot be read is no longer stored, and neither is
+/// any state chained on it. The other states are not affected.
+fn release_finished_shape(
+    ir: &mut cadmpeg_ir::CadIr,
+    definition: &str,
+    doomed: &[Member],
+) -> Result<Released, String> {
     use cadmpeg_ir::process::state::ProcessBase;
     let on_finished = |base: &StateBase| matches!(base, StateBase::Current(_));
     if ir.process.states.iter().any(|state| {
@@ -491,19 +554,46 @@ fn release_finished_shape(ir: &mut cadmpeg_ir::CadIr, definition: &str) -> Resul
     }) {
         return Err("a manufacturing step is based on the finished shape".to_owned());
     }
+    let finished: BTreeSet<_> = ir
+        .design
+        .scopes
+        .iter()
+        .filter(|scope| scope.definition.as_str() == definition)
+        .flat_map(|scope| &scope.current)
+        .flat_map(|current| current.bodies.iter().map(|body| body.as_str().to_owned()))
+        .collect();
     let limits = cadmpeg_core::decode::ResourceLimits::default();
     let mut whole = Vec::new();
+    let mut unread = BTreeSet::new();
+    let mut held = false;
     let mut resolver = ir.evaluation_resolver();
     for (at, evaluation) in ir.design.evaluations.iter().enumerate() {
         let Some(content) = &evaluation.content else {
             continue;
         };
-        if evaluation.scope.as_str() != definition || !on_finished(&content.base) {
+        if evaluation.scope.as_str() != definition {
             continue;
         }
-        let state = resolver
-            .resolve(&evaluation.id, &limits)
-            .map_err(|why| why.to_string())?;
+        let stays = !goes(&evaluation.of, doomed);
+        let direct = on_finished(&content.base);
+        if !stays && !direct {
+            continue;
+        }
+        let Ok(state) = resolver.resolve(&evaluation.id, &limits) else {
+            if direct {
+                unread.insert(evaluation.id.as_str().to_owned());
+            }
+            continue;
+        };
+        held |= stays
+            && state
+                .records()
+                .bodies
+                .iter()
+                .any(|body| finished.contains(body.id.as_str()));
+        if !direct {
+            continue;
+        }
         let stated = &content.delta;
         whole.push((
             at,
@@ -524,38 +614,93 @@ fn release_finished_shape(ir: &mut cadmpeg_ir::CadIr, definition: &str) -> Resul
         ));
     }
     drop(resolver);
+    // A state chained on one that cannot be read cannot be read either.
+    loop {
+        let chained: Vec<_> = ir
+            .design
+            .evaluations
+            .iter()
+            .filter(|evaluation| !unread.contains(evaluation.id.as_str()))
+            .filter(|evaluation| {
+                matches!(
+                    &evaluation.content,
+                    Some(StateContent { base: StateBase::Evaluation(base), .. })
+                        if unread.contains(base.as_str())
+                )
+            })
+            .map(|evaluation| evaluation.id.as_str().to_owned())
+            .collect();
+        if chained.is_empty() {
+            break;
+        }
+        unread.extend(chained);
+    }
+    if ir.process.states.iter().any(|state| {
+        state.content.as_ref().is_some_and(|content| {
+            matches!(
+                &content.base,
+                ProcessBase::Design(StateBase::Evaluation(base)) if unread.contains(base.as_str())
+            )
+        })
+    }) {
+        return Err(
+            "a manufacturing step is based on a stored state that cannot be read".to_owned(),
+        );
+    }
     for (at, content) in whole {
         if let Some(evaluation) = ir.design.evaluations.get_mut(at) {
             evaluation.content = Some(content);
         }
     }
-    for scope in &mut ir.design.scopes {
-        if scope.definition.as_str() != definition {
+    let mut records = BTreeSet::new();
+    for evaluation in &mut ir.design.evaluations {
+        if !unread.contains(evaluation.id.as_str()) {
             continue;
         }
-        for current in std::mem::take(&mut scope.current) {
-            scope.unproduced.extend(current.bodies);
+        if let Some(content) = evaluation.content.take() {
+            records.extend(record_ids(&content.delta.records).map(str::to_owned));
+        }
+        // A state that is not stored cannot be a current one.
+        if evaluation.status == EvaluationStatus::Current {
+            evaluation.status = EvaluationStatus::Stale;
         }
     }
-    Ok(())
+    let named = ir
+        .design
+        .names
+        .entries()
+        .values()
+        .any(|entry| entry.name.is_some());
+    for scope in &mut ir.design.scopes {
+        if scope.definition.as_str() != definition || scope.current.is_empty() {
+            continue;
+        }
+        let current = std::mem::take(&mut scope.current);
+        if held || named {
+            scope.unstated = Some(Unstated::Members);
+        } else {
+            for state in current {
+                scope.unproduced.extend(state.bodies);
+            }
+        }
+    }
+    Ok(Released {
+        unread: !unread.is_empty(),
+        records,
+    })
 }
 
 /// Drops each color of a shape that only a feature in `doomed` made. A FreeCAD file colors the
 /// shape after each feature. A cut takes the later shapes away, and a color left behind would name
-/// nothing, which cadmpeg refuses.
+/// nothing, which cadmpeg refuses. `unread` are the records of states that are no longer stored.
 fn drop_colors_of_removed_shapes(
     ir: &mut cadmpeg_ir::CadIr,
     doomed: &[Member],
+    unread: BTreeSet<String>,
 ) -> Result<(), String> {
-    use std::collections::BTreeSet;
-    let goes = |of: &Evaluated| match of {
-        Evaluated::State(Position::After(member)) => doomed.contains(member),
-        Evaluated::Tool(id) => doomed.contains(&Member::Feature(id.clone())),
-        Evaluated::State(_) => false,
-    };
-    let mut gone = BTreeSet::new();
+    let mut gone = unread;
     for evaluation in &ir.design.evaluations {
-        if let (true, Some(content)) = (goes(&evaluation.of), &evaluation.content) {
+        if let (true, Some(content)) = (goes(&evaluation.of, doomed), &evaluation.content) {
             gone.extend(record_ids(&content.delta.records).map(str::to_owned));
         }
     }
@@ -573,14 +718,24 @@ fn drop_colors_of_removed_shapes(
     let limits = cadmpeg_core::decode::ResourceLimits::default();
     let mut resolver = ir.evaluation_resolver();
     for evaluation in &ir.design.evaluations {
-        if goes(&evaluation.of) || evaluation.content.is_none() {
+        let Some(content) = &evaluation.content else {
+            continue;
+        };
+        if goes(&evaluation.of, doomed) {
             continue;
         }
-        let state = resolver
-            .resolve(&evaluation.id, &limits)
-            .map_err(|why| why.to_string())?;
-        for id in record_ids(state.records()) {
-            gone.remove(id);
+        // Of a state that cannot be read, cut or not, keep what it states itself.
+        match resolver.resolve(&evaluation.id, &limits) {
+            Ok(state) => {
+                for id in record_ids(state.records()) {
+                    gone.remove(id);
+                }
+            }
+            Err(_) => {
+                for id in record_ids(&content.delta.records) {
+                    gone.remove(id);
+                }
+            }
         }
     }
     drop(resolver);
@@ -909,17 +1064,17 @@ mod tests {
         named
     }
 
+    #[cfg(feature = "freecad")]
     fn timeline_order(model: &Model) -> Option<Vec<String>> {
         timeline(model).map(|(_, order)| order)
     }
 
-    /// The state each evaluation of `ir` resolves to, by what it is the state of.
+    /// The state each evaluation of `ir` resolves to, its records and names, by what it is the
+    /// state of.
+    #[cfg(feature = "freecad")]
     fn stored_states(
         ir: &cadmpeg_ir::CadIr,
-    ) -> Vec<(
-        cadmpeg_ir::design::refs::Evaluated,
-        cadmpeg_ir::document::Topology,
-    )> {
+    ) -> Vec<(Evaluated, cadmpeg_ir::design::evaluation::HeldState)> {
         let limits = cadmpeg_core::decode::ResourceLimits::default();
         let mut resolver = ir.evaluation_resolver();
         ir.design
@@ -928,22 +1083,50 @@ mod tests {
             .filter(|evaluation| evaluation.content.is_some())
             .map(|evaluation| {
                 let state = resolver.resolve(&evaluation.id, &limits).unwrap();
-                (evaluation.of.clone(), state.into_records())
+                let held = cadmpeg_ir::design::evaluation::HeldState {
+                    names: state.names().clone(),
+                    records: state.into_records(),
+                };
+                (evaluation.of.clone(), held)
             })
             .collect()
     }
 
-    fn errors(ir: &cadmpeg_ir::CadIr) -> usize {
+    /// The Error findings of `ir`, each by its rule and record.
+    #[cfg(feature = "freecad")]
+    fn errors(ir: &cadmpeg_ir::CadIr) -> Vec<(String, Option<String>)> {
         cadmpeg_ir::validate::validate_neutral(ir)
             .unwrap()
             .findings
-            .iter()
+            .into_iter()
             .filter(|finding| finding.severity >= cadmpeg_ir::report::Severity::Error)
-            .count()
+            .map(|finding| (finding.rule.as_str().to_owned(), finding.entity))
+            .collect()
+    }
+
+    /// `cut` holds no Error finding beyond those in `before`, counting repeats: a new one does
+    /// not pass for having replaced an old one.
+    #[cfg(feature = "freecad")]
+    fn assert_no_new_errors(
+        before: &[(String, Option<String>)],
+        cut: &cadmpeg_ir::CadIr,
+        number: usize,
+    ) {
+        let mut held = before.to_vec();
+        let mut added = errors(cut);
+        added.retain(|finding| match held.iter().position(|old| old == finding) {
+            Some(at) => {
+                held.swap_remove(at);
+                false
+            }
+            None => true,
+        });
+        assert!(added.is_empty(), "cut {number} adds errors: {added:?}");
     }
 
     /// Cuts `part` after each of its features. The finished shape stays, no error is added, and
-    /// every kept feature keeps the stored state after it, the last one included.
+    /// the stored states left are those of the kept features, each as it was.
+    #[cfg(feature = "freecad")]
     fn cuts_everywhere(part: &Model) {
         let whole = stored_states(&part.ir);
         let before = errors(&part.ir);
@@ -957,7 +1140,7 @@ mod tests {
             if number == 0 {
                 continue;
             }
-            assert!(errors(&cut.ir) <= before, "cut {number} adds an error");
+            assert_no_new_errors(&before, &cut.ir, number);
             let kept = timeline_order(&cut).unwrap();
             let stays = |of: &Evaluated| match of {
                 Evaluated::State(Position::After(Member::Feature(id))) => {
@@ -968,15 +1151,13 @@ mod tests {
                 Evaluated::State(Position::After(Member::Container(_))) => false,
             };
             let expected: Vec<_> = whole.iter().filter(|(of, _)| stays(of)).cloned().collect();
-            let mut left = stored_states(&cut.ir);
-            left.retain(|(of, _)| stays(of));
-            assert_eq!(left, expected, "cut {number}");
+            assert_eq!(stored_states(&cut.ir), expected, "cut {number}");
         }
     }
 
-    #[test]
+    /// Part 1 of `design_history.FCStd`.
     #[cfg(feature = "freecad")]
-    fn a_freecad_history_can_end_at_every_feature() {
+    fn freecad_history() -> Model {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/design_history.FCStd");
         let model = crate::read(
@@ -985,7 +1166,13 @@ mod tests {
             &mut crate::Report::default(),
         )
         .unwrap();
-        let part = select(&model, 1, false).unwrap();
+        select(&model, 1, false).unwrap()
+    }
+
+    #[test]
+    #[cfg(feature = "freecad")]
+    fn a_freecad_history_can_end_at_every_feature() {
+        let part = freecad_history();
         assert!(!part.ir.design.evaluations.is_empty());
         cuts_everywhere(&part);
 
@@ -1097,7 +1284,7 @@ mod tests {
                 &[finished.as_str(), padded.as_str()]
             };
             assert_eq!(colored, expected, "cut {number}");
-            assert!(errors(&cut.ir) <= before, "cut {number} adds an error");
+            assert_no_new_errors(&before, &cut.ir, number);
         }
     }
 
@@ -1124,8 +1311,105 @@ mod tests {
                 stop_at_feature(&part, number).unwrap_or_else(|why| panic!("cut {number}: {why}"));
             assert_eq!(names(&cut), kept);
             assert_eq!(cut.ir.geometry, part.ir.geometry);
-            assert!(errors(&cut.ir) <= before, "cut {number} adds an error");
+            assert_no_new_errors(&before, &cut.ir, number);
         }
+    }
+
+    /// The number of the feature whose stored state is the first in the document.
+    #[cfg(feature = "freecad")]
+    fn first_stored(part: &Model) -> (usize, Position) {
+        let Evaluated::State(at) = &part.ir.design.evaluations[0].of else {
+            panic!("the first state is a feature's");
+        };
+        let Position::After(Member::Feature(id)) = at else {
+            panic!("the first state is after a feature");
+        };
+        let order = timeline_order(part).unwrap();
+        let number = order.iter().position(|row| row == id.as_str()).unwrap() + 1;
+        (number, at.clone())
+    }
+
+    /// A chained format keeps a body's id from one state to the next, so a state that stays
+    /// can hold a body of the finished shape. Such a body is not one no feature produces.
+    #[test]
+    #[cfg(feature = "freecad")]
+    fn a_cut_keeps_a_state_that_holds_a_body_of_the_finished_shape() {
+        let mut part = freecad_history();
+        let (number, _) = first_stored(&part);
+        assert!(number > 1 && number < history_length(&part));
+        // Every state in full, then the first one as the finished shape, unchanged.
+        let whole = stored_states(&part.ir);
+        for (evaluation, (_, state)) in part.ir.design.evaluations.iter_mut().zip(whole) {
+            let content = evaluation.content.as_mut().unwrap();
+            content.base = StateBase::Empty;
+            content.delta.removed.clear();
+            content.delta.names = some_values(&state.names);
+            content.delta.records = state.records;
+        }
+        let current = part.ir.design.scopes[0].current[0].clone();
+        part.ir.design.evaluations[0].content = Some(StateContent {
+            base: StateBase::Current(current.at),
+            delta: StateDelta::default(),
+        });
+        let whole = stored_states(&part.ir);
+        let before = errors(&part.ir);
+
+        let cut = stop_at_feature(&part, number).unwrap();
+        assert_no_new_errors(&before, &cut.ir, number);
+        assert_eq!(cut.ir.geometry, part.ir.geometry);
+        assert_eq!(stored_states(&cut.ir), whole[..1]);
+        assert!(cut.ir.design.scopes[0].current.is_empty());
+        assert!(cut.ir.design.scopes[0].unproduced.is_empty());
+        assert_eq!(cut.ir.design.scopes[0].unstated, Some(Unstated::Members));
+
+        // Cut before it, no state that stays holds the finished shape.
+        let cut = stop_at_feature(&part, number - 1).unwrap();
+        assert_no_new_errors(&before, &cut.ir, number - 1);
+        assert_eq!(cut.ir.design.scopes[0].unstated, None);
+        for body in &current.bodies {
+            assert!(cut.ir.design.scopes[0].unproduced.contains(body));
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "freecad")]
+    fn a_state_that_cannot_be_read_does_not_refuse_the_cut() {
+        let mut part = freecad_history();
+        let (number, at) = first_stored(&part);
+        assert!(number > 1 && number < history_length(&part));
+        // Based on a current state the scope does not have.
+        part.ir.design.evaluations[0].content.as_mut().unwrap().base = StateBase::Current(at);
+        let limits = cadmpeg_core::decode::ResourceLimits::default();
+        assert!(part
+            .ir
+            .resolved_evaluation_state(&part.ir.design.evaluations[0].id, &limits)
+            .is_err());
+        let before = errors(&part.ir);
+
+        // Its feature goes: the state goes with it.
+        let cut = stop_at_feature(&part, number - 1).unwrap();
+        assert_no_new_errors(&before, &cut.ir, number - 1);
+        assert_eq!(history_length(&cut), number - 1);
+        assert!(cut
+            .ir
+            .design
+            .evaluations
+            .iter()
+            .all(|evaluation| evaluation.of != part.ir.design.evaluations[0].of));
+
+        // Its feature stays, and nothing kept reads it: only that state is no longer stored.
+        let cut = stop_at_feature(&part, number).unwrap();
+        assert_no_new_errors(&before, &cut.ir, number);
+        assert_eq!(cut.ir.geometry, part.ir.geometry);
+        let state = cut
+            .ir
+            .design
+            .evaluations
+            .iter()
+            .find(|evaluation| evaluation.of == part.ir.design.evaluations[0].of)
+            .unwrap();
+        assert!(state.content.is_none());
+        assert_ne!(state.status, EvaluationStatus::Current);
     }
 
     #[test]

@@ -392,32 +392,35 @@ impl Bundle {
             }
         }
     }
-    /// Gives every authored sketch the geometry its `sketches.json` record solved, and lists
-    /// the entities that changed. The members' own bytes stay as fetched.
-    pub(super) fn apply_solved_sketches(&mut self) -> Vec<super::solved::Moved> {
-        let mut moved = Vec::new();
-        let studios: Vec<String> = self
+    /// Gives each Part Studio's sketches the geometry of its solved sketches, where captured,
+    /// and keeps why a sketch whose solved form shows it cannot be rebuilt is stopped. The
+    /// members' own bytes stay as fetched.
+    pub(super) fn apply_solved_sketches(&mut self, report: &mut crate::Report) {
+        let studios: Vec<(String, String)> = self
             .json
             .keys()
-            .filter_map(|path| path.strip_suffix("/sketches.json"))
-            .map(str::to_owned)
+            .filter_map(|path| {
+                let folder = path.strip_suffix("features.json")?;
+                let solved = format!("{folder}sketches.json");
+                self.json
+                    .contains_key(&solved)
+                    .then(|| (path.clone(), solved))
+            })
             .collect();
-        for prefix in studios {
-            let path = format!("{prefix}/sketches.json");
-            let Some(sketches) = self.json.remove(&path) else {
+        for (path, solved) in studios {
+            let Some(mut history) = self.json.remove(&path) else {
                 continue;
             };
-            if let Some(features) = self.json.get_mut(&format!("{prefix}/features.json")) {
-                let mut refused = BTreeMap::new();
-                moved.extend(super::solved::apply(features, &sketches, &mut refused));
-                self.unsolved.insert(prefix, refused);
+            if let Some(response) = self.json.get(&solved) {
+                let stopped = super::solved::apply(&mut history, response, report);
+                let prefix = path.trim_end_matches("/features.json").to_owned();
+                self.unsolved.insert(prefix, stopped);
             }
-            self.json.insert(path, sketches);
+            self.json.insert(path, history);
         }
-        moved
     }
 
-    /// Why the solved record of sketch `native` could not be read, if it could not.
+    /// Why sketch `native` is stopped over its solved form, if it is.
     pub(super) fn unsolved(&self, prefix: &str, native: &str) -> Option<&str> {
         self.unsolved.get(prefix)?.get(native).map(String::as_str)
     }

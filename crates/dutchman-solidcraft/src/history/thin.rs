@@ -7,7 +7,7 @@
 //! the writer seam.
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use super::Context;
 
@@ -176,6 +176,37 @@ pub(super) fn map(feature: &Value, ctx: &Context) -> Result<Option<Thin>, String
         return Err("the thin extrude selects no curves".to_owned());
     }
     let thickness = body.get("thickness").ok_or_else(|| refusal("thickness"))?;
+    let mut thin = json!({"curves":curves});
+    let fields = thin.as_object_mut().ok_or_else(|| refusal("output body"))?;
+    fields.extend(wall(ctx, body)?);
+    let symmetric = thickness.get("kind").and_then(Value::as_str) == Some("symmetric");
+    Ok(Some(Thin {
+        prove_sides: typed.holed && !symmetric,
+        sketch: typed.sketch,
+        thin,
+        definition: typed.definition,
+        start_expression: typed.start_expression,
+        distance_expression: typed.distance_expression,
+    }))
+}
+
+/// The `side` and thickness fields of a thin body's one wall. A span that starts away from the
+/// sketch plane can state a second wall, `start`, for its other side; SolidCraft has one wall
+/// for the whole sweep, so the two have to be equal.
+fn wall(ctx: &Context, body: &Value) -> Result<Map<String, Value>, String> {
+    let thickness = body.get("thickness").ok_or_else(|| refusal("thickness"))?;
+    let fields = wall_fields(ctx, thickness)?;
+    if let Some(start) = body.get("start") {
+        if wall_fields(ctx, start)? != fields {
+            return Err(refusal(
+                "thickness (a different wall on each side of the sketch plane)",
+            ));
+        }
+    }
+    Ok(fields)
+}
+
+fn wall_fields(ctx: &Context, thickness: &Value) -> Result<Map<String, Value>, String> {
     let mm = |value: Option<&Value>, positive: bool| -> Result<String, String> {
         let value = dimension(ctx, value)
             .map(|dim| dim.value)
@@ -183,8 +214,7 @@ pub(super) fn map(feature: &Value, ctx: &Context) -> Result<Option<Thin>, String
             .ok_or("the thin-wall thickness has no supported length")?;
         Ok(format!("{value} mm"))
     };
-    let mut thin = json!({"curves":curves});
-    let fields = thin.as_object_mut().ok_or_else(|| refusal("output body"))?;
+    let mut fields = Map::new();
     match thickness.get("kind").and_then(Value::as_str) {
         Some("symmetric") => {
             fields.insert("thickness".into(), json!(mm(thickness.get("value"), true)?));
@@ -216,15 +246,7 @@ pub(super) fn map(feature: &Value, ctx: &Context) -> Result<Option<Thin>, String
         }
         _ => return Err("this thin-wall thickness is not supported yet".to_owned()),
     }
-    let symmetric = thickness.get("kind").and_then(Value::as_str) == Some("symmetric");
-    Ok(Some(Thin {
-        prove_sides: typed.holed && !symmetric,
-        sketch: typed.sketch,
-        thin,
-        definition: typed.definition,
-        start_expression: typed.start_expression,
-        distance_expression: typed.distance_expression,
-    }))
+    Ok(fields)
 }
 
 /// Reads the typed extrusion's profile, span, direction and Boolean. Each part the typed
@@ -411,19 +433,10 @@ fn typed_extrusion(design: &Value, row: &Value, ctx: &Context) -> Result<Typed, 
             // "all", or a selection cadmpeg could not read: the boolean then applies as the
             // non-thin extrude's does (to the bodies it meets). Picks that each name a body
             // are resolved by the extrude mapper, which refuses picks that name no unique
-            // body; other picks (native ones) are not interpreted.
-            if b.get("targets").is_some_and(|t| {
-                t.get("kind").and_then(Value::as_str) != Some("all")
-                    && match t.pointer("/picks/kind").and_then(Value::as_str) {
-                        Some("unread") => false,
-                        Some("named") => !t
-                            .pointer("/picks/value")
-                            .and_then(Value::as_array)
-                            .is_some_and(|picks| picks.iter().all(super::extrude::names_a_body)),
-                        _ => true,
-                    }
-            }) {
-                return Err(refusal("boolean targets"));
+            // body. Other picks are settled by the model-history projection, from the stored
+            // state before the step, as for any extrude.
+            if let Some(targets) = b.get("targets") {
+                check_targets(targets, row)?;
             }
             match b.pointer("/op/kind").and_then(Value::as_str) {
                 Some("join") => "join",
@@ -435,7 +448,7 @@ fn typed_extrusion(design: &Value, row: &Value, ctx: &Context) -> Result<Typed, 
         _ => return Err(refusal("boolean")),
     };
 
-    let definition = json!({
+    let mut definition = json!({
         "profile": {"kind":"planar","value":{"kind":"sketch_entities",
             "value":{"sketch":sketch,"entities":entities}}},
         "direction": {"kind": if reversed {"reversed_profile_normal"} else {"profile_normal"}},
@@ -443,6 +456,13 @@ fn typed_extrusion(design: &Value, row: &Value, ctx: &Context) -> Result<Typed, 
         "extent": extent,
         "op": op,
     });
+    // Bodies the projection followed through the timeline to the steps that made them.
+    if let (Some(targets), Some(fields)) = (
+        super::operation(row).get("scoped_targets"),
+        definition.as_object_mut(),
+    ) {
+        fields.insert("scoped_targets".into(), targets.clone());
+    }
     Ok(Typed {
         sketch,
         entities,
@@ -451,6 +471,36 @@ fn typed_extrusion(design: &Value, row: &Value, ctx: &Context) -> Result<Typed, 
         distance_expression,
         holed,
     })
+}
+
+/// Whether the extrude mapper can settle a typed target selection: its picks each name a body,
+/// or the model-history row of the step states the list the projection proved. A row the
+/// projection could not make is left to its own reason, which says what is missing.
+fn check_targets(targets: &Value, row: &Value) -> Result<(), String> {
+    if targets.get("kind").and_then(Value::as_str) == Some("all") {
+        return Ok(());
+    }
+    match targets.pointer("/picks/kind").and_then(Value::as_str) {
+        Some("unread") => return Ok(()),
+        Some("named") => {}
+        _ => return Err(refusal("boolean targets")),
+    }
+    let by_name = targets
+        .pointer("/picks/value")
+        .and_then(Value::as_array)
+        .is_some_and(|picks| picks.iter().all(super::extrude::names_a_body));
+    let projected = super::operation(row);
+    let listed = ["targets", "scoped_targets"]
+        .iter()
+        .any(|key| projected.get(*key).is_some())
+        || projected.get("every_input_body").and_then(Value::as_bool) == Some(true);
+    if by_name || listed || projection_reason(row).is_some() {
+        return Ok(());
+    }
+    Err(format!(
+        "{}: the model history of the step states no list of bodies proven at its input",
+        refusal("boolean targets")
+    ))
 }
 
 /// Why the projection of the feature's model-history row stopped, when it did.
@@ -555,10 +605,17 @@ fn picked_regions(
         }
         _ => return Err(unresolved()),
     }
+    let stated = stated_regions(design.get("profile"));
+    // The source's own holes count too: the projection can state a ring as two whole loops.
+    let mut holed = stated.iter().any(|region| {
+        region
+            .get("holes")
+            .and_then(Value::as_array)
+            .is_some_and(|holes| !holes.is_empty())
+    });
     let mut seen_regions = BTreeSet::new();
     let mut used = BTreeSet::new();
     let mut curves = Vec::new();
-    let mut holed = false;
     for rings in regions {
         let mut names: Vec<Vec<&str>> = Vec::with_capacity(rings.len());
         for ring in &rings {
@@ -598,12 +655,17 @@ fn picked_regions(
     if curves.is_empty() {
         return Err(unresolved());
     }
+    // A wall along fewer or other regions than the source picks is another shape.
+    if stated.len() != seen_regions.len() {
+        return Err(refusal(
+            "profile kind (the picked regions don't match the resolved ones)",
+        ));
+    }
     Ok((sketch.to_owned(), curves, holed))
 }
 
-/// Whether two different picked regions state the same piece of a curve: the same fragment,
-/// or a curve that either one takes whole.
-fn stated_regions_share_an_edge(profile: Option<&Value>) -> bool {
+/// The different sketch regions the typed record picks, each once.
+fn stated_regions(profile: Option<&Value>) -> Vec<&Value> {
     let mut regions: Vec<&Value> = Vec::new();
     for pick in profile
         .and_then(|profile| profile.pointer("/picks/value"))
@@ -617,9 +679,15 @@ fn stated_regions_share_an_edge(profile: Option<&Value>) -> bool {
             }
         }
     }
+    regions
+}
+
+/// Whether two different picked regions state the same piece of a curve: the same fragment,
+/// or a curve that either one takes whole.
+fn stated_regions_share_an_edge(profile: Option<&Value>) -> bool {
     // For each curve, the regions before this one that use it, by fragment.
     let mut used: BTreeMap<&str, Vec<(usize, Option<u64>)>> = BTreeMap::new();
-    for (index, region) in regions.into_iter().enumerate() {
+    for (index, region) in stated_regions(profile).into_iter().enumerate() {
         let holes = region
             .get("holes")
             .and_then(Value::as_array)
@@ -840,12 +908,77 @@ mod tests {
     }
 
     fn typed(operation: &Value) -> Result<Typed, String> {
+        typed_beside(operation, &Value::Null)
+    }
+
+    /// The typed record read beside the model-history row `row` of the same step.
+    fn typed_beside(operation: &Value, row: &Value) -> Result<Typed, String> {
         let model = model();
         let design = design_with(operation);
         let mut ctx = Context::new(&model);
         ctx.design = &design;
         ctx.params.insert("model:p".to_owned(), "Offset".to_owned());
-        typed_extrusion(operation, &Value::Null, &ctx)
+        typed_extrusion(operation, row, &ctx)
+    }
+
+    /// A join whose one target the source states only by its own id.
+    fn native_target() -> Value {
+        let mut operation = operation();
+        operation["output"]["boolean"]["targets"] = json!({"kind":"selected",
+            "at":{"kind":"input"},"picks":{"kind":"named","value":[
+                {"target":{"kind":"native","value":{}},
+                    "resolved":[{"kind":"body","value":"synthetic:body"}]}]}});
+        operation
+    }
+
+    fn row_with(field: &str, value: Value) -> Value {
+        json!({"definition":{"kind":"operation",
+            "value":{"kind":"extrude","value":{field:value}}}})
+    }
+
+    #[test]
+    fn a_native_target_passes_when_the_history_row_states_the_proven_list() {
+        let operation = native_target();
+        // Every body before the step, and only some of them.
+        assert!(typed_beside(&operation, &row_with("every_input_body", json!(true))).is_ok());
+        let listed = json!({"kind":"historical",
+            "value":{"state":"synthetic:state","bodies":["synthetic:body"]}});
+        assert!(typed_beside(&operation, &row_with("targets", listed)).is_ok());
+        // A list followed through the timeline reaches the extrude mapper.
+        let followed = json!({"kind":"bodies","value":["synthetic:body"]});
+        let typed =
+            typed_beside(&operation, &row_with("scoped_targets", followed.clone())).unwrap();
+        assert_eq!(typed.definition["scoped_targets"], followed);
+    }
+
+    #[test]
+    fn a_native_target_without_a_proven_list_is_refused() {
+        let operation = native_target();
+        for row in [Value::Null, row_with("op", json!("join"))] {
+            let reason = typed_beside(&operation, &row).err().unwrap();
+            assert!(reason.contains("boolean targets"), "{reason}");
+            assert!(reason.contains("no list of bodies proven"), "{reason}");
+        }
+        // A row the projection could not make reports its own reason.
+        let unmade = row_with("projection_reason", json!("synthetic reason"));
+        assert!(typed_beside(&operation, &unmade).is_ok());
+    }
+
+    #[test]
+    fn two_walls_of_one_sweep_have_to_be_equal() {
+        let model = model();
+        let ctx = Context::new(&model);
+        let one_side = |side: &str, length: f64| {
+            json!({"kind":"one_side","value":{"side":{"kind":side},
+                "value":{"kind":"literal","value":length}}})
+        };
+        let body = json!({"thickness":one_side("right", 2.0),"start":one_side("right", 2.0)});
+        assert_eq!(wall(&ctx, &body).unwrap()["side"], "outside");
+        for start in [one_side("left", 2.0), one_side("right", 3.0)] {
+            let body = json!({"thickness":one_side("right", 2.0),"start":start});
+            let reason = wall(&ctx, &body).unwrap_err();
+            assert!(reason.contains("different wall"), "{reason}");
+        }
     }
 
     #[test]

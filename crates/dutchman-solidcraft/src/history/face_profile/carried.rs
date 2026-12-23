@@ -12,6 +12,9 @@
 //! for a step that edits faces, or its whole boundary, holes included, as an extrude's profile.
 //! The rest is the parent module's: the boundary reader, the plane and area checks, the interior
 //! point and the profile sketch.
+//!
+//! A step whose faces an input state does resolve may still not know what their body is called
+//! here. [`queue_owner`] finds that body the same way, by the faces' complete boundaries.
 
 use super::super::blend::Carrier;
 use super::*;
@@ -22,6 +25,8 @@ const INCOMPLETE: &str = "the plane its face pick states is incomplete";
 #[derive(Clone, Debug)]
 pub(crate) struct Carried {
     faces: Vec<CarriedFace>,
+    /// Faces known by their complete boundaries, when only their body is to be found.
+    stored: Vec<Proof>,
     fill: Fill,
 }
 
@@ -44,6 +49,8 @@ pub(in super::super) enum Fill {
     Faces { body: bool },
     /// The one face point of a step that names its body.
     Face,
+    /// Only the step's body, and why the step stops when it is not found.
+    Body { unnamed: &'static str },
 }
 
 /// What the replay found, ready to write.
@@ -82,6 +89,39 @@ pub(in super::super) fn queue(
     push(ctx, faces, fill, 0, String::new())
 }
 
+/// Queues the body that owns the stored faces of a `historical` selection `value`: the one
+/// rebuilt body that has every one of them, each by its complete boundary.
+pub(in super::super) fn queue_owner(
+    feature: &Value,
+    value: &Value,
+    unnamed: &'static str,
+    ctx: &mut Context,
+) -> Result<(), String> {
+    let mut stored = Vec::new();
+    for id in value
+        .get("faces")
+        .and_then(Value::as_array)
+        .filter(|ids| !ids.is_empty() && ids.len() <= FACES)
+        .ok_or("its face selection is empty or exceeds the face limit")?
+    {
+        // Picked faces may meet at an edge, so each boundary is read on its own.
+        let one = json!({"state": value.get("state"), "faces": [id]});
+        let mut faces = boundaries(feature, &one, ctx)?;
+        let (Some(face), true) = (faces.pop(), faces.is_empty()) else {
+            return Err(BAD.to_owned());
+        };
+        stored.push(stored_proof(face)?);
+    }
+    let first = stored.first().ok_or(INCOMPLETE)?;
+    let at = (first.origin, first.x, first.y);
+    let carried = Carried {
+        faces: Vec::new(),
+        stored,
+        fill: Fill::Body { unnamed },
+    };
+    queue_at(ctx, at, carried, 0, String::new())
+}
+
 /// Maps the one face of a `carrier_face` profile to a sketch without curves, and returns its
 /// key in `ctx.sketches` and the profile selection. The sketch gets the found face's boundary.
 pub(in super::super) fn profile(
@@ -115,8 +155,25 @@ fn push(
     name: String,
 ) -> Result<(), String> {
     let first = faces.first().ok_or(INCOMPLETE)?;
-    let (origin, normal) = (first.origin, first.normal);
-    let (x, y) = frame(normal)?;
+    let (x, y) = frame(first.normal)?;
+    let at = (first.origin, x, y);
+    let carried = Carried {
+        faces,
+        stored: Vec::new(),
+        fill,
+    };
+    queue_at(ctx, at, carried, sketch, name)
+}
+
+/// Queues `carried`, with the origin and axes of its first face.
+fn queue_at(
+    ctx: &mut Context,
+    (origin, x, y): (V3, V3, V3),
+    carried: Carried,
+    sketch: u64,
+    name: String,
+) -> Result<(), String> {
+    let normal = unit(cross(x, y)).ok_or(INCOMPLETE)?;
     ctx.blends.push(
         EntryFace {
             point: origin,
@@ -141,7 +198,7 @@ fn push(
                 inferred_body: false,
                 inferred_point_side: false,
                 datum_entry: false,
-                carried: Some(Carried { faces, fill }),
+                carried: Some(carried),
             },
         }
         .existing(),
@@ -217,7 +274,12 @@ pub(crate) fn find(proof: &Proof, carried: &Carried, replay: &Replay) -> Result<
         return Err("SolidCraft's replay of the history before it has no faces".to_owned());
     }
     let mut chosen = std::collections::BTreeSet::new();
-    let mut owner: Option<usize> = None;
+    let mut owner = match carried.fill {
+        Fill::Body { unnamed } => {
+            Some(stored_owner(&carried.stored, replay).map_err(|why| format!("{unnamed}: {why}"))?)
+        }
+        _ => None,
+    };
     let mut points = Vec::new();
     let mut sketch = None;
     let stated = carried
@@ -287,7 +349,24 @@ pub(crate) fn find(proof: &Proof, carried: &Carried, replay: &Replay) -> Result<
             ("face", json!(points.first().ok_or(INCOMPLETE)?)),
             ("body", json!(name)),
         ]),
+        Fill::Body { .. } => Found::Fields(vec![("body", json!(name))]),
     })
+}
+
+/// The index of the one rebuilt body that has every face of `stored`. A face two bodies share,
+/// or faces found on different bodies, name none.
+fn stored_owner(stored: &[Proof], replay: &Replay) -> Result<usize, String> {
+    let mut owner = None;
+    for face in stored {
+        let (_, found) = prove_selected(face, replay, &mut Vec::new())?;
+        for (body, _) in found {
+            if owner.is_some_and(|known| known != body) {
+                return Err("its faces are found on several rebuilt bodies".to_owned());
+            }
+            owner = Some(body);
+        }
+    }
+    owner.ok_or_else(|| INCOMPLETE.to_owned())
 }
 
 /// The body and index of every rebuilt face that is what `face` states: at least one.

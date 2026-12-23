@@ -19,6 +19,7 @@
   </header>
   {% if card.ok %}
   <p class="outcome">{{ card.outcome }}</p>
+  {% if let Some(line) = card.release %}<p class="muted">{{ line }}</p>{% endif %}
   {% for line in card.assembly_lines %}<p class="muted">{{ line }}</p>{% endfor %}
   {% else %}
   <p class="error">{{ card.outcome }}</p>

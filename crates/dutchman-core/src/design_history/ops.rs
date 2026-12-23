@@ -69,6 +69,7 @@ fn name_step(step: Option<&str>, reason: String) -> String {
         Some("pattern") => "pattern",
         Some("shell") => "shell",
         Some("draft") => "draft",
+        Some("emboss") => "emboss",
         Some("offset") => "offset",
         Some("sheet_metal") => "sheet metal step",
         Some("stored") => "stored body",
@@ -140,7 +141,14 @@ fn project_operation(
             super::helix::curve(payload(operation))
         }
         Some("curve") => Err(curve_refusal(payload(operation))),
-        Some("emboss") => Err("Wrap/emboss is not supported yet: the SolidCraft writer has no matching surface-wrap command".into()),
+        Some("emboss") => super::emboss::project(
+            payload(operation),
+            feature,
+            plan,
+            sketches,
+            binder,
+            &inputs,
+        ),
         Some("sweep") => super::sweep::project(payload(operation), feature, plan, sketches, binder),
         Some("loft") => super::loft::project(payload(operation), feature, plan, sketches, binder),
         Some("helical_sweep") => {
@@ -174,6 +182,11 @@ fn project_operation(
         ),
         Some("hole") => {
             let operation = payload(operation);
+            if let Some(holes) =
+                super::hole::several_sketches(operation, feature, plan, sketches, binder)
+            {
+                return holes;
+            }
             let datum = operation
                 .get("start")
                 .filter(|start| {
@@ -893,7 +906,11 @@ pub(super) fn every_body_operation(
 }
 
 /// Keep a strict subset tied to the feature's own input evaluation.
-fn boolean_subset(output: &Value, feature: &str, plan: &Plan) -> Result<Option<Value>, String> {
+pub(super) fn boolean_subset(
+    output: &Value,
+    feature: &str,
+    plan: &Plan,
+) -> Result<Option<Value>, String> {
     let Some(targets) = output.pointer("/boolean/targets") else {
         return Ok(None);
     };
@@ -2751,10 +2768,24 @@ pub(super) fn extrude(
         } else {
             span
         };
-        let (mut extent, against) = extent::extrude_selected(span, binder, |selection| {
-            extent::datum_plane(selection, plan)
-                .unwrap_or_else(|| extent::faces(Some(selection), feature, plan))
-        })?;
+        // Such an end is a plane at a stored place; the step says so.
+        let stored_plane = std::cell::Cell::new(false);
+        let (mut extent, against) = extent::extrude_between(
+            span,
+            binder,
+            |selection| {
+                extent::datum_plane(selection, plan)
+                    .unwrap_or_else(|| extent::faces(Some(selection), feature, plan))
+            },
+            |selection| {
+                let plane = extent::extended_plane(selection, feature, plan);
+                stored_plane.set(stored_plane.get() || matches!(plane, Some(Ok(_))));
+                plane
+            },
+        )?;
+        if stored_plane.get() {
+            row.insert("source_plane_limit".to_owned(), json!(true));
+        }
         extent::mark_unsettled_offsets(operation, &mut extent, binder)?;
         row.insert("extent".to_owned(), extent);
         if against {
@@ -3797,6 +3828,38 @@ fn between_flat_faces(sample: &Value, topology: &Value) -> bool {
         )
 }
 
+/// Whether a fillet states a radius for every edge set, at least one of them changing between
+/// two ends by a stated law. A fillet read with constant radii alone does not show that its
+/// variable radii were read.
+pub(super) fn states_variable_fillet(operation: &Value) -> bool {
+    let Some(sets) = operation.pointer("/value/sets").and_then(Value::as_array) else {
+        return false;
+    };
+    let size = |set: &Value| set.pointer("/section/size").cloned().unwrap_or_default();
+    let read = |size: &Value| match kind(size) {
+        Some("radius") => size.get("value").is_some_and(|radius| !radius.is_null()),
+        Some("variable") => {
+            size.pointer("/value/law/kind").is_some()
+                && size
+                    .pointer("/value/points")
+                    .and_then(Value::as_array)
+                    .is_some_and(|points| {
+                        points.len() >= 2
+                            && points.iter().all(|point| {
+                                point
+                                    .pointer("/at/value/fraction")
+                                    .is_some_and(|v| !v.is_null())
+                                    && point.get("value").is_some_and(|v| !v.is_null())
+                            })
+                    })
+        }
+        _ => false,
+    };
+    kind(operation) == Some("fillet")
+        && sets.iter().all(|set| read(&size(set)))
+        && sets.iter().any(|set| kind(&size(set)) == Some("variable"))
+}
+
 fn section_weight(set: &Value, binder: &Binder<'_>) -> Result<Option<f64>, String> {
     set.pointer("/section/weight")
         .map(|weight| binder.plain(weight))
@@ -3985,6 +4048,16 @@ pub(super) fn blend_picks(selection: &Value) -> Result<Vec<&Value>, String> {
     if listed.is_empty() || listed.len() > 256 {
         return Err(EMPTY.to_owned());
     }
+    let picks = unaliased(listed)?;
+    if picks.is_empty() {
+        return Err(EMPTY.to_owned());
+    }
+    Ok(picks)
+}
+
+/// The picks that add to a selection: an alias of another adds nothing, and a pick that did
+/// not resolve is refused.
+fn unaliased(listed: Vec<&Value>) -> Result<Vec<&Value>, String> {
     let mut picks = Vec::new();
     for pick in listed {
         match pick.pointer("/resolution/kind").and_then(Value::as_str) {
@@ -4013,9 +4086,6 @@ pub(super) fn blend_picks(selection: &Value) -> Result<Vec<&Value>, String> {
                 )
             }
         }
-    }
-    if picks.is_empty() {
-        return Err(EMPTY.to_owned());
     }
     Ok(picks)
 }
@@ -4056,18 +4126,7 @@ fn rule_seeds(rule: Option<&Value>) -> Result<Vec<&Value>, String> {
         if term.pointer("/rule/kind").and_then(Value::as_str) != Some("explicit") {
             return Err("its edge selection is a rule (edges of faces, loops, or other) whose result is not stated, which is not supported yet".to_owned());
         }
-        match term.pointer("/propagation/kind").and_then(Value::as_str) {
-            Some("off") => {}
-            // SolidCraft's fillet and chamfer run on along tangent edges from the edges they
-            // are given, as the source's blend does, so the seeds are the picks.
-            Some("connected") => connected_by_tangency(term.pointer("/propagation/value"))?,
-            Some("minimal") => {
-                return Err("its edge selection continues past its picks only where it cannot end otherwise, which is not supported yet".to_owned())
-            }
-            _ => {
-                return Err("its edge selection does not state whether it extends past its picks, which is not supported yet".to_owned())
-            }
-        }
+        extends_as_a_blend(term.get("propagation"))?;
         seeds.extend(
             term.get("seeds")
                 .and_then(Value::as_array)
@@ -4075,6 +4134,18 @@ fn rule_seeds(rule: Option<&Value>) -> Result<Vec<&Value>, String> {
         );
     }
     Ok(seeds)
+}
+
+/// Whether a term's propagation is one SolidCraft's blend gives from the edges themselves.
+pub(super) fn extends_as_a_blend(propagation: Option<&Value>) -> Result<(), String> {
+    match propagation.and_then(|p| p.get("kind")).and_then(Value::as_str) {
+        Some("off") => Ok(()),
+        // SolidCraft's fillet and chamfer run on along tangent edges from the edges they are
+        // given, as the source's blend does, so the seeds are the picks.
+        Some("connected") => connected_by_tangency(propagation.and_then(|p| p.get("value"))),
+        Some("minimal") => Err("its edge selection continues past its picks only where it cannot end otherwise, which is not supported yet".to_owned()),
+        _ => Err("its edge selection does not state whether it extends past its picks, which is not supported yet".to_owned()),
+    }
 }
 
 /// Whether a connected propagation is the tangent chain SolidCraft runs a blend on along: one
@@ -4101,7 +4172,11 @@ fn connected_by_tangency(propagation: Option<&Value>) -> Result<(), String> {
     Ok(())
 }
 
-fn blend_edges(selection: &Value, feature: &str, topologies: &[Value]) -> Result<Value, String> {
+pub(super) fn blend_edges(
+    selection: &Value,
+    feature: &str,
+    topologies: &[Value],
+) -> Result<Value, String> {
     // An explicitly unread operand is a known blend with an unresolved pick.
     // Keep its dimensions and kind so the writer can explain the refusal.
     if selection == &json!({"at":{"kind":"input"},"picks":{"kind":"unread"}}) {
@@ -4122,12 +4197,25 @@ fn blend_edges(selection: &Value, feature: &str, topologies: &[Value]) -> Result
     // FreeCAD can ask for every edge of its base shape, or pick a face for all of its edges.
     let freecad = feature.starts_with("fcstd:");
     let every_edge = freecad.then(|| every_edge_of(selection)).flatten();
-    let picks = if every_edge.is_some() {
-        Vec::new()
+    let face_rule = if freecad {
+        None
     } else {
-        blend_picks(selection)?
+        super::face_edges::face_rule(selection).transpose()?
+    };
+    let (picks, faces) = match &face_rule {
+        Some(rule) => (
+            rule.listed
+                .as_ref()
+                .map(blend_picks)
+                .transpose()?
+                .unwrap_or_default(),
+            unaliased(rule.faces.clone())?,
+        ),
+        None if every_edge.is_some() => (Vec::new(), Vec::new()),
+        None => (blend_picks(selection)?, Vec::new()),
     };
     if every_edge.is_none()
+        && face_rule.is_none()
         && selection.pointer("/at/kind").and_then(Value::as_str) == Some("input")
     {
         if let Some(edges) = super::native_picks::generated_edges(&picks) {
@@ -4154,6 +4242,7 @@ fn blend_edges(selection: &Value, feature: &str, topologies: &[Value]) -> Result
     // legacy edge samples. Preserve bounded face picks for proof on the rebuilt
     // body before this blend, rather than demanding absent legacy geometry.
     if every_edge.is_none()
+        && face_rule.is_none()
         && input.is_none_or(|state| {
             state
                 .get("edge_geometry")
@@ -4234,8 +4323,17 @@ fn blend_edges(selection: &Value, feature: &str, topologies: &[Value]) -> Result
             }
         }
     }
+    for pick in faces {
+        for face in super::face_edges::picked_faces(pick, state)? {
+            let around = super::face_edges::boundary(face, pick, state, &edges)?;
+            edges.extend(around.into_iter().map(str::to_owned));
+        }
+    }
     let mut seen = std::collections::HashSet::new();
     edges.retain(|id| seen.insert(id.clone()));
+    if edges.is_empty() {
+        return Err("its edge selection takes the edges of faces that are tangent to their neighbors all around, so the source rounds none of them".to_owned());
+    }
     if expanded && edges.len() > 256 {
         return Err(
             "its picked faces or base shape have more than 256 edges, the blend limit".into(),
@@ -5602,7 +5700,7 @@ mod blend_tests {
         refused(
             rule(
                 term(
-                    json!({"kind":"of","value":{"kind":"edge"}}),
+                    json!({"kind":"of","value":{"kind":"loop"}}),
                     Some(json!({"kind":"off"})),
                 ),
                 json!([]),
@@ -5623,6 +5721,124 @@ mod blend_tests {
         refused(
             json!({"at":{"kind":"input"},"picks":{"kind":"rule","value":{"terms":[],"excluded":[]}}}),
             "empty",
+        );
+    }
+
+    /// A unit cube's top face, `z = 1`, between four side faces. The face `round` leaves it
+    /// tangentially along the edge at `x = 1`: a cylinder of radius 1 about the line `x = 1,
+    /// z = 0`.
+    fn face_state() -> Value {
+        let xyz = |p: [f64; 3]| json!({"x":p[0],"y":p[1],"z":p[2]});
+        let plane =
+            |origin, normal| json!({"kind":"plane","origin":xyz(origin),"normal":xyz(normal)});
+        let edge = |id: &str, a: [f64; 3], b: [f64; 3], faces: [&str; 2]| {
+            let middle = [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2., (a[2] + b[2]) / 2.];
+            json!({"edge":id,"start":xyz(a),"end":xyz(b),"interior":xyz(middle),
+                "tangent":xyz([b[0] - a[0], b[1] - a[1], b[2] - a[2]]),"curve_kind":"line","faces":faces})
+        };
+        let surfaces = [
+            ("top", plane([0., 0., 1.], [0., 0., 1.])),
+            ("front", plane([0., 0., 0.], [0., 1., 0.])),
+            ("back", plane([0., 1., 0.], [0., 1., 0.])),
+            ("left", plane([0., 0., 0.], [1., 0., 0.])),
+            (
+                "round",
+                json!({"kind":"cylinder","origin":xyz([1., 0., 0.]),"axis":xyz([0., 1., 0.]),"radius":1.}),
+            ),
+        ];
+        let faces: Vec<&str> = surfaces.iter().map(|(face, _)| *face).collect();
+        let geometry: Vec<Value> = surfaces
+            .iter()
+            .map(|(face, surface)| json!({"face":face,"surface":surface,"reversed":false}))
+            .collect();
+        json!({"id":"before","input_of":"blend","faces":faces,"face_geometry":geometry,
+        "edges":["f","b","l","r"],
+        "entity_names":[{"entity":{"kind":"face","value":"top"},"name":null,
+            "native":{"codec":"onshape","value":{"kind":"text","value":"T"}}}],
+        "edge_geometry":[
+            edge("f", [0., 0., 1.], [1., 0., 1.], ["top", "front"]),
+            edge("b", [0., 1., 1.], [1., 1., 1.], ["back", "top"]),
+            edge("l", [0., 0., 1.], [0., 1., 1.], ["top", "left"]),
+            edge("r", [1., 0., 1.], [1., 1., 1.], ["top", "round"]),
+        ]})
+    }
+
+    fn face_selection(listed: &[&str], propagation: [Value; 2]) -> Value {
+        let [first, second] = propagation;
+        let face = json!({"target":{"kind":"native","value":{}},
+            "native":{"codec":"onshape","value":{"kind":"text","value":"T"}}});
+        let mut terms = vec![
+            json!({"rule":{"kind":"of","value":{"kind":"edge"}},"seeds":[face],"propagation":second}),
+        ];
+        if !listed.is_empty() {
+            let seeds: Vec<Value> = listed
+                .iter()
+                .map(|id| json!({"target":{"kind":"edge","value":id}}))
+                .collect();
+            terms.insert(
+                0,
+                json!({"rule":{"kind":"explicit"},"seeds":seeds,"propagation":first}),
+            );
+        }
+        json!({"at":{"kind":"input"},"picks":{"kind":"rule","value":{"terms":terms,"excluded":[]}}})
+    }
+
+    #[test]
+    fn a_picked_face_stands_for_the_edges_where_it_meets_its_neighbors_at_an_angle() {
+        let off = || json!({"kind":"off"});
+        let read = |selection: &Value, state: &Value| {
+            blend_edges(selection, "blend", std::slice::from_ref(state))
+        };
+        let state = face_state();
+        // The edge onto the round is smooth, so the source rounds nothing there.
+        let rows = read(&face_selection(&[], [off(), off()]), &state).unwrap();
+        assert_eq!(rows["value"]["edges"], json!(["f", "b", "l"]));
+        // Listed edges and the face's edges are one set.
+        let rows = read(&face_selection(&["l"], [off(), off()]), &state).unwrap();
+        assert_eq!(rows["value"]["edges"], json!(["l", "f", "b"]));
+        // A seam borders its face twice and is no corner.
+        let mut seam = face_state();
+        seam["edge_geometry"][2]["faces"] = json!(["top", "top"]);
+        let rows = read(&face_selection(&[], [off(), off()]), &seam).unwrap();
+        assert_eq!(rows["value"]["edges"], json!(["f", "b"]));
+
+        let refused = |selection: Value, state: &Value, needle: &str| {
+            let message = read(&selection, state).unwrap_err();
+            assert!(message.contains(needle), "{message}");
+        };
+        let chain = json!({"kind":"connected","value":{"continuity":{"kind":"g1"}}});
+        refused(
+            face_selection(&["l"], [off(), chain]),
+            &state,
+            "differently",
+        );
+        let mut unread = face_state();
+        unread["face_geometry"][4]["surface"] = json!({"kind":"nurbs"});
+        refused(
+            face_selection(&[], [off(), off()]),
+            &unread,
+            "tangent to its neighbor",
+        );
+        let mut unnamed = face_state();
+        unnamed["entity_names"] = json!([]);
+        refused(
+            face_selection(&[], [off(), off()]),
+            &unnamed,
+            "does not hold the face T",
+        );
+        let mut open = face_state();
+        open["faces"] = json!(["front", "back", "left", "round"]);
+        refused(
+            face_selection(&[], [off(), off()]),
+            &open,
+            "without its whole boundary",
+        );
+        let mut bare = face_state();
+        bare["edge_geometry"] = json!([]);
+        refused(
+            face_selection(&[], [off(), off()]),
+            &bare,
+            "without its whole boundary",
         );
     }
 
@@ -6582,19 +6798,13 @@ mod boolean_target_tests {
                         super::super::sweep::project(operation, &feature, &plan, &sketches, &binder)
                     }
                 };
-                // A loft row has no target list, so it takes every input body or none.
-                if !complete && *family == "loft" {
-                    let reason = result.unwrap_err();
-                    assert!(reason.contains("only some"), "{family}: {reason}");
-                } else {
-                    let (row, _) = result.unwrap_or_else(|reason| panic!("{family}: {reason}"));
-                    assert_eq!(row.pointer(op), Some(&json!("cut")), "{family}: {row}");
-                    assert_eq!(
-                        row.pointer("/value/targets").is_none(),
-                        complete,
-                        "{family}: {row}"
-                    );
-                }
+                let (row, _) = result.unwrap_or_else(|reason| panic!("{family}: {reason}"));
+                assert_eq!(row.pointer(op), Some(&json!("cut")), "{family}: {row}");
+                assert_eq!(
+                    row.pointer("/value/targets").is_none(),
+                    complete,
+                    "{family}: {row}"
+                );
             }
         }
     }
@@ -7965,6 +8175,98 @@ mod native_sketch_profile_tests {
         d["sketch_entities"] = json!([circle("circle-a", 0.0), circle("circle-b", 1.0)]);
         assert!(run(&d, &selection(Some([0.5, 0.0, 0.0]))).is_err());
     }
+    fn curves_sketch(curves: &[Value]) -> Value {
+        let mut d = design();
+        d["sketches"][0]["loops"] = json!([]);
+        d["sketch_entities"] = curves
+            .iter()
+            .enumerate()
+            .map(|(k, curve)| {
+                json!({"id":format!("curve-{k}"),"sketch":sketch_id(1),"construction":false,
+                    "definition":{"kind":"free","value":curve}})
+            })
+            .collect();
+        d
+    }
+    fn side(from: [f64; 2], to: [f64; 2]) -> Value {
+        json!({"kind":"line","value":{"start":{"u":from[0],"v":from[1]},
+            "end":{"u":to[0],"v":to[1]}}})
+    }
+    /// A slot 6 wide with straight sides 12 long, and its center line when it is `divided`.
+    fn slot_sketch(divided: bool) -> Value {
+        let round = |u: f64, start: f64| {
+            json!({"kind":"arc","value":{"center":{"u":u,"v":0.0},"radius":3.0,
+                "start":start,"end":start + std::f64::consts::PI}})
+        };
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let mut curves = vec![
+            side([0.0, -3.0], [12.0, -3.0]),
+            round(12.0, -quarter),
+            side([12.0, 3.0], [0.0, 3.0]),
+            round(0.0, quarter),
+        ];
+        if divided {
+            curves.push(side([5.0, -3.0], [5.0, 3.0]));
+        }
+        curves_sketch(&curves)
+    }
+    /// The curves around the one region a pick takes.
+    fn outline(row: &Value) -> Vec<String> {
+        let regions = row["value"]["regions"].as_array().unwrap();
+        assert_eq!(regions.len(), 1, "{row}");
+        let mut names: Vec<String> = regions[0]["outer_boundary"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|edge| edge["entity"].as_str().unwrap().to_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_native_pick_takes_the_only_region_of_lines_and_arcs() {
+        for point in [None, Some([6.0, 1.0, 0.0])] {
+            let (row, _) = run(&slot_sketch(false), &selection(point)).unwrap();
+            assert_eq!(outline(&row), ["curve-0", "curve-1", "curve-2", "curve-3"]);
+        }
+        assert!(run(&slot_sketch(false), &selection(Some([6.0, 4.0, 0.0]))).is_err());
+        // An outline with an inner corner is as certain as a convex one.
+        let corners = [
+            [0.0, 0.0],
+            [9.0, 0.0],
+            [9.0, 2.0],
+            [2.0, 2.0],
+            [2.0, 7.0],
+            [0.0, 7.0],
+        ];
+        let sides: Vec<Value> = (0..6)
+            .map(|k| side(corners[k], corners[(k + 1) % 6]))
+            .collect();
+        let bracket = curves_sketch(&sides);
+        let (row, _) = run(&bracket, &selection(None)).unwrap();
+        assert_eq!(outline(&row).len(), 6);
+        assert!(run(&bracket, &selection(Some([1.0, 6.0, 0.0]))).is_ok());
+        assert!(run(&bracket, &selection(Some([6.0, 5.0, 0.0]))).is_err());
+    }
+
+    #[test]
+    fn a_native_pick_among_several_regions_needs_a_point_inside_one() {
+        let divided = slot_sketch(true);
+        assert!(run(&divided, &selection(None))
+            .unwrap_err()
+            .contains("does not identify one proven closed region"));
+        // On the dividing line the point says nothing.
+        assert!(run(&divided, &selection(Some([5.0, 1.0, 0.0]))).is_err());
+        for (u, around) in [
+            (2.0, ["curve-0", "curve-2", "curve-3", "curve-4"]),
+            (11.0, ["curve-0", "curve-1", "curve-2", "curve-4"]),
+        ] {
+            let (row, _) = run(&divided, &selection(Some([u, 1.0, 0.0]))).unwrap();
+            assert_eq!(outline(&row), around);
+        }
+    }
+
     fn spline_sketch(poles: &[[f64; 2]]) -> Value {
         let mut knots = vec![0.0, 0.0];
         knots.extend((0..poles.len() - 1).map(|k| k as f64));

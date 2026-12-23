@@ -896,6 +896,116 @@ fn material_lost_in_the_middle_of_a_history_stops_it_there() {
     }
 }
 
+/// Answers every step with the same bodies, so no step after the first changes anything.
+#[derive(Debug)]
+struct Unchanging {
+    bodies: Value,
+    batch: bool,
+}
+impl SolidCraftEvaluator for Unchanging {
+    fn supports_measured_rollbacks(&self) -> bool {
+        self.batch
+    }
+    fn evaluate(&self, _: &[u8], _: Duration, _: &str) -> Result<Value, String> {
+        Ok(json!({"bodies": self.bodies, "timeline": []}))
+    }
+    fn run(
+        &self,
+        _: &[u8],
+        commands: &[Value],
+        _: Duration,
+        _: &str,
+    ) -> Result<Vec<Value>, String> {
+        assert!(self.batch);
+        Ok(commands
+            .iter()
+            .map(|_| json!({"bodies": self.bodies, "timeline": []}))
+            .collect())
+    }
+}
+
+/// Two 10 mm cubes, 50 mm apart, of which the replay changes neither: its third edit, a
+/// Boolean of the kind `operation`, was given the wrong one. `volumes`: the first cube's in the
+/// source after each step.
+fn wrong_body_walk(operation: &str, volumes: [f64; 3], batch: bool) -> StateWalk {
+    use dutchman_core::design_history::states::measures::StoredBox;
+    let (model, step, mut history) = stated_fixture();
+    history.features[2]["operation"] = json!(operation);
+    for (row, volume) in volumes.into_iter().enumerate() {
+        set_volume(&mut history, row, Some(volume));
+        let state = history.stored_states.get_mut(&row).unwrap();
+        let mut second = state.bodies[0].clone();
+        let bounds = ([50.0, 0.0, 0.0], [60.0, 10.0, 10.0]);
+        second.id = "synthetic:body#2".into();
+        second.bounds = Some(StoredBox {
+            outer: bounds,
+            inner: Some(bounds),
+        });
+        second.volume = Some((1000.0, 0.0));
+        second.centroid = Some(([55.0, 5.0, 5.0], 0.0));
+        state.bodies.push(second);
+    }
+    let cube = |x: f64| {
+        json!({"volume_mm3": 1000.0, "center_of_mass": [x + 5.0, 5.0, 5.0],
+            "bbox": {"min": [x, 0.0, 0.0], "max": [x + 10.0, 10.0, 10.0]}})
+    };
+    SolidCraftWriter::new()
+        .evaluator(std::sync::Arc::new(Unchanging {
+            bodies: json!([cube(0.0), cube(50.0)]),
+            batch,
+        }))
+        .target_version(Some(SolidCraftVersion::default()))
+        .state_walk(&model, &history, &step)
+}
+
+#[test]
+fn a_cut_on_the_wrong_body_stops_the_history_at_the_cut() {
+    for batch in [false, true] {
+        for (operation, what, after) in [
+            // Too small a change for the state after the cut alone to show it: without the state
+            // before it, the history stopped only at the next step.
+            ("cut", "cut", 999.95),
+            ("cut", "cut", 800.0),
+            ("join", "join", 1000.05),
+            ("intersect", "intersection", 800.0),
+        ] {
+            let found = wrong_body_walk(operation, [1000.0, after, 700.0], batch);
+            let (source, reason) = found.stop.unwrap();
+            assert_eq!(source, 1, "{operation} {after}, batch {batch}: {reason}");
+            assert!(
+                reason.contains(&format!(
+                    "Synthetic edit 3: this {what} changes nothing in the rebuilt design, but in \
+                     the source it changes a body's volume from 1000.000000 mm³ to {after:.6} mm³"
+                )),
+                "{reason}"
+            );
+        }
+        // Nothing after the cut differs enough to be noticed either.
+        let found = wrong_body_walk("cut", [1000.0, 999.95, 999.95], batch);
+        assert_eq!(found.stop.unwrap().0, 1);
+    }
+}
+
+#[test]
+fn a_cut_that_removes_nothing_in_the_source_either_stays() {
+    for batch in [false, true] {
+        let found = wrong_body_walk("cut", [1000.0; 3], batch);
+        assert_eq!(found.stop, None);
+        assert_eq!(confirmed(&found), [0, 1, 2]);
+        // A later difference is the later step's.
+        let found = wrong_body_walk("cut", [1000.0, 1000.0, 700.0], batch);
+        let (source, reason) = found.stop.unwrap();
+        assert_eq!(source, 2);
+        assert!(
+            reason.contains("Synthetic edit 4: body differs"),
+            "{reason}"
+        );
+        // An edit that is no Boolean is judged by the state after it alone.
+        let found = wrong_body_walk("new_body", [1000.0, 999.95, 999.95], batch);
+        assert_eq!(found.stop, None);
+    }
+}
+
 #[test]
 fn an_outside_cut_whose_stored_state_disagrees_is_proved_without_it() {
     use history::infer::{Fit, Measure};

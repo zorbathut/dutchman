@@ -197,6 +197,62 @@ fn residuals(sketch: &Sketch, constraint: &Value, v: &[f64]) -> Option<Vec<f64>>
             let d = sub(point(v, y), point(v, x));
             vec![cross(d, sub(point(v, p()?), point(v, x))) / norm(d).max(1e-12)]
         }
+        "pattern_radius" => vec![radius(a()?, v)? - radius(b()?, v)?],
+        "pattern_point" => {
+            let pair = |value: &Value| Some([value.get(0)?.as_f64()?, value.get(1)?.as_f64()?]);
+            let center = match index(constraint, "center") {
+                Some(c) => point(v, c),
+                None => [0.0, 0.0],
+            };
+            let mut offset = pair(constraint.get("offset")?)?;
+            for along in constraint.get("directions")?.as_array()? {
+                if along.is_null() {
+                    continue;
+                }
+                let l = usize::try_from(along.get(0)?.as_u64()?).ok()?;
+                let d = line(sketch.shape(l)?)?;
+                let [u, w] = pair(along.get(1)?)?;
+                let length = norm(d).max(1e-12);
+                offset[0] += (d[0] * u - d[1] * w) / length;
+                offset[1] += (d[1] * u + d[0] * w) / length;
+            }
+            let (sin, cos) = constraint.get("angle")?.as_f64()?.sin_cos();
+            let from = sub(point(v, p()?), center);
+            let to = sub(point(v, q()?), center);
+            vec![
+                to[0] - (from[0] * cos - from[1] * sin) - offset[0],
+                to[1] - (from[0] * sin + from[1] * cos) - offset[1],
+            ]
+        }
+        "symmetric" => {
+            let Shape::Line(x, y) = sketch.shape(index(constraint, "l")?)? else {
+                return None;
+            };
+            let d = sub(point(v, y), point(v, x));
+            let (first, second) = (point(v, p()?), point(v, q()?));
+            let middle = [(first[0] + second[0]) / 2.0, (first[1] + second[1]) / 2.0];
+            let length = norm(d).max(1e-12);
+            vec![
+                cross(d, sub(middle, point(v, x))) / length,
+                dot(d, sub(second, first)) / length,
+            ]
+        }
+        "point_circle_distance" => {
+            let shape = sketch.shape(index(constraint, "c")?)?;
+            vec![norm(sub(point(v, p()?), point(v, centre(shape)?))) - radius(shape, v)?]
+        }
+        "circle_circle_distance" => {
+            let (x, y) = (a()?, b()?);
+            let between = norm(sub(point(v, centre(x)?), point(v, centre(y)?)));
+            let (rx, ry) = (radius(x, v)?, radius(y, v)?);
+            vec![match constraint.get("circles").and_then(Value::as_str) {
+                Some("nested") => {
+                    let start = radius(x, &sketch.start)? - radius(y, &sketch.start)?;
+                    (rx - ry) * start.signum() - between
+                }
+                _ => between - rx - ry,
+            }]
+        }
         "point_on_curve" => {
             let shape = sketch.shape(index(constraint, "c")?)?;
             let at = point(v, p()?);
@@ -529,5 +585,21 @@ mod tests {
             json!({"type": "distance_x", "p": 1, "q": 2, "value": 3.0, "param": "W"}),
         ];
         assert!(holds(&points, &curves, &constraints).is_empty());
+    }
+
+    #[test]
+    fn a_patterned_copy_does_not_stop_the_holds() {
+        let points = vec![
+            json!({"id":"origin","pos":[0.0,0.0],"fixed":true}),
+            json!({"id":"p1","pos":[1.0,1.0],"fixed":false}),
+            json!({"id":"p2","pos":[3.0,1.0],"fixed":false}),
+        ];
+        let constraints = vec![
+            json!({"type":"distance_x","p":0,"q":1,"value":1.0,"param":"W"}),
+            json!({"type":"pattern_point","p":1,"q":2,"center":null,"angle":0.0,
+                "offset":[2.0,0.0],"directions":[null,null]}),
+        ];
+        // The height of the seed is the one freedom; the copy follows it.
+        assert_eq!(holds(&points, &[], &constraints).len(), 1);
     }
 }

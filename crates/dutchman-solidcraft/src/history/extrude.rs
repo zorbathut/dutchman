@@ -57,6 +57,13 @@ pub(super) const AXIAL_NOTE: &str = "_axial_end_note";
 /// history is proven: a blind one-sided join in the profile normal's direction.
 pub(super) const BASE_FACE_LENGTH: &str = "_base_face_length";
 
+/// A curved end face moved by an offset is not proven the same in SolidCraft. The extrude is
+/// kept only when its result matches the source's. Holds the kind of the offset.
+pub(super) const CURVED_OFFSET_RESULT: &str = "_curved_offset_result";
+
+/// Marks an extent holding such an offset until the feature is built. Never written.
+const CURVED_OFFSET: &str = "_curved_offset";
+
 /// A work plane or point end after earlier geometry, until the start height turns it into a
 /// blind distance. Never written.
 const PLANE_END: &str = "_plane_end";
@@ -68,6 +75,26 @@ const UNSETTLED_SIDE: &str = "the file does not state which side of its end obje
 pub(super) fn boolean_targets(
     feature: &Value,
     definition: &Value,
+    ctx: &Context,
+) -> Result<Option<Vec<String>>, String> {
+    scoped_targets(feature, definition, None, ctx)
+}
+
+/// [`boolean_targets`] for a caller that knows every feature written before this one. A target
+/// no earlier step names by itself is then also found as the only body left without a name.
+pub(super) fn boolean_targets_after(
+    feature: &Value,
+    definition: &Value,
+    written: &[Value],
+    ctx: &Context,
+) -> Result<Option<Vec<String>>, String> {
+    scoped_targets(feature, definition, Some(written), ctx)
+}
+
+fn scoped_targets(
+    feature: &Value,
+    definition: &Value,
+    written: Option<&[Value]>,
     ctx: &Context,
 ) -> Result<Option<Vec<String>>, String> {
     let Some(selection) = definition.get("targets") else {
@@ -83,8 +110,47 @@ pub(super) fn boolean_targets(
         return Ok(Some(names));
     }
     super::modify::body_names(feature, selection, ctx)
+        .or_else(|why| {
+            written
+                .and_then(|written| leftover_names(feature, selection, written, ctx))
+                .ok_or(why)
+        })
         .map(Some)
         .map_err(|why| format!("{REASON}: {why}"))
+}
+
+/// The names of the selected bodies of the feature's own input state, one of which only the
+/// names of all the other held bodies give. `None` when a body stays without a proven name.
+fn leftover_names(
+    feature: &Value,
+    selection: &Value,
+    written: &[Value],
+    ctx: &Context,
+) -> Option<Vec<String>> {
+    if selection.get("kind")?.as_str()? != "historical" {
+        return None;
+    }
+    let state = ctx.row(
+        "feature_input_topologies",
+        selection.pointer("/value/state")?.as_str()?,
+    )?;
+    if state.get("input_of")? != feature.get("id")? {
+        return None;
+    }
+    let held = state.get("bodies")?.as_array()?;
+    let selected = selection
+        .pointer("/value/bodies")?
+        .as_array()
+        .filter(|ids| !ids.is_empty() && ids.len() <= 256)?;
+    let mut names: Vec<String> = Vec::with_capacity(selected.len());
+    for body in selected {
+        let name = super::modify::held_body_name(feature, state, held, body, written, ctx)?;
+        if names.contains(&name) {
+            return None;
+        }
+        names.push(name);
+    }
+    Some(names)
 }
 
 /// The names of an input selection whose every body an earlier feature named by the id the
@@ -206,7 +272,7 @@ fn map_ends(
 ) -> Result<Value, String> {
     // The projected selection. It applies, errors included, only where the typed record's
     // targets do not.
-    let scoped_targets = boolean_targets(feature, definition, ctx);
+    let scoped_targets = boolean_targets_after(feature, definition, preceding, ctx);
     let every_input_body =
         definition.get("every_input_body").and_then(Value::as_bool) == Some(true);
     let surface = definition.get("solid").and_then(Value::as_bool) == Some(false);
@@ -721,6 +787,10 @@ fn map_ends(
             sketch.normal,
         )?,
     };
+    let curved_offset = extent.remove(CURVED_OFFSET);
+    if let Some(kind) = curved_offset.as_ref().filter(|_| outside_proof) {
+        return Err(curved_offset_refusal(kind).to_owned());
+    }
     let object_frame = face_profile
         && (extent.contains_key("to")
             || extent.contains_key(PLANE_END)
@@ -1175,6 +1245,9 @@ fn map_ends(
     let targets = match named_step_targets(feature, definition, ctx, operation)? {
         Some(named) => Some(named),
         None => {
+            // A record whose targets are unread or opaque leaves the projected list to decide
+            // below, and a list it cannot resolve refuses the extrude. Do not fall back to
+            // writing no targets there: SolidCraft would then combine with every body it meets.
             // A typed thin extrusion refuses targets it cannot resolve, as it refused every named
             // target before. Other extrudes keep combining with the bodies they meet, as before.
             let targets = match stored_targets(feature, ctx) {
@@ -1337,6 +1410,12 @@ fn map_ends(
     if axial_reduced {
         if let Some(fields) = out.as_object_mut() {
             fields.insert(AXIAL_NOTE.to_owned(), Value::Bool(true));
+        }
+    }
+    if let Some(kind) = curved_offset {
+        if let Some(fields) = out.as_object_mut() {
+            fields.insert(SHAPE_RESULT.to_owned(), Value::Bool(true));
+            fields.insert(CURVED_OFFSET_RESULT.to_owned(), kind);
         }
     }
     if reduced {
@@ -1737,6 +1816,17 @@ fn map_split(
             }
         }
     }
+    // The source's result is the one after both sides, so the last feature carries the check.
+    let first_offset = a
+        .as_object_mut()
+        .and_then(|fields| fields.remove(CURVED_OFFSET_RESULT));
+    if let (Some(kind), Some(fields)) = (first_offset, b.as_object_mut()) {
+        fields.insert(SHAPE_RESULT.to_owned(), Value::Bool(true));
+        fields.insert(CURVED_OFFSET_RESULT.to_owned(), kind);
+        if let Some(first) = a.as_object_mut() {
+            first.remove(SHAPE_RESULT);
+        }
+    }
     if let Some(fields) = a.as_object_mut() {
         let label = name(feature).unwrap_or("Extrude");
         fields.insert("name".to_owned(), json!(format!("{label} (first side)")));
@@ -1909,7 +1999,7 @@ fn object_start_height(
     Ok(height)
 }
 
-fn coincident_face_start(definition: &Value) -> bool {
+pub(super) fn coincident_face_start(definition: &Value) -> bool {
     if definition.pointer("/start/kind").and_then(Value::as_str) != Some("from_face")
         || definition
             .pointer("/start/offset")
@@ -2123,7 +2213,10 @@ fn extent(
         }
         Some("symmetric") => {
             let side = side(feature, extent.get("side"), ctx, normal, travel)?;
-            if matches!(side, Side::ToObject(..) | Side::ToPlane(..)) {
+            if matches!(
+                side,
+                Side::ToObject(..) | Side::ToCurvedObject(..) | Side::ToPlane(..)
+            ) {
                 return Err("a symmetric extrude to an object is not supported yet".to_owned());
             }
             out.insert("direction".to_owned(), json!("symmetric"));
@@ -2431,7 +2524,10 @@ fn same_side_span(extent: Option<&Value>, forward: bool) -> Result<Option<(f64, 
 enum Side {
     Blind(f64),
     ThroughAll,
+    /// Through this point of a face, with SolidCraft's offset from it.
     ToObject([f64; 3], Option<f64>),
+    /// Through this point of a curved face, with an offset only the result can prove.
+    ToCurvedObject([f64; 3], f64, CurvedOffset),
     /// A parallel work plane or point after earlier geometry, through this point, and how much
     /// farther along the travel the end lies.
     ToPlane([f64; 3], f64),
@@ -2481,36 +2577,38 @@ fn side(
                     );
                 }
             }
-            // The face moved along its own normals. A positive offset lies farther along the
-            // travel, whichever way the face looks. SolidCraft's To Object offset is the same for
-            // a plane at any slant, so the number stays as stated.
-            let distance =
-                if termination.get("offset_kind").and_then(Value::as_str) == Some("distance") {
-                    Some(
-                        number(termination.get("offset"))
-                            .ok_or("its normal object offset is malformed")?,
-                    )
-                } else {
-                    None
-                };
-            if distance.is_some_and(|offset| offset != 0.0) {
-                refuse_curved_offset(feature, selection, ctx)?;
-            }
-            let point = match super::faces::end_pick(
+            let distance = termination.get("offset_kind").and_then(Value::as_str)
+                == Some("distance")
+                && number(termination.get("offset")).is_some_and(|offset| offset != 0.0);
+            let (point, surface) = match super::faces::end_pick(
                 ctx,
                 feature,
                 selection,
                 normal,
                 crate::VersionGate::SlantedFaceExtent.supported(ctx.target_version),
             ) {
-                Ok(point) => point,
+                Ok(end) => end,
                 Err(why) => {
-                    // Without an offset, a curved face is an ordinary end.
-                    if let Some(offset) = distance.filter(|offset| {
-                        *offset != 0.0 || super::faces::start_plane(ctx, feature, selection).is_ok()
-                    }) {
+                    // A distance from a face that is not curved can still be measured from its
+                    // plane. Without an offset, a curved face is an ordinary end.
+                    let curved = distance
+                        .then(|| curved_carrier(feature, selection, ctx))
+                        .flatten();
+                    let offset = number(termination.get("offset")).filter(|offset| {
+                        termination.get("offset_kind").and_then(Value::as_str) == Some("distance")
+                            && curved.is_none()
+                            && (*offset != 0.0
+                                || super::faces::start_plane(ctx, feature, selection).is_ok())
+                    });
+                    if let Some(offset) = offset {
                         return normal_offset_plane(feature, selection, offset, ctx, normal, &why);
                     }
+                    let name_offset = |why: String| match &curved {
+                        Some(kind) => format!(
+                            "a normal offset of a {kind} extent face is not supported yet: {why}"
+                        ),
+                        None => why,
+                    };
                     let historical = selection
                         .filter(|s| s.get("kind").and_then(Value::as_str) == Some("historical"))
                         .and_then(|s| s.get("value"));
@@ -2542,26 +2640,31 @@ fn side(
                         } else {
                             super::faces::curved(ctx, feature, selection)
                         };
-                        return Err(why);
+                        return Err(name_offset(why));
                     };
                     if let Some(point) =
                         super::face_profile::axial_cylinder_end(feature, value, ctx, travel)
                             .inspect_err(|_| {
                                 ctx.curved_end = true;
-                            })?
+                            })
+                            .map_err(name_offset)?
                     {
                         return Ok(Side::ToPlane(point, 0.0));
                     }
-                    super::face_profile::cylinder_end(feature, value, ctx, travel).inspect_err(
-                        |_| {
+                    let point = super::face_profile::cylinder_end(feature, value, ctx, travel)
+                        .inspect_err(|_| {
                             ctx.curved_end = true;
-                        },
-                    )?
+                        })
+                        .map_err(name_offset)?;
+                    (point, super::faces::EndSurface::Curved)
                 }
             };
             // ToShape carries only a face selection in CADIR; it has no offset or flip.
             // Keep the same face proof and replay checks as a ToFace termination.
-            Ok(Side::ToObject(point, number(termination.get("offset"))))
+            Ok(match to_face_offset(termination, surface, travel)? {
+                (Some(offset), Some(unproven)) => Side::ToCurvedObject(point, offset, unproven),
+                (offset, _) => Side::ToObject(point, offset),
+            })
         }
         Some("to_offset_surface") => offset_end::side(termination, ctx, travel)
             .map(|(point, offset)| Side::ToObject(point, Some(offset)))
@@ -2631,6 +2734,94 @@ fn extended_side(
     plane_end(point, offset, ctx)
 }
 
+/// Why a distance from a curved face stops the extrude.
+pub(super) const CURVED_DISTANCE: &str = "a normal offset of a curved extent face is not supported yet: the source's finished body does not prove that SolidCraft gives the same result";
+
+/// Why a translated offset from a curved face stops the extrude.
+pub(super) const CURVED_TRANSLATION: &str = "an extrude ending at a curved face moved along the extrude direction is not supported yet: SolidCraft offsets a curved face along its own normals, and the source's finished body does not prove the same result";
+
+/// The kind of an offset from a curved face that only the extrude's result can prove.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum CurvedOffset {
+    Distance,
+    Translated,
+}
+
+impl CurvedOffset {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Distance => "distance",
+            Self::Translated => "translated",
+        }
+    }
+}
+
+/// The reason for an unproven offset from a curved face, by the kind its marker holds.
+pub(super) fn curved_offset_refusal(kind: &Value) -> &'static str {
+    if kind.as_str() == Some(CurvedOffset::Distance.name()) {
+        CURVED_DISTANCE
+    } else {
+        CURVED_TRANSLATION
+    }
+}
+
+/// SolidCraft's To Object offset for an end at the face `surface`, on a side that runs along
+/// `travel`, and whether only the extrude's result can prove it. This is the one place where
+/// the kind of a source offset turns into a length.
+///
+/// SolidCraft moves the face along its own normals, and counts a positive offset farther along
+/// the travel whichever way the face looks. Every kind here is positive farther along the
+/// travel too, so no sign changes with the side the face is seen from. A pinned plane parallel
+/// to the sketch needs none of this: both kinds move it alike.
+fn to_face_offset(
+    termination: &Value,
+    surface: super::faces::EndSurface,
+    travel: [f64; 3],
+) -> Result<(Option<f64>, Option<CurvedOffset>), String> {
+    use super::faces::EndSurface;
+    let stated = number(termination.get("offset"));
+    let unproven = |kind| {
+        (surface == EndSurface::Curved && stated.is_some_and(|offset| offset != 0.0))
+            .then_some(kind)
+    };
+    match termination.get("offset_kind") {
+        // No kind: the end states no offset of its own, so the number is zero or absent.
+        None => Ok((stated, None)),
+        Some(kind) => match kind.as_str() {
+            // "distance": how far the face moved along its own normals. That is SolidCraft's
+            // own measure, so the number is the offset as it is, on a flat face at any slant.
+            // A curved face needs the result to prove it.
+            Some("distance") => {
+                let offset = stated.ok_or("its normal object offset is malformed")?;
+                Ok((Some(offset), unproven(CurvedOffset::Distance)))
+            }
+            // "translated": how far the face moved along the travel. A flat face moved by `d`
+            // along its normal is met `d / cos` farther along the travel, with `cos` the
+            // positive cosine between the two, so the same end needs `offset * cos`. A curved
+            // face moved this way has no equal offset, so the result has to prove it.
+            Some("translated") => {
+                let offset = stated.ok_or("its translated object offset is malformed")?;
+                let written = match surface {
+                    EndSurface::Flat(normal) if offset != 0.0 => {
+                        let cos = normal
+                            .map(|normal| dot(normal, travel).abs())
+                            .filter(|cos| cos.is_finite())
+                            .ok_or("its end face has an offset and no resolved direction; it is not supported yet")?;
+                        if cos >= super::faces::PARALLEL_FACE {
+                            offset
+                        } else {
+                            offset * cos
+                        }
+                    }
+                    _ => offset,
+                };
+                Ok((Some(written), unproven(CurvedOffset::Translated)))
+            }
+            _ => Err(format!("its object offset is not supported yet ({kind})")),
+        },
+    }
+}
+
 fn put(out: &mut Map<String, Value>, side: Side, key: &str) {
     match side {
         Side::Blind(length) => {
@@ -2642,6 +2833,10 @@ fn put(out: &mut Map<String, Value>, side: Side, key: &str) {
             if let Some(offset) = offset {
                 out.insert("to_offset".to_owned(), json!(mm(offset)));
             }
+        }
+        Side::ToCurvedObject(point, offset, kind) => {
+            put(out, Side::ToObject(point, Some(offset)), key);
+            out.insert(CURVED_OFFSET.to_owned(), json!(kind.name()));
         }
         Side::ThroughAll => {
             out.insert(key.to_owned(), json!("0 mm"));
@@ -2657,31 +2852,20 @@ fn put(out: &mut Map<String, Value>, side: Side, key: &str) {
     }
 }
 
-/// Stops an end at an offset along the normals of a curved face: SolidCraft's To Object offset
-/// is not proven the same there.
-fn refuse_curved_offset(
-    feature: &Value,
-    selection: Option<&Value>,
-    ctx: &mut Context,
-) -> Result<(), String> {
+/// What the end face is called when it is not flat.
+fn curved_carrier(feature: &Value, selection: Option<&Value>, ctx: &Context) -> Option<String> {
     let historical = selection
         .filter(|s| s.get("kind").and_then(Value::as_str) == Some("historical"))
         .and_then(|s| s.get("value"));
-    let stated = super::faces::historical_surface(ctx, feature, historical)
-        .filter(|kind| *kind != "plane")
-        .map(str::to_owned);
-    if stated.is_none()
-        && !super::faces::curved(ctx, feature, selection)
-        && !historical
-            .is_some_and(|value| super::face_profile::is_cylinder_end(feature, value, ctx))
-    {
-        return Ok(());
+    let stated =
+        super::faces::historical_surface(ctx, feature, historical).filter(|kind| *kind != "plane");
+    if let Some(kind) = stated {
+        return Some(kind.to_owned());
     }
-    ctx.curved_end = true;
-    Err(format!(
-        "a normal offset of a {} extent face is not supported yet",
-        stated.as_deref().unwrap_or("curved")
-    ))
+    (super::faces::curved(ctx, feature, selection)
+        || historical
+            .is_some_and(|value| super::face_profile::is_cylinder_end(feature, value, ctx)))
+    .then(|| "curved".to_owned())
 }
 
 /// The end at an offset from a face that cannot be picked, for the reason `why`. Its input state
@@ -3067,6 +3251,64 @@ mod tests {
         ctx.generated_bodies
             .push((("other".into(), made[1].into()), "Body 2".into()));
         assert!(boolean_targets(&consumer, &targets(&made[1..]), &ctx).is_err());
+    }
+
+    #[test]
+    fn a_target_no_step_names_is_the_only_body_left_without_a_name() {
+        // The first step's result lists a second body, so it alone names neither.
+        let made = |step: &str, body: &str| {
+            json!({"id": format!("r:{step}"), "output_of": step,
+                "members": [{"kind": "body", "id": body}]})
+        };
+        let mut model = json!({"features": [
+                {"id": "f:one", "ordinal": 1, "outputs": ["end-one"]},
+                {"id": "f:two", "ordinal": 2, "outputs": ["end-two"]},
+                {"id": "f:cut", "ordinal": 3, "outputs": []}],
+            "bodies": [{"id": "end-one"}, {"id": "end-two"}],
+            "feature_input_topologies": [
+                {"id": "s", "input_of": "f:cut", "bodies": ["one", "two"]}],
+            "feature_result_topologies": [made("f:one", "one"), made("f:two", "two")]});
+        model["feature_result_topologies"][0]["members"] =
+            json!([{"kind": "body", "id": "one"}, {"kind": "body", "id": "spare"}]);
+        let names = |bodies: &[&str], written: Option<&[Value]>, more: bool| {
+            let mut ctx = Context::testing(&model);
+            ctx.target_version = crate::SolidCraftVersion::V0_69_0;
+            for step in ["f:one", "f:two"] {
+                ctx.feature_names.insert(step.into(), step.into());
+            }
+            ctx.named_bodies.extend([
+                ("end-one".into(), "Body 1".into()),
+                ("end-two".into(), "Body 2".into()),
+            ]);
+            if more {
+                ctx.named_bodies.push(("end-three".into(), "Body 3".into()));
+            }
+            let definition = json!({"targets": {"kind": "historical",
+                "value": {"state": "s", "bodies": bodies}}});
+            let feature = json!({"id": "f:cut", "ordinal": 3});
+            match written {
+                Some(written) => boolean_targets_after(&feature, &definition, written, &ctx),
+                None => boolean_targets(&feature, &definition, &ctx),
+            }
+        };
+        let one = Some(vec!["Body 1".to_owned()]);
+        assert_eq!(names(&["one"], Some(&[]), false), Ok(one));
+        assert_eq!(
+            names(&["one", "two"], Some(&[]), false),
+            Ok(Some(vec!["Body 1".to_owned(), "Body 2".to_owned()]))
+        );
+        // Without the steps written before it, a name left over may be that of a body that is
+        // gone. Two names left, or a body picked twice or not held, settle nothing either.
+        for refused in [
+            names(&["one"], None, false),
+            names(&["one"], Some(&[]), true),
+            names(&["one", "one"], Some(&[]), false),
+            names(&["other"], Some(&[]), false),
+        ] {
+            assert!(refused
+                .unwrap_err()
+                .starts_with("a Boolean targeting only some input bodies is not supported yet"));
+        }
     }
 
     #[test]
@@ -3598,6 +3840,59 @@ mod tests {
                 "{key}"
             );
         }
+    }
+
+    #[test]
+    fn each_offset_kind_gives_its_own_to_face_offset() {
+        use super::super::faces::EndSurface;
+        let up = [0.0, 0.0, 1.0];
+        let written = |kind: &str, offset: f64, surface, travel| {
+            let end = json!({"offset": offset, "offset_kind": kind});
+            to_face_offset(&end, surface, travel).unwrap()
+        };
+        for degrees in [30.0_f64, 60.0] {
+            let (sin, cos) = degrees.to_radians().sin_cos();
+            for face in [[0.0, sin, cos], [0.0, -sin, -cos]] {
+                let flat = EndSurface::Flat(Some(face));
+                for travel in [up, [0.0, 0.0, -1.0]] {
+                    for offset in [2.0, -2.0] {
+                        assert_eq!(
+                            written("distance", offset, flat, travel),
+                            (Some(offset), None)
+                        );
+                        // cos 30 = 0.8660254, cos 60 = 0.5.
+                        let (moved, unproven) = written("translated", offset, flat, travel);
+                        assert!((moved.unwrap() - offset * cos).abs() < 1e-12);
+                        assert_eq!(unproven, None);
+                    }
+                }
+            }
+        }
+        for face in [up, [0.0, 0.0, -1.0]] {
+            let flat = EndSurface::Flat(Some(face));
+            assert_eq!(written("translated", -0.3, flat, up), (Some(-0.3), None));
+        }
+        for (kind, unproven) in [
+            ("distance", CurvedOffset::Distance),
+            ("translated", CurvedOffset::Translated),
+        ] {
+            assert_eq!(
+                written(kind, 2.0, EndSurface::Curved, up),
+                (Some(2.0), Some(unproven))
+            );
+            assert_eq!(
+                written(kind, 0.0, EndSurface::Curved, up),
+                (Some(0.0), None)
+            );
+        }
+        let unplaced = EndSurface::Flat(None);
+        assert_eq!(written("translated", 0.0, unplaced, up), (Some(0.0), None));
+        let end = json!({"offset": 1.0, "offset_kind": "translated"});
+        assert!(to_face_offset(&end, unplaced, up).is_err());
+        let end = json!({"offset": 1.0, "offset_kind": "angle"});
+        assert!(to_face_offset(&end, unplaced, up)
+            .unwrap_err()
+            .contains("angle"));
     }
 
     #[test]
@@ -4940,6 +5235,7 @@ mod open_cut_tests {
                 ))
             },
             |_, _, _| Ok(super::super::infer::Fit::Unknown),
+            |_, _| Err(String::new()),
         );
         assert_eq!(
             checked,

@@ -99,28 +99,7 @@ impl SolidCraftEvaluator for CliEvaluator {
         {
             return self.evaluate(design, timeout, label);
         }
-        let command = serde_json::json!({"command":"document.inspect","params":{"measure":true}});
-        let measured = match self.run(
-            design,
-            &[command],
-            if timeout == Duration::MAX {
-                timeout
-            } else {
-                timeout.min(Duration::from_secs(30))
-            },
-            label,
-        ) {
-            Err(why) if transport_stop(&why) => return Err(why),
-            result => result.ok(),
-        };
-        let measured = measured
-            .filter(|results| results.len() == 1)
-            .and_then(|mut results| results.pop())
-            .filter(crate::verify::measured_evaluation);
-        if let Some(result) = measured {
-            return Ok(result);
-        }
-        self.evaluate(design, timeout, label)
+        measure_within(self, design, timeout, label)
     }
 
     fn import_warnings(&self, step: &[u8], timeout: Duration, label: &str) -> Option<Vec<String>> {
@@ -143,6 +122,47 @@ impl SolidCraftEvaluator for CliEvaluator {
         std::fs::write(&input, design).map_err(|err| format!("cannot stage the design: {err}"))?;
         crate::verify::run_script_until(&self.path, deadline, dir.path(), label, &input, commands)
     }
+}
+
+/// The part of a check's time that its measured inspection adds to the full evaluation's.
+#[cfg(not(target_family = "wasm"))]
+const INSPECTION_TIME: Duration = Duration::from_secs(30);
+
+/// Measures `design` with one inspection, and with a full evaluation only when the inspection
+/// gave no usable measurement. Both starts share one deadline, so a slow first start may use
+/// the time of both, and one that ran out of time is never followed by a second.
+#[cfg(not(target_family = "wasm"))]
+fn measure_within(
+    cli: &(impl SolidCraftEvaluator + ?Sized),
+    design: &[u8],
+    timeout: Duration,
+    label: &str,
+) -> Result<Value, String> {
+    let started = dutchman_core::time::Instant::now();
+    let shared = timeout.saturating_add(timeout.min(INSPECTION_TIME));
+    // The time of the whole check, not only what was left for its last start.
+    let whole = |why: String| whole_check(why, started.elapsed());
+    let command = serde_json::json!({"command":"document.inspect","params":{"measure":true}});
+    let measured = match cli.run(design, &[command], shared, label) {
+        Err(why) if transport_stop(&why) => return Err(whole(why)),
+        result => result.ok(),
+    };
+    let measured = measured
+        .filter(|results| results.len() == 1)
+        .and_then(|mut results| results.pop())
+        .filter(crate::verify::measured_evaluation);
+    if let Some(result) = measured {
+        return Ok(result);
+    }
+    let left = if timeout == Duration::MAX {
+        timeout
+    } else {
+        shared.saturating_sub(started.elapsed())
+    };
+    if left.is_zero() {
+        return Err(ran_out(started.elapsed()));
+    }
+    cli.evaluate(design, left, label).map_err(whole)
 }
 
 // Keep the existing CLI-focused tests calling the shared proof functions.
@@ -688,12 +708,59 @@ mod reuse_tests {
 }
 
 fn transport_stop(why: &str) -> bool {
+    out_of_time(why) || why.to_ascii_lowercase().contains("low on memory")
+}
+
+/// The code of a loss that says what was left unchecked because a time limit ran out.
+pub(crate) const OUT_OF_TIME: &str = "verification/out-of-time";
+
+/// How [`ran_out`] starts.
+const RAN_OUT: &str = "SolidCraft ran out of time after ";
+
+/// How [`ran_out`] ends.
+const RAN_OUT_END: &str = " s; on a faster or less busy computer it may convert";
+
+/// What a step or check says when its time limit ran out after `time`: nothing was shown about
+/// the design, neither that it is right nor that it is wrong or not supported.
+pub(crate) fn ran_out(time: Duration) -> String {
+    format!("{RAN_OUT}{:.0}{RAN_OUT_END}", time.as_secs_f64())
+}
+
+/// Whether `why`, from this program or from a host's evaluator, says that a time limit ran out.
+pub(crate) fn out_of_time(why: &str) -> bool {
     let text = why.to_ascii_lowercase();
-    text.contains("timed out")
-        || text.contains("timeout")
-        || text.contains("time limit")
-        || text.contains("time allowed")
-        || text.contains("low on memory")
+    [
+        "ran out of time",
+        "timed out",
+        "timeout",
+        "time limit",
+        "time allowed",
+    ]
+    .iter()
+    .any(|said| text.contains(said))
+}
+
+/// `why`, or only [`ran_out`] when it says in other words that a time limit ran out: those
+/// words can name a file.
+pub(crate) fn in_own_words(why: String, time: Duration) -> String {
+    let ours = why
+        .strip_prefix(RAN_OUT)
+        .and_then(|rest| rest.strip_suffix(RAN_OUT_END))
+        .is_some_and(|seconds| seconds.bytes().all(|byte| byte.is_ascii_digit()));
+    if ours || !out_of_time(&why) {
+        why
+    } else {
+        ran_out(time)
+    }
+}
+
+/// As [`in_own_words`], where `time` is that of a whole check with several starts.
+pub(crate) fn whole_check(why: String, time: Duration) -> String {
+    if out_of_time(&why) {
+        ran_out(time)
+    } else {
+        why
+    }
 }
 
 /// Geometry decisions are counted construction work, not deadline-limited verification.
@@ -713,7 +780,9 @@ impl Proof {
         if let Some(why) = self.failed.get() {
             return Err(why.clone());
         }
-        let result = crate::verify::construction(run);
+        let started = dutchman_core::time::Instant::now();
+        let result =
+            crate::verify::construction(run).map_err(|why| in_own_words(why, started.elapsed()));
         if let Err(why) = &result {
             if transport_stop(why) || why.contains("signal: 9") {
                 let _ = self.failed.set(format!(
@@ -785,5 +854,135 @@ impl<E: SolidCraftEvaluator + ?Sized> SolidCraftEvaluator for Counted<'_, E> {
     ) -> Result<Vec<Value>, String> {
         self.work.charge()?;
         self.evaluator.run(design, commands, timeout, label)
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod deadline_tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    /// A made-up SolidCraft that records its starts with the time each was given.
+    #[derive(Debug)]
+    struct Starts {
+        seen: Mutex<Vec<(&'static str, Duration)>>,
+        /// How long each start takes.
+        takes: Duration,
+        inspection: Result<Value, String>,
+    }
+
+    impl Starts {
+        fn new(takes: Duration, inspection: Result<Value, String>) -> Self {
+            Self {
+                seen: Mutex::default(),
+                takes,
+                inspection,
+            }
+        }
+
+        fn start(&self, command: &'static str, given: Duration) -> Result<(), String> {
+            self.seen.lock().unwrap().push((command, given));
+            std::thread::sleep(self.takes.min(given));
+            if self.takes >= given {
+                return Err(ran_out(given));
+            }
+            Ok(())
+        }
+
+        fn commands(&self) -> Vec<&'static str> {
+            self.seen.lock().unwrap().iter().map(|s| s.0).collect()
+        }
+    }
+
+    impl SolidCraftEvaluator for Starts {
+        fn evaluate(&self, _: &[u8], given: Duration, _: &str) -> Result<Value, String> {
+            self.start("eval", given)?;
+            Ok(cube())
+        }
+        fn run(
+            &self,
+            _: &[u8],
+            _: &[Value],
+            given: Duration,
+            _: &str,
+        ) -> Result<Vec<Value>, String> {
+            self.start("run", given)?;
+            self.inspection.clone().map(|answer| vec![answer])
+        }
+    }
+
+    fn cube() -> Value {
+        json!({"bodies": [{"name": "Cube", "volume_mm3": 1000.0, "area_mm2": 600.0,
+            "bbox": {"min": [0, 0, 0], "max": [10, 10, 10]}}], "timeline": []})
+    }
+
+    #[test]
+    fn a_design_answered_at_once_is_opened_once() {
+        let cli = Starts::new(Duration::ZERO, Ok(cube()));
+        let answer = measure_within(&cli, b"design", Duration::from_secs(120), "opening");
+        assert_eq!(answer, Ok(cube()));
+        // The one start may use the time of both.
+        let seen = cli.seen.lock().unwrap().clone();
+        assert_eq!(seen, [("run", Duration::from_secs(150))]);
+    }
+
+    #[test]
+    fn a_slow_first_start_leaves_the_second_what_is_left_of_one_deadline() {
+        let takes = Duration::from_millis(50);
+        let cli = Starts::new(takes, Err("synthetic refusal".to_owned()));
+        let answer = measure_within(&cli, b"design", Duration::from_secs(10), "opening");
+        assert_eq!(answer, Ok(cube()));
+        let seen = cli.seen.lock().unwrap().clone();
+        assert_eq!(cli.commands(), ["run", "eval"]);
+        assert_eq!(seen[0].1, Duration::from_secs(20));
+        assert!(seen[1].1 <= Duration::from_secs(20) - takes, "{seen:?}");
+        assert!(seen[1].1 > Duration::from_secs(10), "{seen:?}");
+    }
+
+    #[test]
+    fn a_first_start_slower_than_its_old_share_still_answers() {
+        // Longer than the evaluation's own limit, within that of both starts.
+        let cli = Starts::new(Duration::from_millis(600), Ok(cube()));
+        let answer = measure_within(&cli, b"design", Duration::from_millis(500), "opening");
+        assert_eq!(answer, Ok(cube()));
+        assert_eq!(cli.commands(), ["run"]);
+    }
+
+    #[test]
+    fn a_design_whose_time_ran_out_is_not_opened_again_and_says_so() {
+        let cli = Starts::new(Duration::from_secs(60), Ok(cube()));
+        let why =
+            measure_within(&cli, b"design", Duration::from_millis(20), "opening").unwrap_err();
+        assert_eq!(cli.commands(), ["run"]);
+        assert!(
+            why.starts_with("SolidCraft ran out of time after ")
+                && why.ends_with(" s; on a faster or less busy computer it may convert"),
+            "{why}"
+        );
+        assert!(out_of_time(&why) && transport_stop(&why));
+    }
+
+    #[test]
+    fn work_without_a_deadline_stays_without_one() {
+        let cli = Starts::new(Duration::ZERO, Err("synthetic refusal".to_owned()));
+        measure_within(&cli, b"design", Duration::MAX, "opening").unwrap();
+        let seen = cli.seen.lock().unwrap().clone();
+        assert_eq!(seen, [("run", Duration::MAX), ("eval", Duration::MAX)]);
+    }
+
+    #[test]
+    fn a_host_s_own_words_for_its_time_limit_are_replaced_by_ours() {
+        let time = Duration::from_secs(90);
+        let said = "cannot read /made-up/folder/a.sc: timed out";
+        assert_eq!(in_own_words(said.to_owned(), time), ran_out(time));
+        assert_eq!(whole_check(said.to_owned(), time), ran_out(time));
+        let led = format!("{} (/made-up/folder/a.sc)", ran_out(time));
+        assert_eq!(in_own_words(led, time), ran_out(time));
+        // Said once, and never of anything else.
+        assert_eq!(in_own_words(ran_out(time), Duration::ZERO), ran_out(time));
+        let memory = "the computer was running low on memory";
+        assert_eq!(in_own_words(memory.to_owned(), time), memory);
     }
 }

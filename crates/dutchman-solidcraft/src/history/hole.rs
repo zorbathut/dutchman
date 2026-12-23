@@ -327,7 +327,9 @@ pub(crate) fn map(
         }
     }
     if let (Some(targets), Some(fields)) = (targets, out.as_object_mut()) {
-        fields.insert("targets".to_owned(), json!(targets));
+        // SolidCraft's hole has no `targets` of its own: it cuts the feature's participants, and
+        // without them every body of its component.
+        fields.insert("participants".to_owned(), json!(targets));
     }
     let plain = (first_faces.len() > 1).then(|| (out.clone(), tapped.clone()));
     let end = HoleEnd { wall, depth, to };
@@ -2767,6 +2769,37 @@ mod tests {
     }
 
     #[test]
+    fn a_radial_hole_starts_on_a_stated_round_wall_without_a_seam() {
+        let xyz = |x: f64, y: f64, z: f64| json!({"x": x, "y": y, "z": z});
+        let rim = |name: &str, z: f64| {
+            json!({"edge": name, "faces": ["wall"], "start": xyz(4.0, 0.0, z),
+                "interior": xyz(-4.0, 0.0, z), "end": xyz(4.0, 0.0, z),
+                "tangent": xyz(0.0, 1.0, 0.0)})
+        };
+        let model = json!({"feature_input_topologies": [{"id": "before", "input_of": "hole",
+            "faces": ["wall"], "edge_geometry": [rim("low", 0.0), rim("high", 12.0)],
+            "face_geometry": [{"face": "wall", "reversed": false, "surface": {
+                "kind": "cylinder", "origin": xyz(0.0, 0.0, 0.0), "axis": xyz(0.0, 0.0, 1.0),
+                "ref_direction": xyz(1.0, 0.0, 0.0), "radius": 4.0}}]}]});
+        let feature = json!({"id": "hole", "ordinal": 1});
+        let mut ctx = Context::testing(&model);
+        ctx.target_version = crate::SolidCraftVersion::V0_60_0;
+        let mut drilled = |position: Value, direction: Value| {
+            let definition = hole(json!({"profile": null,
+                "face": {"kind": "historical", "value": {"state": "before", "faces": ["wall"]}},
+                "placements": [{"kind": "directed", "position": position,
+                    "direction": direction}]}));
+            placement(&feature, &definition, &mut ctx)
+        };
+        let (position, direction, _) = drilled(xyz(0.0, -4.0, 5.0), xyz(0.0, 1.0, 0.0)).unwrap();
+        assert_eq!(position, [0.0, -4.0, 5.0]);
+        assert_eq!(direction, [0.0, 1.0, 0.0]);
+        // Past the rim, and away from the axis, is not into this wall.
+        assert!(drilled(xyz(0.0, -4.0, 13.0), xyz(0.0, 1.0, 0.0)).is_err());
+        assert!(drilled(xyz(0.0, -4.0, 5.0), xyz(0.0, -1.0, 0.0)).is_err());
+    }
+
+    #[test]
     fn saved_circular_extrusion_proves_entries_without_using_final_trims() {
         let mut model = json!({
             "features": [{"id":"base", "ordinal":0, "definition":{"kind":"operation", "value":{"kind":"extrude", "value":{
@@ -3178,7 +3211,8 @@ mod tests {
     fn an_explicit_hole_target_list_names_only_its_bodies() {
         let definition = hole(json!({"targets": {"kind": "bodies", "value": ["second"]}}));
         let row = mapped_for("0.69.0", &definition).unwrap();
-        assert_eq!(row["targets"], json!(["Second"]));
+        assert_eq!(row["participants"], json!(["Second"]));
+        assert!(row.get("targets").is_none());
     }
 
     #[test]
@@ -3536,7 +3570,18 @@ mod tests {
 
     #[test]
     fn an_outward_inferred_hole_takes_the_side_control_from_0_69() {
-        for (version, outward) in [("0.68.0", false), ("0.69.0", true)] {
+        // Only the inferred entry gives a blind hole the control. A directed through-all hole
+        // has it from the older gate of its own, inferred or not.
+        let (blind, through) = (
+            json!({"kind": "blind", "length": 6.0}),
+            json!({"kind": "through_all"}),
+        );
+        for (version, extent, outward) in [
+            ("0.68.0", &blind, false),
+            ("0.69.0", &blind, true),
+            ("0.59.0", &through, false),
+            ("0.68.0", &through, true),
+        ] {
             let model = json!({"features": [
                 {"id": "box", "ordinal": 0, "definition": {"kind": "operation", "value": {
                     "kind": "block", "value": {"op": "new_body", "dimensions": [10.0, 10.0, 10.0],
@@ -3547,9 +3592,11 @@ mod tests {
             ctx.target_version = version.parse().unwrap();
             ctx.feature_names
                 .insert("box".to_owned(), "Box1".to_owned());
-            let definition = hole(json!({"profile":null,"infer_target_face":true,
+            let definition = hole(
+                json!({"profile":null,"infer_target_face":true,"extent":extent,
                 "placements":[{"kind":"directed","position":{"x":3.0,"y":4.0,"z":10.0},
-                    "direction":{"x":0.0,"y":0.0,"z":1.0}}]}));
+                    "direction":{"x":0.0,"y":0.0,"z":1.0}}]}),
+            );
             let out = map(
                 &json!({"name":"Hole","ordinal":1}),
                 &definition,
@@ -4182,7 +4229,7 @@ impl<'a> StoredBody<'a> {
         let mut beyond = self
             .faces
             .iter()
-            .filter(|other| other.get("id") != face.get("id") && uses(*other))
+            .filter(|other| other.get("id") != face.get("id") && uses(other))
             .peekable();
         beyond.peek().is_some() && beyond.all(flat)
     }

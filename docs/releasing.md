@@ -132,16 +132,37 @@ them the newest or the default. Published changelog entries are not checked.
    fails when a shown image has no alt text or its file is not committed.
    Preview the full body with
    `python3 scripts/release-notes.py X.Y.Z`; it adds the downloads, install commands, and
-   a link to the CHANGELOG on `main` (its entry for the release is added after the tag, step 7;
+   a link to the CHANGELOG on `main` (its entry for the release is added after the tag, step 8;
    once it exists, the link points at the entry). Documentation-only, so it starts no full build.
-4. Compare the candidate with earlier releases first: convert the public FreeCAD files and check each
+4. Compare CPU time and memory with the last release, before the Mac builds start. The candidate
+   tag in the next step starts them, so a slowdown found later costs a whole new candidate. Convert
+   all large designs with the last release's published program (from its GitHub release, not a
+   local build) and with a release build of the commit to tag:
+
+   ```sh
+   python3 scripts/release-compare.py --old last-release/dutchman --new candidate/dutchman @large-designs.txt
+   ```
+
+   `large-designs.txt` has one `name<tab>path` line per design. The list and the script's output
+   stay out of the repository and the pull request when a design is private.
+   No design may go above 1.2 times in Dutchman's own CPU time or memory without a named reason:
+   fix it, or write down which change causes it and why it is worth it. The script repeats a
+   design over the limit before it counts, and ignores differences of up to 5 seconds and 200 MB.
+   Wall time is no measure: SolidCraft's checks have time limits, so how far they get, and how long
+   a conversion takes, depends on the machine's load. SolidCraft's CPU time is shown apart for the
+   same reason.
+   `ENDED DIFFERENTLY` (a crash, a missing output, or another number of rebuilt features) needs a
+   named reason too. `NOT COMPARABLE` means a program stopped for lack of memory and the two had
+   different amounts to work with (held + free in its message): it says nothing about either
+   program, so run that design again with the same amount of memory for both.
+5. Compare the candidate with earlier releases first: convert the public FreeCAD files and check each
    against the best result any release reached. A file that does worse blocks the tag unless
    `corpus/below-best.toml` lists it with a reason, so a pull request reviews every exception.
    Then tag a candidate and push it: `git tag vX.Y.Z-rc.1 <commit> && git push origin vX.Y.Z-rc.1`.
    `release-build.yml` runs the full build (see "Release candidates" below) and keeps the
    release files for 30 days. If it finds a problem, fix it in a pull request and tag
    `vX.Y.Z-rc.2` on the new `main` commit; each candidate keeps its own build. Candidates install over each other (the MSI allows same-version upgrades).
-5. Cut the release: tag the candidate commit that passed with `vX.Y.Z` (no `-rc`) and push the
+6. Cut the release: tag the candidate commit that passed with `vX.Y.Z` (no `-rc`) and push the
    tag: `git tag vX.Y.Z <commit> && git push origin vX.Y.Z`. `release.yml` selects
    the newest successful candidate run on exactly that SHA, requires all artifacts including
    the plugin, verifies checksums, the exact file set and Linux `--version`, and creates a draft.
@@ -168,19 +189,20 @@ them the newest or the default. Published changelog entries are not checked.
    and rewrites `.SRCINFO`; commit the three files. Publishing to the AUR (`dutchman-bin`) needs
    the maintainer's AUR account: copy `PKGBUILD`, `.SRCINFO`, `dutchman.desktop` and
    `dutchman.svg` into the AUR repository and push.
-6. crates.io: releases ship as GitHub release archives only, until the core API settles. The
+7. crates.io: releases ship as GitHub release archives only, until the core API settles. The
    crates.io `dutchman` crate stays the 0.0.1 placeholder. When crates are published, the
    order matters: `dutchman` depends on `dutchman-core` and `dutchman-solidcraft`, so those go
    first (`cargo publish -p dutchman-core`, then `-p dutchman-solidcraft`, then `-p dutchman`).
    Both are `publish = false` today, and publishing them makes their APIs public. Run
    `cargo publish --dry-run -p <crate>` before each.
-7. After the release is published: in a documentation-only pull request, run
+8. After the release is published: in a documentation-only pull request, run
    `python3 scripts/changelog.py release X.Y.Z` to fold the fragments into a dated `CHANGELOG.md`
    entry (use `--date YYYY-MM-DD` to override today), review it, add any known issue, and stage
    the deleted fragments. It follows the release tag, so it builds nothing.
 
-In short: bump pull request, notes pull request, `vX.Y.Z-rc.1`, fixes, and `rc.2`, `vX.Y.Z` on
-the chosen candidate's commit, draft in about five minutes, publish, fold the CHANGELOG.
+In short: bump pull request, notes pull request, the comparison with the last release,
+`vX.Y.Z-rc.1`, fixes, and `rc.2`, `vX.Y.Z` on the chosen candidate's commit, draft in about five
+minutes, publish, fold the CHANGELOG.
 
 If a release cannot be drafted because its candidate files are gone (they expire after 30
 days) or the candidate run cannot be used, tag a new candidate on the commit, wait for it to

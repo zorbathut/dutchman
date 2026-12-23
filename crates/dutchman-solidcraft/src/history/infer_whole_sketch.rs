@@ -165,6 +165,15 @@ fn measure(
         // A trial that there is no time for is one not measured.
         let left = check.sketch_time();
         if left.is_zero() {
+            report.push_coded(
+                Severity::Info,
+                describe(feature),
+                crate::evaluator::OUT_OF_TIME,
+                format!(
+                    "which profiles of its sketch the step takes was not checked: {}",
+                    crate::evaluator::ran_out(super::MEASURE_BUDGET)
+                ),
+            );
             return None;
         }
         let row = candidate.select(feature, &sketch)?;

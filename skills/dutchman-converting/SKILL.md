@@ -577,8 +577,10 @@ with records already present in child parts counted once.
 
 Like `inspect`, its reply holds the file's private names: keep it local.
 
-Sheet-metal histories map base flanges and full-edge flanges on unchanged rectangular base
-sheets when their own input-edge midpoint, tangent, and vertices prove the pick. Fixed
+Sheet-metal histories map base flanges and full-edge flanges on a straight edge of an unchanged
+base sheet (one closed outline of lines and arcs) when their own input-edge midpoint, tangent,
+and vertices prove the pick. Edges at inward corners, holes, and bends that would cut back a
+corner that is not square remain unsupported. Fixed
 outer-face heights, inside/outside placement, angles, and bend radii map. An attached rectangular
 plate with its paired bend can map on an unchanged L-shaped or notched base: its entire straight
 profile edge must be proven, with a square plate of matching thickness. Curved, open, crossing,

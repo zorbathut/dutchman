@@ -368,7 +368,12 @@ report names the shape as not read. A relief width or depth stops the step. An O
 that names no input edge is matched by its ends, midpoint, and direction, and must match exactly
 one. A flange whose source states no height datum, or that turns away from the side of its picked
 edge, stays a named unsupported step. An Onshape flange that states no width spans its whole edge:
-its reader types no partial one.
+its reader states a width for a partial one. A width set back from the two ends of one edge of the
+base sheet is written as `start_setback` and `end_setback` of SolidCraft's edge flange (0.69.0 or
+newer). SolidCraft's start is the end met first walking along the edge with the sheet on the left,
+seen from the side the sheet grows to from its sketch face; the first setback goes to the start or
+the end by the point it is measured from. The reliefs beside those ends are SolidCraft's, which the
+report names as assumed.
 
 A corner break is projected as a fillet, or as a chamfer with equal legs, of the edge across the
 sheet's thickness. Each corner must name one input edge, by its stored name or its geometry, and

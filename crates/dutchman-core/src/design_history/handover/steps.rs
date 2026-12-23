@@ -797,7 +797,14 @@ fn hole(source: &Source<'_>, id: &str, row: &Value, raw: &Value) -> Result<Value
             })
             .collect::<Option<Vec<_>>>()
             .ok_or("the point where the hole starts is not stated")?,
-        None => sketch_places(source, row, drill)?,
+        None => {
+            let mut places = sketch_places(source, row, drill)?;
+            // The points of one step can lie in several sketches, each with a row of its own.
+            for more in rows(row, "additional_holes").map(payload) {
+                places.extend(sketch_places(source, more, field3(more, "direction"))?);
+            }
+            places
+        }
     };
     out.insert("places".into(), json!(places));
     // The depth is measured from this face when the source names one.

@@ -39,6 +39,9 @@ pub(super) fn blend_edges(
             "terms",
         )
         .any(|term| term.pointer("/propagation/kind").and_then(Value::as_str) == Some("connected"));
+    if super::super::face_edges::face_rule(selection).is_some() {
+        return (face_rule_edges(source, step, selection), spreads);
+    }
     let picks = match ops::blend_picks(selection) {
         Ok(picks) => picks,
         Err(reason) => return (vec![unknown("edge", &reason)], spreads),
@@ -84,6 +87,16 @@ pub(super) fn blend_edges(
         }
     }
     (edges, spreads)
+}
+
+/// The edges of a selection that takes the edges of faces, as the projection finds them.
+fn face_rule_edges(source: &Source<'_>, step: &str, selection: &Value) -> Vec<Value> {
+    let found = ops::blend_edges(selection, step, &source.plan.whole_inputs(step));
+    let found = match found {
+        Ok(found) => found,
+        Err(reason) => return vec![unknown("edge", &reason)],
+    };
+    of_row(source, step, &found, "edge")
 }
 
 /// What a pick says about itself: the line or circle the edge lies on, its ends, and a point.

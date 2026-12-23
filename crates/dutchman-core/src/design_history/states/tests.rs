@@ -140,7 +140,7 @@ fn a_step_after_a_sketch_makes_only_the_bodies_the_step_before_the_sketch_did_no
         .into_iter()
         .map(|body| body.id)
         .collect();
-    assert_eq!(made, [second.clone()]);
+    assert_eq!(made, std::slice::from_ref(&second));
     let index = super::StateIndex::new(&ir);
     assert_eq!(index.new_bodies(&feature_id(3)), Some(vec![second]));
     assert_eq!(index.final_outputs(&feature_id(1)), [first]);
@@ -263,7 +263,7 @@ fn the_current_model_is_the_state_after_the_last_step_of_a_part() {
     );
     let touched = index.touched_bodies(&feature_id(4)).unwrap();
     assert_eq!(touched.gone, [second]);
-    assert!(!touched.made);
+    assert!(touched.made.is_empty());
 }
 
 #[test]
@@ -3581,6 +3581,54 @@ fn a_window_ends_at_the_next_state_that_resolves() {
     }
 }
 
+/// A step that moves faces keeps their identities: only the surfaces show that the body stood
+/// elsewhere before it.
+#[test]
+fn a_body_stood_elsewhere_when_its_faces_lie_on_other_surfaces() {
+    for (moved, renumbered, renamed, expected) in [
+        (true, false, false, true),
+        (false, false, false, false),
+        (false, true, false, false),
+        (true, false, true, false),
+    ] {
+        let ir = history(|earlier, _| {
+            let mut text = serde_json::to_string(earlier).unwrap();
+            if !renamed {
+                text = text.replace("synthetic:earlier:", "synthetic:cube:");
+            }
+            let mut records: Value = serde_json::from_str(&text).unwrap();
+            let surface = records["faces"][0]["surface"].as_str().unwrap().to_owned();
+            if moved {
+                let row = records["surfaces"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|row| row["id"] == surface.as_str())
+                    .unwrap();
+                let origin = &mut row["geometry"]["value"]["origin"]["x"];
+                *origin = json!(origin.as_f64().unwrap() + 5.0);
+            }
+            if renumbered {
+                let text = records.to_string().replace(
+                    &format!("\"{surface}\""),
+                    "\"synthetic:cube:surface#again\"",
+                );
+                records = serde_json::from_str(&text).unwrap();
+            }
+            vec![state(1, 1, &records)]
+        });
+        let index = super::StateIndex::new(&ir);
+        let body = "synthetic:cube:body#0";
+        let stood = index.stood_elsewhere(&feature_id(1), &[body]);
+        assert_eq!(
+            stood.is_some_and(|stood| stood.len() == 1 && stood[0].id == body),
+            expected,
+            "moved {moved}, renumbered {renumbered}, renamed {renamed}"
+        );
+        assert!(index.stood_elsewhere(&feature_id(2), &[body]).is_none());
+    }
+}
+
 /// A state right after the first step holding the final cube proves it stood there as the
 /// design ends; one point elsewhere, or another body, proves nothing.
 #[test]
@@ -3753,18 +3801,88 @@ fn a_move_after_an_unstored_change_or_an_unsure_state_is_refused() {
         messages.contains("its input topology is missing"),
         "{messages}"
     );
-    // Two states at one place, and a state that is out of date, prove nothing either.
-    for twice in [true, false] {
-        let (row, _) = moved_after(vec![sketch_feature(2)], &native_cube(), &to, |records| {
-            let mut first = state(1, 1, records);
-            if twice {
-                return vec![first, state(2, 1, records)];
-            }
-            first["status"] = json!("stale");
-            vec![first]
-        });
-        assert_ne!(row["kind"], "move_body", "{row}");
+    // Two states at one place prove nothing either.
+    let (row, _) = moved_after(vec![sketch_feature(2)], &native_cube(), &to, |records| {
+        vec![state(1, 1, records), state(2, 1, records)]
+    });
+    assert_ne!(row["kind"], "move_body", "{row}");
+    // A state that is out of date at another place is not carried to the Move.
+    let (row, _) = moved_after(vec![sketch_feature(2)], &native_cube(), &to, |records| {
+        let mut first = state(1, 1, records);
+        first["status"] = json!("stale");
+        vec![first]
+    });
+    assert_ne!(row["kind"], "move_body", "{row}");
+}
+
+#[test]
+fn a_move_takes_the_bodies_of_an_out_of_date_state_at_its_own_place() {
+    let to = construction(xyz([3.0, 0.0, 0.0]));
+    // With no step between them, the state after the first step stands right before the Move.
+    let (row, messages) = moved_after(Vec::new(), &native_cube(), &to, |records| {
+        let mut first = state(1, 1, records);
+        first["status"] = json!("stale");
+        vec![first]
+    });
+    assert_eq!(row["kind"], "move_body", "{row} {messages}");
+}
+
+#[test]
+fn a_move_of_a_body_its_input_does_not_hold_takes_the_one_the_states_show_moved() {
+    // Two bodies; the second goes `moved` along X, under the id `after`, and the Move states 3.
+    let project = |moved: f64, after: &str| {
+        let pick = json!({"target":{"kind":"native","value":{}},
+            "native":{"codec":"f3d","value":{"kind":"integers","value":[3]}},
+            "resolved":[{"kind":"body","value":"synthetic:later:body#0"}]});
+        let ir = design_only(
+            vec![
+                feature(1, "Base", extrude(1, Some(blind(5.0)), new_body())),
+                feature(
+                    2,
+                    "Shift",
+                    json!({"kind":"transform_bodies","value":{
+                        "bodies":{"at":{"kind":"input"},"picks":{"kind":"named","value":[pick]}},
+                        "mode":{"kind":"move"},
+                        "transformation":{"steps":[{"kind":"point_to_point","value":{
+                            "from":construction(xyz([0.0; 3])),
+                            "to":construction(xyz([3.0, 0.0, 0.0]))}}]},
+                        "native_options":{},"source_settings":{}}}),
+                ),
+            ],
+            vec![square_sketch(1, 1)],
+            None,
+        );
+        let earlier = elsewhere(&ir);
+        let still = placed_copy(&earlier, "still", 50.0);
+        let before = joined(&still, &placed_copy(&earlier, "mover", 20.0));
+        let after = joined(&still, &placed_copy(&earlier, after, 20.0 + moved));
+        let mut wire = crate::ir_wire::to_value(&ir).unwrap();
+        wire["design"]["evaluations"] = json!([state(1, 1, &before), state(2, 2, &after)]);
+        let ir = crate::ir_wire::from_str(&wire.to_string()).unwrap();
+        let mut report = crate::Report::default();
+        let (rows, _) = crate::design_history::project(&ir, &mut report).unwrap();
+        let row = rows["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == feature_id(2))
+            .unwrap()["definition"]["value"]
+            .clone();
+        let messages: Vec<String> = report.losses().iter().map(|l| l.detail.clone()).collect();
+        (row, messages.join("\n"))
+    };
+    for after in ["mover", "later"] {
+        let (row, messages) = project(3.0, after);
+        assert_eq!(row["kind"], "move_body", "{row} {messages}");
+        assert_eq!(
+            row["value"]["bodies"]["value"]["bodies"],
+            json!(["synthetic:mover:body#0"])
+        );
     }
+    // The body that changed did not move as the step states, so it need not be the picked one.
+    let (row, messages) = project(4.0, "mover");
+    assert_ne!(row["kind"], "move_body", "{row}");
+    assert!(messages.contains("moved as the step states"), "{messages}");
 }
 
 /// The records of `earlier` renamed to `name` and placed `x` along X.
@@ -3884,4 +4002,102 @@ fn a_missing_or_unchanged_result_shows_no_pieces() {
         .pieces_of(&feature_id(2), "synthetic:absent:body#0")
         .unwrap_err();
     assert!(why.contains("not in the state before"), "{why}");
+}
+
+#[test]
+fn a_body_a_state_only_assumes_proves_nothing_about_a_step() {
+    const BODY: &str = "synthetic:cube:body#0";
+    let mut report = crate::Report::default();
+    report.push_coded(
+        crate::Severity::Degraded,
+        "history",
+        "f3d/history.state-body-inherited",
+        format!(
+            "scope {SCOPE}: the states after its timeline items hold the current bodies {BODY} \
+             as the current geometry does"
+        ),
+    );
+    // `None` is the body as the current geometry holds it, `Some` a shape of the state's own.
+    for (before, after, assumed) in [
+        (Some(1.0), None, true),
+        (None, None, true),
+        (Some(1.0), Some(2.0), false),
+    ] {
+        let ir = history(|earlier, _| {
+            let shape = |at: Option<f64>| match at {
+                Some(x) => placed_copy(earlier, "cube", x),
+                None => serde_json::from_str(
+                    &earlier
+                        .to_string()
+                        .replace("synthetic:earlier:", "synthetic:cube:"),
+                )
+                .unwrap(),
+            };
+            vec![state(1, 1, &shape(before)), state(2, 2, &shape(after))]
+        });
+        let mut index = super::StateIndex::new(&ir);
+        assert!(!index.rests_on_assumed(&feature_id(2)));
+        index.doubt(super::Doubts::read(report.losses()));
+        assert_eq!(
+            index.rests_on_assumed(&feature_id(2)),
+            assumed,
+            "{before:?} {after:?}"
+        );
+        assert_eq!(index.shapes_around(&feature_id(2)).is_err(), assumed);
+        if !assumed {
+            let touched = index.touched_bodies(&feature_id(2)).unwrap();
+            assert_eq!(touched.changed, [BODY]);
+        }
+    }
+}
+
+#[test]
+fn the_shapes_around_a_step_are_only_the_whole_ones_right_beside_it() {
+    let around = |evaluations: &dyn Fn(&Value) -> Vec<Value>| {
+        let ir = history(|earlier, _| evaluations(earlier));
+        super::StateIndex::new(&ir).shapes_around(&feature_id(2))
+    };
+    let grown = |earlier: &Value| {
+        let mut records = earlier.clone();
+        add(&mut records, &named_body(earlier, "grown"));
+        records
+    };
+    let (before, after) =
+        around(&|earlier| vec![state(1, 1, earlier), state(2, 2, &grown(earlier))]).unwrap();
+    assert_eq!(before["faces"].as_array().unwrap().len(), 6);
+    assert_eq!(after["faces"].as_array().unwrap().len(), 12);
+
+    let no_result = around(&|earlier| vec![state(1, 1, earlier)]).unwrap_err();
+    assert!(no_result.contains("right after"), "{no_result}");
+    let no_input = around(&|earlier| vec![state(2, 2, &grown(earlier))]).unwrap_err();
+    assert!(no_input.contains("right before"), "{no_input}");
+
+    // A state that leaves out a body can hide another face that fits.
+    let ir = decoded(&[stopped("synthetic:stopped:body#0")]);
+    assert!(super::StateIndex::new(&ir)
+        .shapes_around(&feature_id(2))
+        .is_err());
+}
+
+#[test]
+fn a_round_face_of_an_input_state_states_the_way_it_runs_its_edges() {
+    let ir = history(|earlier, nothing| {
+        let mut before = earlier.clone();
+        bore_into(&mut before, "earlier");
+        vec![state(1, 1, &before), state(2, 2, nothing)]
+    });
+    let input = input_topology(&ir, &feature_id(2)).unwrap();
+    let rows = input["face_geometry"].as_array().unwrap();
+    for row in rows {
+        let round = row["surface"]["kind"] == "cylinder";
+        assert_eq!(row.get("coedges").is_some(), round, "{row}");
+        if round {
+            let uses = row["coedges"].as_array().unwrap();
+            assert!(!uses.is_empty());
+            assert!(uses
+                .iter()
+                .all(|used| used["edge"].is_string() && used["reversed"].is_boolean()));
+        }
+    }
+    assert!(rows.iter().any(|row| row["surface"]["kind"] == "cylinder"));
 }

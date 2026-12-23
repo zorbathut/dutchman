@@ -26,6 +26,18 @@ pub(crate) use archive::{failure as bundle_failure, is_assembly};
 type Mapping<T> = Result<T, String>;
 const ROWS: usize = 10_000;
 
+/// The millimeters of an Onshape length expression of plain numbers and units, such as `4.0 mm`
+/// or `0.5 mm * 2`. One that names a variable has no value here.
+pub(crate) fn plain_length(expression: &str) -> Mapping<f64> {
+    expression::evaluate(
+        expression,
+        expression::Dimension::Length,
+        &History::default(),
+        &std::collections::BTreeSet::new(),
+    )
+    .map(|found| found.value)
+}
+
 fn text<'a>(row: &'a Value, key: &str) -> Mapping<&'a str> {
     row.get(key)
         .and_then(Value::as_str)
@@ -487,8 +499,8 @@ pub(super) fn read(
     bundle.validate_microversions(&mid);
     bundle.admit_topology(ctx)?;
     bundle.admit_records();
-    bundle.apply_solved_sketches();
     bundle.report_losses(report);
+    bundle.apply_solved_sketches(report);
     let manifest = bundle.json("manifest.json")?;
     if rows(manifest, "elements")
         .map_err(Error::Decode)?

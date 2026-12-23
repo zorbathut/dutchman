@@ -642,6 +642,7 @@ mod tests {
                 )
             },
             |_, _, _| Ok(super::super::infer::Fit::Unknown),
+            |_, _| Err(String::new()),
         );
         let rows = mapping.result?.features;
         for row in &rows {

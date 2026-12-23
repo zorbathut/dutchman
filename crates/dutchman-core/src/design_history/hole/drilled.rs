@@ -21,15 +21,15 @@ struct Walls {
     half_angles: Vec<f64>,
 }
 
-/// Refuses unless every new face of the changed body belongs to the hole of `row`, every
-/// position of the hole has its bore there, and no body that the states leave out has a wall
+/// Refuses unless every new face of the changed body belongs to the hole of `rows`, which
+/// differ only in their positions, every position has its bore there, and no body that the states leave out has a wall
 /// like it.
 pub(super) fn prove(
-    row: &Map<String, Value>,
+    rows: &[Map<String, Value>],
     change: &HoleChange,
     sketches: &Sketches<'_>,
 ) -> Result<(), String> {
-    let walls = Walls::of(row, sketches)?;
+    let walls = Walls::of(rows, sketches)?;
     let bored = |axis: &([f64; 3], [f64; 3])| {
         change
             .new_faces
@@ -54,9 +54,10 @@ pub(super) fn prove(
 }
 
 impl Walls {
-    fn of(row: &Map<String, Value>, sketches: &Sketches<'_>) -> Result<Self, String> {
+    fn of(rows: &[Map<String, Value>], sketches: &Sketches<'_>) -> Result<Self, String> {
         const UNKNOWN: &str =
             "the hole's size is not known, so its walls can't be compared with the stored states";
+        let row = rows.first().ok_or(UNKNOWN)?;
         if row.contains_key("taper_angle") {
             return Err(
                 "the walls of a tapered hole can't be compared with the stored states yet".into(),
@@ -84,9 +85,14 @@ impl Walls {
             .get("bottom")
             .and_then(|bottom| bottom.get("included_angle"))
             .and_then(Value::as_f64);
-        let axes = axes(row, sketches).ok_or(
-            "the hole's axis is not known, so its walls can't be compared with the stored states",
-        )?;
+        let axes = rows
+            .iter()
+            .map(|row| axes(row, sketches))
+            .collect::<Option<Vec<_>>>()
+            .ok_or(
+                "the hole's axis is not known, so its walls can't be compared with the stored states",
+            )?
+            .concat();
         Ok(Self {
             axes,
             bore,

@@ -5,9 +5,7 @@
 
 use serde_json::Value;
 
-use super::{
-    add, arc_length, circle_through, cross, dot, on_segment_tolerant, parallel, scale, sub, unit,
-};
+use super::{add, circle_through, cross, dot, on_segment_tolerant, scale, sub, unit};
 use super::{
     closest_on, distance, halfway, measured_open_arc_point, near, number, on_segment,
     rebuilt_length, same, straight, v3, Input, Segment, INPUT_ENDS, INPUT_KIND, INPUT_LENGTH,
@@ -26,8 +24,6 @@ const END: f64 = 1e-3;
 /// The least share of its curve's length a rebuilt edge's polyline may measure.
 const LEAST: f64 = 0.99;
 
-pub(super) const UNEVALUATED: &str =
-    "its elliptical or spline input edge has a stored curve that cannot be evaluated";
 const NONE: &str = "its input edge midpoint cannot be proven to select exactly one rebuilt edge yet: no rebuilt edge with its midpoint lies on its elliptical or spline curve";
 
 /// An elliptical or spline input edge.
@@ -41,44 +37,44 @@ pub(super) struct Curve {
     path: Vec<V3>,
 }
 
-/// The curve of an input edge `sample` that is an ellipse or a spline, other than one that
-/// is a straight line or a circular arc, which keep their own proofs. `point` is the sample's
-/// point at its middle parameter.
-pub(super) fn read(
-    sample: &Value,
-    point: V3,
-    ends: Segment,
-    tangent: V3,
-) -> Result<Option<Curve>, String> {
-    let Some(curve) = sample.pointer("/carrier/curve") else {
-        return Ok(None);
-    };
+/// The curve of an input edge `sample` that neither the line proof nor the arc proof takes,
+/// where it is an ellipse or a spline that can be read and is not itself a line or a circle.
+/// `point` is the sample's point at its middle parameter. `None` leaves those proofs' refusal.
+pub(super) fn read(sample: &Value, point: V3, ends: Segment) -> Option<Curve> {
+    let curve = sample.pointer("/carrier/curve")?;
     let spline = match curve.get("kind").and_then(Value::as_str) {
-        Some("ellipse") => false,
+        Some("ellipse") if !round(curve) => false,
         Some("nurbs") => true,
-        _ => return Ok(None),
+        _ => return None,
     };
-    let points = evaluate(sample, curve, spline).ok_or(UNEVALUATED)?;
-    let (Some(&first), Some(&last)) = (points.path.first(), points.path.last()) else {
-        return Err(UNEVALUATED.to_owned());
-    };
+    let points = evaluate(sample, curve, spline)?;
+    let (&first, &last) = (points.path.first()?, points.path.last()?);
     let close = |a: V3, b: V3| a.iter().zip(b).all(|(a, b)| (a - b).abs() <= END);
     let met = (close(first, ends.0) && close(last, ends.1))
         || (close(first, ends.1) && close(last, ends.0));
     // The sample's own midpoint checks the reading of the curve.
     if !met || !near(points.middle, point) {
-        return Err(UNEVALUATED.to_owned());
+        return None;
     }
-    let path = &points.path;
-    if spline && (is_line(path, point, ends, tangent) || is_arc(path, point, ends, tangent)) {
-        return Ok(None);
+    // A spline that is a line or an arc, with samples their proofs refuse, stays refused.
+    if spline && (is_line(&points.path, ends) || is_arc(&points.path, point, ends)) {
+        return None;
     }
-    let (half, length) = halfway(&points.path).ok_or(UNEVALUATED)?;
+    let (half, length) = halfway(&points.path)?;
     let mut path: Vec<V3> = points.path.iter().copied().step_by(KEPT).collect();
     if path.last() != Some(&last) {
         path.push(last);
     }
-    Ok(Some(Curve { half, length, path }))
+    Some(Curve { half, length, path })
+}
+
+/// Whether an ellipse's radii are the same, which makes it a circle.
+fn round(curve: &Value) -> bool {
+    let radius = |key: &str| number(curve.get(key));
+    matches!(
+        (radius("major_radius"), radius("minor_radius")),
+        (Some(long), Some(short)) if (long - short).abs() <= TOLERANCE
+    )
 }
 
 impl Curve {
@@ -140,23 +136,19 @@ fn evaluate(sample: &Value, curve: &Value, spline: bool) -> Option<Evaluated> {
     })
 }
 
-fn is_line(path: &[V3], point: V3, ends: Segment, tangent: V3) -> bool {
-    on_segment(point, ends)
-        && parallel(sub(ends.1, ends.0), tangent)
-        && path
-            .iter()
-            .all(|&p| distance(p, closest_on(p, ends)) <= END)
+fn is_line(path: &[V3], ends: Segment) -> bool {
+    path.iter()
+        .all(|&p| distance(p, closest_on(p, ends)) <= END)
 }
 
-fn is_arc(path: &[V3], point: V3, ends: Segment, tangent: V3) -> bool {
+fn is_arc(path: &[V3], point: V3, ends: Segment) -> bool {
     let Some((center, normal)) = circle_through(point, ends) else {
         return false;
     };
     let radius = distance(point, center);
-    arc_length(point, ends, tangent).is_some()
-        && path.iter().all(|&p| {
-            dot(sub(p, center), normal).abs() <= END && (distance(p, center) - radius).abs() <= END
-        })
+    path.iter().all(|&p| {
+        dot(sub(p, center), normal).abs() <= END && (distance(p, center) - radius).abs() <= END
+    })
 }
 
 /// Every rebuilt edge with its body and edge indices.
@@ -230,7 +222,7 @@ pub(super) fn select(
 mod tests {
     use serde_json::{json, Value};
 
-    use super::{Input, UNEVALUATED, V3};
+    use super::{Input, V3};
     use crate::history::Context;
     use crate::verify::{ReplayedBodies, ReplayedEdge};
 
@@ -243,14 +235,23 @@ mod tests {
         ends: (V3, V3),
         point: V3,
         tangent: V3,
-        carrier: Value,
+        curve: Value,
         range: [f64; 2],
     ) -> Result<Input, String> {
+        carried(
+            ends,
+            point,
+            tangent,
+            json!({"curve": curve, "range": range}),
+        )
+    }
+
+    fn carried(ends: (V3, V3), point: V3, tangent: V3, carrier: Value) -> Result<Input, String> {
         let model = json!({"feature_input_topologies": [{"id": "st", "input_of": "f",
             "edges": ["e"], "bodies": [], "faces": [], "vertices": [],
             "edge_geometry": [{"edge": "e", "start": xyz(ends.0), "end": xyz(ends.1),
                 "interior": xyz(point), "tangent": xyz(tangent), "faces": [],
-                "carrier": {"curve": carrier, "range": range}}]}]});
+                "carrier": carrier}]}]});
         let ctx = Context::testing(&model);
         let selection = json!({"value": {"state": "st", "edges": ["e"]}});
         let (mut inputs, _) = super::super::historical(&json!({"id": "f"}), &selection, &ctx)?;
@@ -350,24 +351,57 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_circular_spline_keeps_the_arc_proof_and_an_unreadable_one_is_refused() {
-        let h = std::f64::consts::FRAC_1_SQRT_2;
+    /// A quarter of the unit circle as a rational spline with `weight` on its middle pole.
+    fn quarter(weight: f64) -> Value {
         let pole = |point: V3, weight: f64| json!({"point": xyz(point), "weight": weight});
-        let quarter = json!({"kind": "nurbs", "degree": 2,
+        json!({"kind": "nurbs", "degree": 2,
             "knots": [0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
             "poles": {"kind": "rational", "points": [pole([1.0, 0.0, 0.0], 1.0),
-                pole([1.0, 1.0, 0.0], h), pole([0.0, 1.0, 0.0], 1.0)]},
-            "periodic": false});
-        let arc = input(
+                pole([1.0, 1.0, 0.0], weight), pole([0.0, 1.0, 0.0], 1.0)]},
+            "periodic": false})
+    }
+
+    /// The quarter's samples, as the source states them for a true arc.
+    fn sampled_quarter(carrier: Value) -> Input {
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        carried(
             ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
             [h, h, 0.0],
             [-h, h, 0.0],
-            quarter,
-            [0.0, 1.0],
+            carrier,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn lines_and_arcs_keep_their_own_proofs_whatever_their_carrier() {
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        // A straight edge with a spline carrier that states no range.
+        let line = carried(
+            ([0.0; 3], [10.0, 0.0, 0.0]),
+            [5.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            json!({"curve": spline_carrier()}),
         )
         .unwrap();
-        assert!(arc.curve.is_none());
+        assert!(line.straight && line.curve.is_none());
+        // An exact arc spline, one slightly off its arc, and an ellipse with equal radii.
+        let circle = json!({"kind": "ellipse", "center": xyz([0.0; 3]),
+            "axis": xyz([0.0, 0.0, 1.0]), "major_direction": xyz([1.0, 0.0, 0.0]),
+            "major_radius": 1.0, "minor_radius": 1.0});
+        for carrier in [
+            json!({"curve": quarter(h), "range": [0.0, 1.0]}),
+            json!({"curve": quarter(h * 1.02), "range": [0.0, 1.0]}),
+            json!({"curve": circle, "range": [0.0, std::f64::consts::FRAC_PI_2]}),
+        ] {
+            let arc = sampled_quarter(carrier);
+            assert!(!arc.straight && arc.curve.is_none());
+            assert!((arc.length - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn a_curve_that_cannot_be_read_keeps_the_arc_proofs_refusal() {
         // A range beyond the spline's knots.
         let why = input(
             ([0.0; 3], [10.0, 0.0, 0.0]),
@@ -377,6 +411,6 @@ mod tests {
             [0.0, 2.0],
         )
         .unwrap_err();
-        assert_eq!(why, UNEVALUATED);
+        assert!(why.contains("other than circular arcs"), "{why}");
     }
 }

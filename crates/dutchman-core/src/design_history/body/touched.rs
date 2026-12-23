@@ -46,6 +46,11 @@ pub(super) fn proven(
     let picks = value.pointer("/picks/value")?.as_array()?;
     let states = |path: &str| operation.pointer(path).and_then(Value::as_array) == Some(picks);
     let touched = touched.as_ref().map_err(Clone::clone);
+    if kind(operation) == Some("transform_bodies") {
+        return states("/value/bodies/picks/value").then(|| {
+            touched.and_then(|touched| super::moves::proven(value, touched, feature, plan))
+        });
+    }
     if kind(operation) == Some("combine") {
         let target = states("/value/target/picks/value");
         if !target && !states("/value/tools/picks/value") {
@@ -119,7 +124,7 @@ fn targets(
     let found = changed_or_gone(touched, &picked.held)?;
     let every = picked.bodies.len() == picked.held.len();
     if every {
-        if touched.made && found.is_empty() {
+        if !touched.made.is_empty() && found.is_empty() {
             return Err(
                 "the stored states show a new body beside input bodies this step did not change"
                     .into(),
@@ -184,7 +189,7 @@ fn combine(
         _ => return Err("whether it keeps its tools is not stated".into()),
     };
     changed_or_gone(touched, &target.held)?;
-    if touched.made {
+    if !touched.made.is_empty() {
         return Err("the stored states show a new body made by this combine".into());
     }
     let body = match (named_target, touched.changed.as_slice()) {

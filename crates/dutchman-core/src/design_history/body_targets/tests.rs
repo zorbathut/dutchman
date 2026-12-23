@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 use super::super::tests::{
     blind, construction, design_only, extrude, feature, feature_id, native, new_body, revolve,
-    square_sketch, xyz,
+    sketch_id, square_sketch, xyz,
 };
 use super::super::{CODE_FEATURE, CODE_TARGET_COPIES};
 use crate::Report;
@@ -308,7 +308,56 @@ fn a_revolve_takes_every_body_but_not_some() {
     no_stops(&report);
     assert_eq!(operands(&rows, 3)["op"], "cut");
     let reason = stop(&run(&[1]).1, 3).unwrap();
-    assert!(reason.contains("only for extrudes and sweeps"), "{reason}");
+    assert!(
+        reason.contains("only for extrudes, sweeps, and lofts"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn a_loft_takes_some_of_the_bodies_before_it() {
+    use super::super::tests::whole_sketch;
+    let lofted = |makers: &[u32]| {
+        let section = |n: u32| {
+            let mut form = whole_sketch(n);
+            form["kind"] = json!("profile");
+            json!({"form": form})
+        };
+        feature(
+            5,
+            "Step 5",
+            json!({"kind": "loft", "value": {"sections": [section(3), section(4)],
+                "cross": [], "guides": [], "shape": {},
+                "output": {"body": {"kind": "solid"}, "boolean": apply("cut", makers)},
+                "native_options": {}, "source_settings": {}}}),
+        )
+    };
+    let run = |makers: &[u32]| {
+        projected(&timeline(
+            vec![
+                block(1, new_body()),
+                block(2, new_body()),
+                feature(
+                    3,
+                    "Sketch 3",
+                    json!({"kind": "sketch", "value": sketch_id(3)}),
+                ),
+                feature(
+                    4,
+                    "Sketch 4",
+                    json!({"kind": "sketch", "value": sketch_id(4)}),
+                ),
+                lofted(makers),
+            ],
+            &[1, 2, 3, 4],
+        ))
+    };
+    let (rows, report) = run(&[2]);
+    no_stops(&report);
+    let targets = &operands(&rows, 5)["targets"];
+    assert_eq!(targets["value"]["bodies"][0]["feature"], feature_id(2));
+    // The body of a step that made none is not guessed.
+    assert!(stop(&run(&[3]).1, 5).is_some());
 }
 
 #[test]

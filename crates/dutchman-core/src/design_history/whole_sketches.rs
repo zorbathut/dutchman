@@ -172,11 +172,11 @@ fn independent(extent: &Value) -> bool {
         )
 }
 
-type Plane = ([f64; 3], [f64; 3]);
+pub(super) type Plane = ([f64; 3], [f64; 3]);
 
 /// Whether two planes, each an origin and a normal, are one plane seen from the same side.
 /// Only roundoff is allowed.
-fn same_plane((a, m): Plane, (b, n): Plane) -> bool {
+pub(super) fn same_plane((a, m): Plane, (b, n): Plane) -> bool {
     let dot = |x: [f64; 3], y: [f64; 3]| x.into_iter().zip(y).map(|(x, y)| x * y).sum::<f64>();
     let (p, q) = (dot(m, m).sqrt(), dot(n, n).sqrt());
     p.is_finite()

@@ -253,6 +253,19 @@ pub(super) fn map(
             check,
         ));
     }
+    if super::operation_kind(feature) == Some("sheet_metal_edge_flange")
+        && super::sheet::only_height_datum_unstated(super::operation(feature))
+    {
+        return Some(flange_datum(
+            feature,
+            ctx,
+            report,
+            history,
+            params,
+            final_state,
+            check,
+        ));
+    }
     if final_state {
         if let Some(found) = circular_start(feature, ctx, report, history, params, check) {
             return Some(found);
@@ -711,7 +724,79 @@ fn flange_edge(
     }
     let definitions = super::sheet::edge_candidates(definition, ctx, &history.features)?;
     let total = definitions.len();
-    let work = Budget::new(MAX_CANDIDATES, "flange edge inference");
+    let search = flange_search(
+        feature,
+        definitions,
+        UNREAD_EDGE,
+        ctx,
+        history,
+        params,
+        check,
+    )?;
+    let matches = search.matches;
+    if search.kept.is_none() && matches > 0 {
+        return Err(format!(
+            "{UNREAD_EDGE}, and {matches} of {total} candidate flanges match the original equally"
+        ));
+    }
+    let Some((_, trial, measure)) = search.kept else {
+        let mut none =
+            format!("{UNREAD_EDGE}, and none of {total} candidate flanges matches the original");
+        none.push_str(super::sheet::untried_position(
+            definition,
+            ctx.target_version,
+        ));
+        // Each candidate is one flange along one whole edge, so none can stand for these.
+        if absent("width") && super::sheet::from_creo(ctx) {
+            none.push_str(
+                " (its file may also give it several edges, part of an edge, or a corner gap \
+                 or relief, and none of those was read)",
+            );
+        }
+        return Err(match search.closest {
+            Some(why) => format!("{none}; closest candidate: {why}"),
+            None => none,
+        });
+    };
+    let mapped = trial.admit(ctx, history, report, measure, total, matches);
+    if let Some(inferred) = ctx.inferred.as_mut() {
+        inferred.selection = InferredSelection::Edges;
+    }
+    report.push_coded(
+        Severity::Degraded,
+        describe(feature),
+        "history/flange-edge-inferred",
+        format!(
+            "Dutchman found the flange's {} by comparing every candidate with the original shape",
+            inferred.join(", ")
+        ),
+    );
+    Ok(mapped)
+}
+
+/// What measuring every candidate of a flange found.
+struct FlangeSearch<'a> {
+    /// The one candidate that matches, with its place in the list.
+    kept: Option<(usize, Trial<'a>, Measure)>,
+    /// How many candidates matched.
+    matches: usize,
+    /// The refusal of the candidate that passed the most checks.
+    closest: Option<String>,
+}
+
+/// Replays each candidate definition of a flange and measures it against the source's final
+/// solid. Of several matches, only one with the source's face count is kept. `unstated` is
+/// what the source leaves out, which the refusals start with.
+fn flange_search<'a>(
+    feature: &Value,
+    definitions: Vec<Value>,
+    unstated: &str,
+    ctx: &Context<'a>,
+    history: &History,
+    params: &[Value],
+    check: &mut Check<'_>,
+) -> Result<FlangeSearch<'a>, String> {
+    let work = Budget::new(MAX_CANDIDATES, "flange inference");
     // Every candidate is mapped before any is measured: one that can't be written is a
     // refusal of the flange, whether or not anything can be measured.
     let mut trials = Vec::new();
@@ -729,17 +814,17 @@ fn flange_edge(
     }
     if !check.start_search(MEASURE_BUDGET) {
         return Err(format!(
-            "{UNREAD_EDGE}; it can be found only by comparing with the original in SolidCraft, \
+            "{unstated}; it can be found only by comparing with the original in SolidCraft, \
              while converting with that check on"
         ));
     }
-    let mut found: Vec<(Trial, Measure)> = Vec::new();
+    let mut found: Vec<(usize, Trial, Measure)> = Vec::new();
     // The refusal of the candidate that passed the most checks, and how far it got.
     let mut closest: Option<(u8, String)> = None;
-    for trial in trials {
+    for (index, trial) in trials.into_iter().enumerate() {
         let difference = match check.search_fit(&trial.prefix) {
             Fit::Matches(measure) if measure.deviation.is_none_or(|d| d.within()) => {
-                found.push((trial, measure));
+                found.push((index, trial, measure));
                 if check.assumes_match() {
                     break;
                 }
@@ -753,7 +838,7 @@ fn flange_edge(
             // One unmeasured candidate already leaves no match shown to be the only one.
             Fit::Unknown => {
                 return Err(format!(
-                    "{UNREAD_EDGE}, and a candidate edge could not be compared with the \
+                    "{unstated}, and a candidate flange could not be compared with the \
                      original in SolidCraft"
                 ))
             }
@@ -766,48 +851,83 @@ fn flange_edge(
     }
     let matches = found.len();
     if matches > 1 {
-        found.retain(|(_, measure)| {
+        found.retain(|(_, _, measure)| {
             measure
                 .deviation
                 .and_then(|d| d.faces)
                 .is_some_and(|(replayed, source)| replayed == source)
         });
     }
-    if found.len() > 1 || (matches > 1 && found.is_empty()) {
+    Ok(FlangeSearch {
+        kept: if found.len() == 1 { found.pop() } else { None },
+        matches,
+        closest: closest.map(|(_, why)| why),
+    })
+}
+
+/// A flange whose edge was read and whose height datum the source doesn't state: it is built
+/// from the outer and from the inner faces, and kept only where one of the two matches the
+/// source's final solid.
+fn flange_datum(
+    feature: &Value,
+    ctx: &mut Context,
+    report: &mut Report,
+    history: &mut History,
+    params: &[Value],
+    final_state: bool,
+    check: &mut Check<'_>,
+) -> Result<Mapped, String> {
+    use super::sheet::UNSTATED_DATUM;
+    if !final_state {
         return Err(format!(
-            "{UNREAD_EDGE}, and {matches} of {total} candidate flanges match the original equally"
+            "{UNSTATED_DATUM}, and a later step changes the body, so the original shape can't \
+             show it"
         ));
     }
-    let Some((trial, measure)) = found.pop() else {
-        let mut none =
-            format!("{UNREAD_EDGE}, and none of {total} candidate flanges matches the original");
-        none.push_str(super::sheet::untried_position(
-            definition,
-            ctx.target_version,
-        ));
-        // Each candidate is one flange along one whole edge, so none can stand for these.
-        if absent("width") && super::sheet::from_creo(ctx) {
-            none.push_str(
-                " (its file may also give it several edges, part of an edge, or a corner gap \
-                 or relief, and none of those was read)",
-            );
-        }
-        return Err(match closest {
-            Some((_, why)) => format!("{none}; closest candidate: {why}"),
-            None => none,
+    let mut definitions = Vec::new();
+    for datum in ["outer_faces", "inner_faces"] {
+        let mut definition = super::operation(feature).clone();
+        definition
+            .as_object_mut()
+            .ok_or("its flange construction is malformed")?
+            .insert("height_datum".to_owned(), json!(datum));
+        definitions.push(definition);
+    }
+    let search = flange_search(
+        feature,
+        definitions,
+        UNSTATED_DATUM,
+        ctx,
+        history,
+        params,
+        check,
+    )?;
+    let Some((index, trial, measure)) = search.kept else {
+        return Err(match (search.matches, search.closest) {
+            (0, Some(why)) => format!(
+                "{UNSTATED_DATUM}, and measured from neither the outer nor the inner faces does \
+                 it match the original; closest candidate: {why}"
+            ),
+            (0, None) => format!(
+                "{UNSTATED_DATUM}, and measured from neither the outer nor the inner faces does \
+                 it match the original"
+            ),
+            _ => format!(
+                "{UNSTATED_DATUM}, and the original matches the outer and the inner faces equally"
+            ),
         });
     };
-    let mapped = trial.admit(ctx, history, report, measure, total, matches);
-    if let Some(inferred) = ctx.inferred.as_mut() {
-        inferred.selection = InferredSelection::Edges;
-    }
+    let mapped = trial.admit(ctx, history, report, measure, 2, search.matches);
+    // The height datum is not a selection, so the feature has no `inferred` object.
+    ctx.inferred = None;
+    let faces = if index == 0 { "outer" } else { "inner" };
     report.push_coded(
         Severity::Degraded,
         describe(feature),
-        "history/flange-edge-inferred",
+        "history/flange-datum-inferred",
         format!(
-            "Dutchman found the flange's {} by comparing every candidate with the original shape",
-            inferred.join(", ")
+            "The source doesn't state where the flange height is measured from; Dutchman \
+             measured it from the {faces} faces after comparing both with the original shape"
         ),
     );
     Ok(mapped)
@@ -2132,7 +2252,7 @@ mod flange_edge_tests {
         ) {
             Some(Ok(Mapped::Feature(flange))) => Ok((flange, ctx.inferred)),
             Some(Err(why)) => Err(why),
-            _ => panic!("an unread flange edge is always inferred or refused"),
+            _ => panic!("such a flange is always inferred or refused"),
         }
     }
 
@@ -2266,6 +2386,67 @@ mod flange_edge_tests {
             assert!(why.ends_with(&format!("also not read: {name}")), "{why}");
             assert_eq!(host.1, 0);
         }
+    }
+
+    /// Matches the flange written with this height.
+    struct Height(&'static str);
+
+    impl Host for Height {
+        fn fit(
+            &mut self,
+            prefix: &History,
+            _: Option<&[crate::verify::StoredBody]>,
+            _: bool,
+            _: bool,
+        ) -> Fit {
+            if prefix.features.last().unwrap()["height"] != self.0 {
+                return Fit::Differs("synthetic mismatch".to_owned());
+            }
+            Fit::Matches(Measure {
+                against: dutchman_core::InferredAgainst::OriginalShape,
+                deviation: None,
+            })
+        }
+    }
+
+    /// A flange on a read edge, bent 60 degrees on the 2 mm sheet, with no stated datum.
+    fn unstated_datum() -> Value {
+        let ends = json!({"start": {"x": 10.0, "y": 20.0, "z": 2.0},
+            "end": {"x": 0.0, "y": 20.0, "z": 2.0}});
+        json!({
+            "edges": {"kind": "stored_edges", "value": [ends]},
+            "height_datum": null,
+            "angle": std::f64::consts::FRAC_PI_3,
+            "bend_position": "inside",
+            "width": {"kind": "full_edge"},
+        })
+    }
+
+    #[test]
+    fn an_unstated_height_datum_is_the_one_that_matches_the_original() {
+        // 20 from the outer faces, or 20 + 2 tan 30 degrees written from the inner ones.
+        for height in ["20 mm", "21.1547005384 mm"] {
+            let (flange, inferred) = run(&mut Height(height), true, unstated_datum()).unwrap();
+            assert_eq!(flange["height"], height);
+            assert!(inferred.is_none());
+        }
+    }
+
+    #[test]
+    fn an_unstated_height_datum_stops_without_one_clear_match() {
+        let why = run(&mut Height("19 mm"), true, unstated_datum()).unwrap_err();
+        assert!(why.contains("neither the outer nor the inner"), "{why}");
+        let mut both = Scripted(
+            vec![measured_match(0.001, 10), measured_match(0.001, 10)],
+            0,
+        );
+        let why = run(&mut both, true, unstated_datum()).unwrap_err();
+        assert!(why.contains("equally"), "{why}");
+        let why = run(&mut Height("20 mm"), false, unstated_datum()).unwrap_err();
+        assert!(why.contains("a later step"), "{why}");
+        let why = run(&mut super::Unmeasured, true, unstated_datum()).unwrap_err();
+        assert!(why.starts_with("the source doesn't state"), "{why}");
+        assert!(why.contains("only by comparing"), "{why}");
     }
 
     #[test]

@@ -2,8 +2,9 @@
 //! `hole` and `cosmetic_thread` rows the history mappers read.
 //!
 //! A hole's positions are picked sketch points (a whole sketch, or sketch entities of one
-//! sketch) or placed points. A placed hole drills along its stated direction, else along its
-//! stated axis with the start face giving the side, else into its planar start face.
+//! sketch, or of several sketches of one plane) or placed points. A placed hole drills along
+//! its stated direction, else along its stated axis with the start face giving the side, else
+//! into its planar start face.
 //! The start face is carried when
 //! the design resolves it to faces of the final geometry, or when the design's own input
 //! topology holds it. Whatever the design leaves unstated is left out of the row, so the
@@ -18,10 +19,13 @@ use super::ops::{carrier, refuse_stated};
 use super::parameters::Binder;
 use super::pick::WITH_RESOLVED;
 use super::sketch::Sketches;
-use super::states::{NoChange, OMITTED_BODIES};
+use super::states::{HoleChange, NoChange, OMITTED_BODIES};
 use super::Plan;
 
 mod drilled;
+mod several;
+
+pub(super) use several::project as several_sketches;
 
 type Projection = Result<(Value, Vec<String>), String>;
 
@@ -74,6 +78,43 @@ pub(super) fn project(
     sketches: &Sketches<'_>,
     binder: &Binder<'_>,
 ) -> Projection {
+    let (mut row, dependencies, change) = recipe(operation, feature, plan, sketches, binder)?;
+    settle(std::slice::from_mut(&mut row), change, sketches)?;
+    Ok((json!({"kind": "hole", "value": row}), dependencies))
+}
+
+/// A hole row before its stored change is compared: the row, the feature rows it reads, and
+/// the change of the one stored body that [`settle`] has to confirm.
+type Recipe<'p> = (Map<String, Value>, Vec<String>, Option<&'p HoleChange>);
+
+/// Takes the changed body as the target of `rows`, the holes of one source step, once their
+/// walls together explain that change.
+fn settle(
+    rows: &mut [Map<String, Value>],
+    change: Option<&HoleChange>,
+    sketches: &Sketches<'_>,
+) -> Result<(), String> {
+    let Some(change) = change else {
+        return Ok(());
+    };
+    drilled::prove(rows, change, sketches)
+        .map_err(|reason| format!("{UNSTATED_TARGET}; {reason}"))?;
+    for row in rows {
+        row.insert(
+            "targets".to_owned(),
+            json!({"kind":"bodies","value":[change.body]}),
+        );
+    }
+    Ok(())
+}
+
+fn recipe<'p>(
+    operation: &Value,
+    feature: &str,
+    plan: &'p Plan,
+    sketches: &Sketches<'_>,
+    binder: &Binder<'_>,
+) -> Result<Recipe<'p>, String> {
     refuse_stated(operation, HOLE_KEYS, &[("series", "a series of stages")])?;
     // Recover an explicitly unread target only with unique input-body or
     // rebuilt entry-face proof, never by selecting every input body.
@@ -335,15 +376,7 @@ pub(super) fn project(
     if let Some(taper) = bore.get("taper") {
         row.insert("taper_angle".to_owned(), json!(binder.angle(taper)?));
     }
-    if let Some(change) = change {
-        drilled::prove(&row, change, sketches)
-            .map_err(|reason| format!("{UNSTATED_TARGET}; {reason}"))?;
-        row.insert(
-            "targets".to_owned(),
-            json!({"kind":"bodies","value":[change.body]}),
-        );
-    }
-    Ok((json!({"kind": "hole", "value": row}), dependencies))
+    Ok((row, dependencies, change))
 }
 
 /// A position constrained to an axis leaves the entry intersection to the hole mapper.

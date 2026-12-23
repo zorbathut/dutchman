@@ -237,6 +237,75 @@ pub(super) struct Assumed {
     pub unusable: bool,
 }
 
+/// The bodies the stored states hold on an assumption that a comparison of two states can't rest
+/// on.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Doubts {
+    /// Held as the current geometry holds them, where no history gives them.
+    inherited: BTreeSet<String>,
+    /// Removed at no one known step, so that later states can still hold them.
+    lingering: BTreeSet<String>,
+    /// A loss about such bodies did not read: any body can be meant.
+    unread: bool,
+}
+
+impl Doubts {
+    pub(crate) fn read(losses: &[Loss]) -> Self {
+        let mut read = Self::default();
+        for loss in losses {
+            let Some(code) = loss.code.as_deref() else {
+                continue;
+            };
+            let bodies = match code {
+                "f3d/history.state-body-inherited" | "f3d/history.state-member-body-inherited" => {
+                    &mut read.inherited
+                }
+                "f3d/history.state-body-consumer-unresolved" => &mut read.lingering,
+                _ => continue,
+            };
+            let text = addressed(&loss.detail).1;
+            let text = text
+                .strip_prefix("scope ")
+                .and_then(|text| text.split_once(": "))
+                .map(|(_, text)| text);
+            let ids = match (reading(code), text) {
+                (Some(Reading::Named(forms)), Some(text)) => {
+                    forms.iter().find_map(|form| named(form, text))
+                }
+                _ => None,
+            };
+            match ids {
+                Some((_, ids)) => bodies.extend(ids.into_iter().map(str::to_owned)),
+                None => read.unread = true,
+            }
+        }
+        read
+    }
+
+    pub(crate) fn add(&mut self, other: Self) {
+        self.inherited.extend(other.inherited);
+        self.lingering.extend(other.lingering);
+        self.unread |= other.unread;
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        !self.unread && self.inherited.is_empty() && self.lingering.is_empty()
+    }
+
+    pub(super) fn unread(&self) -> bool {
+        self.unread
+    }
+
+    /// Whether a stored state that holds `body` as `held` says nothing of its shape there.
+    /// `ends` is how the current geometry holds it.
+    pub(super) fn hides<T: PartialEq>(&self, body: &str, held: &T, ends: Option<&T>) -> bool {
+        match ends {
+            Some(ends) => self.inherited.contains(body) && ends == held,
+            None => self.lingering.contains(body),
+        }
+    }
+}
+
 /// The assumptions cadmpeg reports about the stored states of one document, by scope.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Qualifiers {

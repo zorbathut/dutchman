@@ -90,7 +90,10 @@ fn dimension(values: &Values<'_>, value: f64, unit: &str, stated: Option<&Value>
 pub fn history(ir: &CadIr, format: &str, name: &str, read: &Report) -> Value {
     let mut report = Report::default();
     let design = super::history_design(ir).unwrap_or(Value::Null);
-    let rewritten = super::Rewritten::default();
+    let rewritten = super::Rewritten {
+        doubts: states::Doubts::read(read.losses()),
+        ..super::Rewritten::default()
+    };
     let projected = super::project_planned(ir, &design, &rewritten, &mut report);
     let index = states::StateIndex::new(ir);
     let unmoved = |step: &str, body: &str| index.input_body_unmoved(step, body);

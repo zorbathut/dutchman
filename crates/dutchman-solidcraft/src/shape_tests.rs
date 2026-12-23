@@ -296,15 +296,21 @@ struct Assembled {
 }
 
 impl SolidCraftEvaluator for Assembled {
-    fn evaluate(&self, design: &[u8], _: Duration, _: &str) -> Result<Value, String> {
+    fn evaluate(&self, design: &[u8], _: Duration, label: &str) -> Result<Value, String> {
         let mut designs = self.designs.lock().unwrap();
-        let index = designs
-            .iter()
-            .position(|known| known == design)
-            .unwrap_or_else(|| {
-                designs.push(design.to_vec());
-                designs.len() - 1
-            });
+        // The last check opens the assembly as saved. Where a SolidCraft can draw its picture,
+        // that is the first design with the picture added, and no part opened by itself.
+        let index = if label == "saved design opening" {
+            0
+        } else {
+            designs
+                .iter()
+                .position(|known| known == design)
+                .unwrap_or_else(|| {
+                    designs.push(design.to_vec());
+                    designs.len() - 1
+                })
+        };
         let volumes = match index {
             0 => self.whole.clone(),
             _ => vec![self.alone.get(index - 1).copied().unwrap_or(1000.0)],

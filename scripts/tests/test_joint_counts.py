@@ -18,6 +18,7 @@ class JointCounts(unittest.TestCase):
         {"subject": "joints", "message": "joint 6: cylindrical joints are not converted yet"},
         {"subject": "joints", "message": "joint 2: its parts are placed by other joints; it is kept suppressed, so they stay"},
         {"subject": "joints", "message": "joint 3: it is written, but its limits are not carried over, so it can move further than in the original"},
+        {"subject": "joints", "message": "joint 1: it is written, but it holds the whole component around its part, because the part isn't written"},
         {"subject": "joints", "message": "a joint is mentioned here"},
     ]}
 

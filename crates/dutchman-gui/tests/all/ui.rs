@@ -4032,7 +4032,8 @@ fn output_settings_collapse_after_conversion_and_reopen() {
             );
         }
         if size[1] == 1000.0 {
-            assert!(h.get_by_label("More").rect().bottom() < footer);
+            let more = h.get_by_label("More").rect();
+            assert!(more.bottom() < footer, "{more:?}, footer {footer}");
         }
         h.get_by_label("Change…").click_accesskit();
         h.run_steps(8);

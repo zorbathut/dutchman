@@ -148,7 +148,7 @@ mod tests {
             ("curves", "origin"),
         ] {
             for row in earlier[arena].as_array_mut().unwrap() {
-                shift(row, key);
+                shift(row, key, 7.0);
             }
         }
         let mut nothing = earlier.clone();
@@ -200,23 +200,98 @@ mod tests {
         model
     }
 
-    /// Moves every point stored under `key` in `value` by 7 mm along X.
-    fn shift(value: &mut Value, key: &str) {
+    /// Moves every point stored under `key` in `value` by `by` mm along X.
+    fn shift(value: &mut Value, key: &str, by: f64) {
         match value {
             Value::Object(fields) => {
                 for (name, child) in fields {
                     if name == key {
                         if let Some(x) = child.get_mut("x") {
-                            *x = json!(x.as_f64().unwrap() + 7.0);
+                            *x = json!(x.as_f64().unwrap() + by);
                         }
                     } else {
-                        shift(child, key);
+                        shift(child, key, by);
                     }
                 }
             }
-            Value::Array(rows) => rows.iter_mut().for_each(|row| shift(row, key)),
+            Value::Array(rows) => rows.iter_mut().for_each(|row| shift(row, key, by)),
             _ => {}
         }
+    }
+
+    #[test]
+    fn the_stored_shapes_settle_an_assumed_face_of_an_extrude() {
+        // The second step grows a new cube, 10 mm long, from one face of the first.
+        let mut model = design();
+        let mut wire = dutchman_core::ir_wire::to_value(&model.ir).unwrap();
+        let first = wire["design"]["evaluations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == "test:design:evaluation#2")
+            .unwrap()["content"]["delta"]["records"]
+            .clone();
+        let mut grown: Value = serde_json::from_str(
+            &first
+                .to_string()
+                .replace("synthetic:cube:", "synthetic:grown:"),
+        )
+        .unwrap();
+        let mut second = first.clone();
+        for (arena, rows) in grown.as_object_mut().unwrap() {
+            for (name, key) in [
+                ("points", "position"),
+                ("surfaces", "origin"),
+                ("curves", "origin"),
+            ] {
+                if arena == name {
+                    shift(rows, key, 10.0);
+                }
+            }
+            second[arena]
+                .as_array_mut()
+                .unwrap()
+                .extend(rows.as_array().unwrap().clone());
+        }
+        let state = |n: usize, records: &Value| {
+            json!({"id": format!("test:design:evaluation#{n}"), "scope": SCOPE,
+                "status": "current", "of": {"kind": "state", "value": {"kind": "after",
+                    "value": {"kind": "feature", "value": feature_id(n)}}},
+                "content": {"base": {"kind": "empty"}, "delta": {"records": records,
+                    "removed": [], "names": [], "owners": {}, "members": {},
+                    "instance_bodies": [], "poses": []}}})
+        };
+        wire["design"]["evaluations"] = json!([state(1, &first), state(2, &second)]);
+        *model.ir = dutchman_core::ir_wire::from_value(wire).unwrap();
+
+        let arenas = json!({});
+        let mut ctx = super::super::Context::testing(&arenas);
+        ctx.set_source(&model);
+        let step = |face: &Value| {
+            json!({"id": feature_id(2), "definition": {"kind": "operation", "value": {
+                "kind": "extrude", "value": {"op": "new_body",
+                    "extent": {"kind": "one_sided", "side": {
+                        "termination": {"kind": "blind", "length": 10.0}}},
+                    "profile": {"kind": "historical_faces",
+                        "value": {"state": "input", "faces": [face]}}}}}})
+        };
+        let (before, _) = ctx.states().unwrap().shapes_around(&feature_id(2)).unwrap();
+        let faces = before["faces"].as_array().unwrap();
+        assert_eq!(faces.len(), 6);
+        let checked: Vec<Result<(), String>> = faces
+            .iter()
+            .map(|face| super::super::face_profile::settled::check(&step(face), &ctx))
+            .collect();
+        // Only the face the new cube starts from.
+        assert_eq!(
+            checked.iter().filter(|found| found.is_ok()).count(),
+            1,
+            "{checked:?}"
+        );
+        assert!(checked
+            .iter()
+            .filter_map(|found| found.as_ref().err())
+            .all(|why| why.contains("another face")));
     }
 
     /// The stored states taken for a history of [`design`]: an extrude, a fillet and a chamfer.

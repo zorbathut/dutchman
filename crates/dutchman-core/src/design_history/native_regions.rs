@@ -18,10 +18,22 @@ impl Sketches<'_> {
             Some(w) => self.native_point(sketch, w)?,
             None => None,
         };
+        match Self::plain_region(&curves, point) {
+            Err(reason) if reason == REFUSAL => divided_region(&curves, point).ok_or(reason),
+            found => found,
+        }
+    }
+
+    /// The region of a sketch of separate circles, one convex outline of lines, or one closed
+    /// spline.
+    fn plain_region(
+        curves: &BTreeMap<String, Value>,
+        point: Option<Point>,
+    ) -> Result<Value, String> {
         let mut candidates = Vec::new();
         if curves.values().all(|g| kind(g) == Some("circle")) {
             let mut circles: Vec<(Point, f64)> = Vec::new();
-            for (id, geometry) in &curves {
+            for (id, geometry) in curves {
                 let center = uv(geometry.get("center").ok_or(REFUSAL)?)?;
                 let radius = scalar(geometry, "radius")?;
                 if !radius.is_finite() || radius <= EPS || radius > 1e12 {
@@ -47,7 +59,7 @@ impl Sketches<'_> {
                 .keys()
                 .map(|id| json!({"entity":id}))
                 .collect::<Vec<_>>());
-            let ring = fragments::whole_ring(&boundary, &curves, false)
+            let ring = fragments::whole_ring(&boundary, curves, false)
                 .map_err(|reason| format!("its profile is a pick inside a sketch that does not name its boundary curves, and the sketch does not prove one region (open curves or multiple regions are not supported yet): {reason}"))?;
             let mut vertices = Vec::new();
             for edge in ring.as_array().ok_or(REFUSAL)? {
@@ -352,6 +364,38 @@ impl Sketches<'_> {
         Ok(Some([dot(d, u), dot(d, v)]))
     }
 }
+/// The region of a sketch of lines and arcs that its exact curves prove: the only one they bound,
+/// or the one that holds the stated point. `None` when several are left, the point lies on a
+/// curve, or the curves can't be divided.
+fn divided_region(curves: &BTreeMap<String, Value>, point: Option<Point>) -> Option<Value> {
+    /// How far, in millimeters, the stated point has to stay from every curve.
+    const CLEAR: f64 = 1e-5;
+    if !curves
+        .values()
+        .all(|geometry| matches!(kind(geometry), Some("line" | "arc")))
+    {
+        return None;
+    }
+    let divided = cells::Cells::read(curves).ok()?;
+    let Some([u, v]) = point else {
+        let [only] = divided.cells.as_slice() else {
+            return None;
+        };
+        return Some(only.region());
+    };
+    if divided.on_a_curve((u, v), CLEAR) {
+        return None;
+    }
+    let mut found = None;
+    for cell in &divided.cells {
+        // A region that can't be compared with the point leaves the choice open.
+        if cell.contains((u, v))? && found.replace(cell).is_some() {
+            return None;
+        }
+    }
+    found.map(cells::Cell::region)
+}
+
 /// Proves that a spline bounds exactly one region: it starts and ends at one point, and its
 /// control polygon is convex and turns once. With positive weights and unbroken knots a line
 /// then meets the curve no more often than the polygon, so the curve can't cross itself. A

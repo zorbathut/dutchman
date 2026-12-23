@@ -74,6 +74,15 @@ const CONSTRAINTS: [&str; 22] = [
     "vertical",
 ];
 
+/// Sketch constraints the script leaves out of a sketch it draws: the curves stay where the
+/// source solved them.
+const LEFT_OUT: [&str; 4] = [
+    "circle_circle_distance",
+    "pattern_point",
+    "pattern_radius",
+    "point_circle_distance",
+];
+
 /// What a helix along a sketched profile needs. The sketch gives its radius and start angle;
 /// the history already turns a stated height into turns.
 const HELIX: [&str; 6] = ["sketch", "base", "axis", "pitch", "turns", "clockwise"];
@@ -176,7 +185,7 @@ fn undrawn(sketch: &Value) -> Option<String> {
     ] {
         for row in list(sketch, key) {
             let kind = text(row, "type").unwrap_or("unnamed");
-            if !known.contains(&kind) {
+            if !known.contains(&kind) && !(key == "constraints" && LEFT_OUT.contains(&kind)) {
                 let kind = kind.replace('_', " ");
                 return Some(format!("{kind} sketch {key}"));
             }
@@ -185,15 +194,34 @@ fn undrawn(sketch: &Value) -> Option<String> {
     None
 }
 
+/// The row as the script reads it: without the sketch constraints it leaves out.
+fn drawn(row: &Value) -> Value {
+    let mut row = row.clone();
+    if let Some(constraints) = row
+        .pointer_mut("/sketch/constraints")
+        .and_then(Value::as_array_mut)
+    {
+        constraints.retain(|c| text(c, "type").is_none_or(|kind| !LEFT_OUT.contains(&kind)));
+    }
+    row
+}
+
 /// What the script leaves behind of rows it does rebuild, with each row's name.
 pub(crate) fn left_behind(rows: &[Value]) -> Vec<(String, &'static str)> {
     rows.iter()
         .filter_map(|row| {
+            let dropped = row.get("sketch").is_some_and(|sketch| {
+                list(sketch, "constraints")
+                    .iter()
+                    .any(|c| text(c, "type").is_some_and(|kind| LEFT_OUT.contains(&kind)))
+            });
             let wires = row
                 .get("sketch")
                 .is_some_and(|sketch| !list(sketch, "wires").is_empty());
             let note = if wires {
                 "its 3D sketch curves are not supported yet in FreeCAD output; left out"
+            } else if dropped {
+                "its sketch pattern and circle distance constraints are not supported yet in FreeCAD output; left out"
             } else if row.get("thread").is_some() {
                 "its thread label is not supported yet in FreeCAD output; the plain hole is kept"
             } else {
@@ -288,6 +316,7 @@ fn emit(rows: &[Value], bodies: bool) -> Result<String, String> {
                 ));
             }
         }
+        let row = &drawn(row);
         if bodies {
             let made = row
                 .get("body_names")

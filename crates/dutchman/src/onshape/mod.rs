@@ -1254,6 +1254,8 @@ struct Fetcher<'a, 'b, C> {
     files: BTreeMap<String, Vec<u8>>,
     total: usize,
     notes: Vec<String>,
+    /// Optional members the bundle lacks, listed in the manifest under `errors`.
+    errors: Vec<Value>,
 }
 impl<C: HttpClient> Fetcher<'_, '_, C> {
     fn record_source(&mut self, name: &str, kind: &str) {
@@ -2102,6 +2104,11 @@ fn capture<C: HttpClient>(
             map.insert("external_format".into(), json!(1));
         }
     }
+    if !fetcher.errors.is_empty() {
+        if let Some(map) = manifest.as_object_mut() {
+            map.insert("errors".into(), Value::Array(fetcher.errors.clone()));
+        }
+    }
     privacy(&manifest)?;
     fetcher.add(
         "manifest.json".into(),
@@ -2158,6 +2165,7 @@ impl<'a, 'b, C: HttpClient> Fetcher<'a, 'b, C> {
             files: BTreeMap::new(),
             total: 0,
             notes: Vec::new(),
+            errors: Vec::new(),
         }
     }
 
@@ -2494,7 +2502,10 @@ mod external_configuration_tests {
             fn send(&mut self, request: &Request) -> Result<Response> {
                 self.calls += 1;
                 let mut status = 200;
-                let body = if request.path.ends_with("/features") {
+                let body = if request.path.ends_with("/sketches") {
+                    assert_eq!(request.query, "configuration=configured");
+                    b"{\"sketches\":[]}".to_vec()
+                } else if request.path.ends_with("/features") {
                     assert!(request.query.starts_with("configuration="));
                     match self.fault {
                         Fault::Missing => status = 404,
@@ -2573,12 +2584,186 @@ mod external_configuration_tests {
                 .collect();
             let fetched = fetch_external(&mut fetcher, &source, &entries).unwrap();
             assert_eq!(fetched.len(), if fault == Fault::None { 100 } else { 0 });
-            assert_eq!(fetcher.files.len(), fetched.len() * 3);
+            assert_eq!(fetcher.files.len(), fetched.len() * 4);
             assert_eq!(
                 external_notes(&entries.difference(&fetched).cloned().collect()).len(),
                 1
             );
         }
+    }
+
+    /// Answers the calls for invented external parts; `refused` names a configuration
+    /// whose sketches are denied.
+    struct Linked {
+        refused: &'static str,
+        sent: Vec<(String, String)>,
+    }
+    impl HttpClient for Linked {
+        fn send(&mut self, request: &Request) -> Result<Response> {
+            self.sent
+                .push((request.path.clone(), request.query.clone()));
+            let mut status = 200;
+            let body = if request.path.ends_with("/sketches") {
+                if request.query == self.refused {
+                    status = 403;
+                }
+                if self.refused == "allowance" {
+                    status = 402;
+                }
+                b"{\"sketches\":[]}".to_vec()
+            } else if request.path.ends_with("/features") {
+                b"{\"features\":[]}".to_vec()
+            } else if request.path.ends_with("/bodydetails") {
+                b"{\"bodies\":[]}".to_vec()
+            } else if request.method == "POST" {
+                b"{\"requestState\":\"DONE\",\"resultExternalDataIds\":[\"synthetic\"]}".to_vec()
+            } else {
+                b"ISO-10303-21;".to_vec()
+            };
+            Ok(Response {
+                status,
+                headers: BTreeMap::new(),
+                body,
+            })
+        }
+    }
+
+    struct LinkedFetch {
+        sketches: Vec<String>,
+        errors: Vec<Value>,
+        notes: Vec<String>,
+        /// The sketch requests sent, as (path, query).
+        sent: Vec<(String, String)>,
+    }
+
+    /// Fetches entries of one part given as (microversion, configuration).
+    fn fetch_linked(
+        entries: &[(Option<&str>, &str)],
+        refused: &'static str,
+        max_calls: u32,
+    ) -> LinkedFetch {
+        let directory = tempfile::tempdir().unwrap();
+        let credentials =
+            Credentials::new("testACCESS123456".into(), "testSECRET567890".into()).unwrap();
+        let mut client = Linked {
+            refused,
+            sent: Vec::new(),
+        };
+        let source = DocumentUrl {
+            host: DEFAULT_HOST.into(),
+            document: "1".repeat(24),
+            kind: "v".into(),
+            version: "2".repeat(24),
+            element: "3".repeat(24),
+        };
+        let mut session = Session {
+            assembly_step: false,
+            origin: source.api_base(),
+            client: &mut client,
+            credentials: Auth::ApiKeys(&credentials),
+            calls: 0,
+            max_calls,
+            auto: false,
+            progress: None,
+            needed: None,
+        };
+        let mut fetcher = Fetcher::new(&mut session, directory.path(), &source, "synthetic", "v");
+        let entries: BTreeSet<ExternalReference> = entries
+            .iter()
+            .map(|(microversion, configuration)| {
+                (
+                    "4".repeat(24),
+                    "6".repeat(24),
+                    microversion.map(str::to_owned),
+                    Some("5".repeat(24)),
+                    (*configuration).to_owned(),
+                )
+            })
+            .collect();
+        let fetched = fetch_external(&mut fetcher, &source, &entries).unwrap();
+        assert_eq!(fetched.len(), entries.len());
+        let sketches = fetcher
+            .files
+            .keys()
+            .filter(|name| name.ends_with("/sketches.json"))
+            .cloned()
+            .collect();
+        let (errors, notes) = (fetcher.errors.clone(), fetcher.notes.clone());
+        let sent = client
+            .sent
+            .into_iter()
+            .filter(|(path, _)| path.ends_with("/sketches"))
+            .collect();
+        LinkedFetch {
+            sketches,
+            errors,
+            notes,
+            sent,
+        }
+    }
+
+    #[test]
+    fn a_configured_link_has_its_sketches_at_its_version_and_configuration() {
+        let got = fetch_linked(&[(None, "Size=big")], "none", 100);
+        assert_eq!(got.sketches, ["external/0/sketches.json"]);
+        assert!(got.errors.is_empty() && got.notes.is_empty());
+        let path = format!(
+            "{API}/partstudios/d/{}/v/{}/e/{}/sketches",
+            "4".repeat(24),
+            "5".repeat(24),
+            "6".repeat(24)
+        );
+        assert_eq!(got.sent, [(path, "configuration=Size%3Dbig".to_owned())]);
+    }
+
+    #[test]
+    fn two_links_to_one_part_and_configuration_ask_for_its_sketches_once() {
+        let got = fetch_linked(&[(None, "one"), (Some("m"), "one")], "none", 100);
+        assert_eq!(
+            got.sketches,
+            ["external/0/sketches.json", "external/1/sketches.json"]
+        );
+        assert!(got.errors.is_empty());
+        assert_eq!(got.sent.len(), 1);
+    }
+
+    #[test]
+    fn a_refused_sketch_call_is_listed_and_the_other_parts_keep_theirs() {
+        let got = fetch_linked(&[(None, "one"), (None, "two")], "configuration=one", 100);
+        assert_eq!(got.sketches, ["external/1/sketches.json"]);
+        assert_eq!(got.sent.len(), 2);
+        assert_eq!(got.errors.len(), 1);
+        assert_eq!(got.errors[0]["member"], "external/0/sketches.json");
+        assert!(got.errors[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("HTTP 403"));
+        assert_eq!(got.notes.len(), 1);
+        assert!(got.notes[0].contains("1 part from other Onshape documents"));
+    }
+
+    #[test]
+    fn a_call_limit_keeps_the_geometry_and_lists_the_missing_sketches() {
+        // Each entry's geometry takes four calls here, and an entry starts only with more
+        // than EXTERNAL_CALLS to spare: the eighth leaves six calls for eight sketches.
+        let configurations = ["a", "b", "c", "d", "e", "f", "g", "h"];
+        let entries = configurations.map(|configuration| (None, configuration));
+        let got = fetch_linked(&entries, "none", 7 * 4 + EXTERNAL_CALLS + 1);
+        assert_eq!((got.sketches.len(), got.sent.len()), (6, 6));
+        assert_eq!(got.errors.len(), 2);
+        assert_eq!(got.errors[1]["member"], "external/7/sketches.json");
+        assert!(got.errors[1]["message"]
+            .as_str()
+            .unwrap()
+            .contains("call budget reached"));
+        assert!(got.notes[0].contains("2 parts from other Onshape documents"));
+    }
+
+    #[test]
+    fn a_used_up_yearly_allowance_is_asked_once_and_listed_for_every_part() {
+        let got = fetch_linked(&[(None, "one"), (None, "two")], "allowance", 100);
+        assert!(got.sketches.is_empty());
+        assert_eq!((got.sent.len(), got.errors.len()), (1, 2));
     }
 
     #[test]
@@ -2606,6 +2791,7 @@ fn fetch_external<C: HttpClient>(
     external: &BTreeSet<ExternalReference>,
 ) -> Result<BTreeSet<ExternalReference>> {
     let mut fetched = BTreeSet::new();
+    let mut stored = Vec::new();
     for (n, entry) in external.iter().enumerate() {
         if fetched.len() >= MAX_EXTERNAL {
             break;
@@ -2614,7 +2800,9 @@ fn fetch_external<C: HttpClient>(
         let Some(version) = version else {
             continue;
         };
-        fetcher.session.allow(EXTERNAL_CALLS);
+        fetcher
+            .session
+            .allow(EXTERNAL_CALLS + EXTERNAL_SKETCH_CALLS);
         if fetcher.session.calls.saturating_add(EXTERNAL_CALLS) >= fetcher.session.max_calls {
             break;
         }
@@ -2645,8 +2833,72 @@ fn fetch_external<C: HttpClient>(
             fetcher.record_source(&name, "v");
         }
         fetched.insert(entry.clone());
+        stored.push((n, entry));
     }
+    // After every entry's geometry, so a call limit costs sketches before bodies.
+    fetch_external_sketches(fetcher, &stored)?;
     Ok(fetched)
+}
+
+/// The solved sketches of each fetched external entry, at its version and configuration.
+/// A reply that cannot be had is listed in the bundle's errors; only a stop fails the fetch.
+fn fetch_external_sketches<C: HttpClient>(
+    fetcher: &mut Fetcher<'_, '_, C>,
+    entries: &[(usize, &ExternalReference)],
+) -> Result<()> {
+    use std::collections::btree_map::Entry;
+    let mut replies = BTreeMap::new();
+    let mut missing = 0usize;
+    // Set once Onshape turns every further call away, so none is spent on the rest.
+    let mut closed: Option<String> = None;
+    for &(n, (document, element, _, version, configuration)) in entries {
+        let Some(version) = version else {
+            continue;
+        };
+        let key = (document, element, version, configuration);
+        if let Entry::Vacant(slot) = replies.entry(key) {
+            let path = format!("{API}/partstudios/d/{document}/v/{version}/e/{element}/sketches");
+            let query = format!("configuration={}", query_component(configuration));
+            let reply = match &closed {
+                Some(message) => Err(message.clone()),
+                None => match read_reply(fetcher, &path, &query) {
+                    Ok(bytes) => Ok(bytes),
+                    Err(error) if error.kind == ErrorKind::Stopped => return Err(error),
+                    Err(error) => {
+                        if matches!(error.kind, ErrorKind::YearlyLimit | ErrorKind::Throttle) {
+                            closed = Some(error.message.clone());
+                        }
+                        Err(error.message)
+                    }
+                },
+            };
+            slot.insert(reply);
+        }
+        let name = format!("external/{n}/sketches.json");
+        let added = match replies.get(&key) {
+            Some(Ok(bytes)) => fetcher
+                .add(name.clone(), bytes.clone())
+                .map_err(|error| error.message),
+            Some(Err(message)) => Err(message.clone()),
+            None => continue,
+        };
+        match added {
+            Ok(()) => fetcher.record_source(&name, "v"),
+            Err(message) => {
+                missing += 1;
+                fetcher
+                    .errors
+                    .push(json!({"member": name, "message": message}));
+            }
+        }
+    }
+    if missing > 0 {
+        fetcher.notes.push(format!(
+            "The solved sketches of {missing} {} from other Onshape documents could not be fetched; the bundle manifest lists why under errors.",
+            if missing == 1 { "part" } else { "parts" }
+        ));
+    }
+    Ok(())
 }
 
 /// The final features and body details of one external entry, not yet in the bundle.
@@ -2658,22 +2910,31 @@ fn read_external<C: HttpClient>(
 ) -> Result<Vec<(String, Vec<u8>)>> {
     let mut members = Vec::new();
     for endpoint in ["features", "bodydetails"] {
-        let response = fetcher
-            .session
-            .request("GET", &format!("{base}/{endpoint}"), query, &[])?;
-        if response.status != 200 {
-            return Err(response_error(
-                Call::Features,
-                Problem::Status(response.status, Body::of(&response)),
-            ));
-        }
-        let value: Value = serde_json::from_slice(&response.body)
-            .map_err(|_| response_error(Call::Features, Problem::NotJson(Body::of(&response))))?;
-        fetcher.session.credentials.check_json(&value)?;
-        privacy(&value)?;
-        members.push((format!("external/{n}/{endpoint}.json"), response.body));
+        let bytes = read_reply(fetcher, &format!("{base}/{endpoint}"), query)?;
+        members.push((format!("external/{n}/{endpoint}.json"), bytes));
     }
     Ok(members)
+}
+
+/// One checked JSON reply about an external entry, not yet in the bundle.
+fn read_reply<C: HttpClient>(
+    fetcher: &mut Fetcher<'_, '_, C>,
+    path: &str,
+    query: &str,
+) -> Result<Vec<u8>> {
+    let call = Call::from_path(path);
+    let response = fetcher.session.request("GET", path, query, &[])?;
+    if response.status != 200 {
+        return Err(response_error(
+            call,
+            Problem::Status(response.status, Body::of(&response)),
+        ));
+    }
+    let value: Value = serde_json::from_slice(&response.body)
+        .map_err(|_| response_error(call, Problem::NotJson(Body::of(&response))))?;
+    fetcher.session.credentials.check_json(&value)?;
+    privacy(&value)?;
+    Ok(response.body)
 }
 
 /// Errors that concern one external entry only: it stays listed without geometry.
@@ -2693,6 +2954,8 @@ const MAX_EXTERNAL: usize = 100;
 /// Calls one external entry usually takes: features, body details, and a STEP export
 /// with up to five status polls.
 const EXTERNAL_CALLS: u32 = 9;
+/// The solved sketches of one external entry, fetched after the geometry of all of them.
+const EXTERNAL_SKETCH_CALLS: u32 = 1;
 
 fn external_row(
     (document, element, microversion, version, configuration): ExternalReference,

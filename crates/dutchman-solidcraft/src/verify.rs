@@ -722,6 +722,10 @@ pub enum VersionGate {
     /// touched by several holes, or run along both ways. New work, so it starts at the oldest
     /// release in the support window.
     BranchedRegion,
+    /// Sketch dimensions from a point or circle to the edge of a circle or arc. SolidCraft has
+    /// had them since 0.60.0; the gate starts at the default target, which is inside the support
+    /// window.
+    SketchCircleDistance,
     /// Planar face translation and rotation with a replay proof.
     TransformFace,
     /// Linked Insert Design with cached bodies and a source file.
@@ -850,6 +854,14 @@ pub enum VersionGate {
     /// starts at the default target, which is inside the support window. Older targets keep the
     /// original geometry.
     FlangeMaterialOutside,
+    /// An edge flange that stops short of the ends of its edge (`start_setback` and
+    /// `end_setback`). SolidCraft has had both since 0.60.0; the gate starts at the default
+    /// target, which is inside the support window.
+    FlangeSetback,
+    /// Walls of one edge flange mitered at a common corner, with the gap and the round or
+    /// rectangular corner relief of the sheet rule. Measured on SolidCraft 0.60 and 0.70; the
+    /// gate starts at the default target, which is inside the support window.
+    MiteredFlangeCorner,
     /// A coil of hollow section, written as an outer coil and a coil cut along it. SolidCraft
     /// 0.18.2 fails that cut. New work, so it starts at the default target, inside the support
     /// window.
@@ -858,6 +870,9 @@ pub enum VersionGate {
     /// (`driven_param`), which point patterns follow. New work, so it starts at the default target, inside the support
     /// window; older targets keep the original geometry.
     MeasuredDimension,
+    /// An emboss or deboss on a picked face. 0.68.0 is the first release whose inspection
+    /// reports the face name an emboss captures, which the written step needs.
+    Emboss,
 }
 
 impl VersionGate {
@@ -911,7 +926,11 @@ impl VersionGate {
             | Self::SlantedPlaneExtent
             | Self::DatumPointedHoleEnd
             | Self::FlangeMaterialOutside
-            | Self::MeasuredDimension => SolidCraftVersion::V0_69_0,
+            | Self::MeasuredDimension
+            | Self::FlangeSetback
+            | Self::SketchCircleDistance
+            | Self::MiteredFlangeCorner => SolidCraftVersion::V0_69_0,
+            Self::Emboss => SolidCraftVersion::V0_68_0,
         }
     }
 
@@ -1686,7 +1705,10 @@ fn compare_measurements(
                 Some(consequence),
             )
         });
+        let started = Instant::now();
+        // A time limit is said in our own words: the error's can name a file.
         evaluate(cli, timeout, name, design)
+            .map_err(|why| crate::evaluator::in_own_words(why, started.elapsed()))
     };
     // A failed source import must not prevent us from finding failed history features.
     let expected = evaluate(timeout, "original", original);
@@ -1704,6 +1726,10 @@ fn compare_measurements(
     }
     let expected = match expected {
         Ok(Evaluation::Done(eval)) => eval,
+        // Too little time shows nothing about the shape.
+        Err(why) if crate::evaluator::out_of_time(&why) => {
+            return Outcome::Unverified(format!("cannot evaluate the original geometry: {why}"))
+        }
         Ok(Evaluation::Failed(why)) | Err(why) => {
             return unavailable_source(
                 bodies,
@@ -3674,9 +3700,9 @@ pub(crate) fn evaluate_json(
             Ok(None) if started.elapsed() >= timeout => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(blocked_failure(cli).unwrap_or_else(|| {
-                    format!("{} timed out after {} s", cli.display(), timeout.as_secs())
-                }));
+                return Err(
+                    blocked_failure(cli).unwrap_or_else(|| crate::evaluator::ran_out(timeout))
+                );
             }
             Ok(None) if check_must_stop() => {
                 let _ = child.kill();
@@ -4367,15 +4393,15 @@ pub(crate) fn wait(
     cli: &Path,
     deadline: Option<Instant>,
 ) -> Result<std::process::ExitStatus, String> {
+    let started = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status),
             Ok(None) if deadline.is_some_and(|limit| Instant::now() >= limit) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(
-                    blocked_failure(cli).unwrap_or_else(|| format!("{} timed out", cli.display()))
-                );
+                return Err(blocked_failure(cli)
+                    .unwrap_or_else(|| crate::evaluator::ran_out(started.elapsed())));
             }
             Ok(None) if check_must_stop() => {
                 let _ = child.kill();
@@ -6393,7 +6419,7 @@ mod cli_tests {
             "Bracket",
             dutchman_core::progress_words::history_limit(false, true),
         );
-        assert!(matches!(outcome, Outcome::Unverified(why) if why.contains("timed out")));
+        assert!(matches!(outcome, Outcome::Unverified(why) if why.contains("ran out of time")));
         let events = events.into_inner().unwrap();
         assert!(events.iter().any(|e| e
             .running
@@ -6591,7 +6617,7 @@ mod cli_tests {
     fn a_slow_solidcraft_leaves_it_unverified() {
         let outcome = run("sleep 5", Duration::from_millis(200));
         assert!(
-            matches!(&outcome, Outcome::Unverified(why) if why.contains("timed out")),
+            matches!(&outcome, Outcome::Unverified(why) if why.contains("ran out of time")),
             "{outcome:?}"
         );
     }

@@ -133,9 +133,9 @@ fn variable_circle_bundle(solved: &Value) -> Vec<u8> {
 #[test]
 fn a_circle_drawn_without_a_radius_converts_at_its_solved_size() {
     let bytes = variable_circle_bundle(&json!([
-        {"sketchEntityId":"hole","geometry":{"clockWise":false,"radius":0.003,
+        {"sketchEntityType":"skCircle","sketchEntityId":"hole","geometry":{"clockWise":false,"radius":0.003,
             "center2d":{"x":0.0,"y":0.02}}},
-        {"sketchEntityId":"hole.center","position2d":{"x":0.0,"y":0.02}}]));
+        {"sketchEntityType":"skPoint","sketchEntityId":"hole.center","position2d":{"x":0.0,"y":0.02}}]));
     let mut report = crate::Report::default();
     let model = crate::read_onshape_in_tree(
         std::path::Path::new("synthetic.onshape-bundle"),
@@ -155,8 +155,8 @@ fn a_circle_drawn_without_a_radius_converts_at_its_solved_size() {
 fn a_solved_circle_the_reader_cannot_use_stops_its_sketch_with_the_reason() {
     // The solved center moved, but the solved curve has no radius.
     let bytes = variable_circle_bundle(&json!([
-        {"sketchEntityId":"hole","geometry":{"center2d":{"x":0.0,"y":0.02}}},
-        {"sketchEntityId":"hole.center","position2d":{"x":0.0,"y":0.02}}]));
+        {"sketchEntityType":"skCircle","sketchEntityId":"hole","geometry":{"center2d":{"x":0.0,"y":0.02}}},
+        {"sketchEntityType":"skPoint","sketchEntityId":"hole.center","position2d":{"x":0.0,"y":0.02}}]));
     let mut report = crate::Report::default();
     let model = crate::read_onshape_in_tree(
         std::path::Path::new("synthetic.onshape-bundle"),

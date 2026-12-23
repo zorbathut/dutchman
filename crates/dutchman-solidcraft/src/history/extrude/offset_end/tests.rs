@@ -89,4 +89,8 @@ fn an_end_that_gives_no_single_face_or_side_is_refused() {
     // The end face is not 3 mm from this source, so it copies another face.
     let why = side(&end_from(4.0, 3.0), &ctx, [1.0, 0.0, 0.0]).unwrap_err();
     assert!(why.contains("several different faces"), "{why}");
+    let mut older = Context::testing(&model);
+    older.target_version = "0.64.0".parse().unwrap();
+    let why = side(&end_from(2.0, 3.0), &older, [1.0, 0.0, 0.0]).unwrap_err();
+    assert!(why.contains("SolidCraft 0.65"), "{why}");
 }

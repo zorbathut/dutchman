@@ -378,6 +378,9 @@ older versions get simplified features, or pass `--solidcraft-version x.y.z` on
 `convert`, `convert-all`, or `watch`. The current window is 0.61–0.70; roundtrip
 checks cover the 0.18.2 opens-in floor and newest release. Each design targets the found CLI's version,
 even with `--no-verify`, else the default (currently 0.69).
+In that last case the report says "This file needs SolidCraft 0.69 or newer"; pick an older
+version with `--solidcraft-version`, the **Target SolidCraft** selector in the desktop app, or
+**Target SolidCraft version** on the web upload page.
 Versions below 0.18.2 and malformed versions are refused. Older targets remain accepted
 down to 0.18.2. Features that need a newer release block history with a named reason
 and preserve the original geometry as for other blockers.

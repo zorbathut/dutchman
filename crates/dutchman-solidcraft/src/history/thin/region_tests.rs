@@ -153,6 +153,39 @@ fn a_ring_region_walls_both_boundaries() {
 }
 
 #[test]
+fn the_picked_regions_must_be_the_resolved_ones() {
+    let model = model();
+    let loops = json!({"kind": "sketch_profiles", "value": {"sketch": "s", "profiles": [0, 1]}});
+    let ring_pick = design(
+        vec![pick(stated_ring("a"), vec![stated_ring("b")])],
+        one_side("inside"),
+    );
+    let mut ctx = sketched(Context::testing(&model));
+    ctx.design = &ring_pick;
+    // One picked ring resolved as two regions.
+    let why = map(&row(loops.clone(), on_plane()), &ctx).err().unwrap();
+    assert!(why.contains("don't match"), "{why}");
+
+    // Two picked regions of which one is resolved.
+    let two = design(
+        vec![
+            pick(stated_ring("a"), vec![]),
+            pick(stated_ring("b"), vec![]),
+        ],
+        one_side("inside"),
+    );
+    ctx.design = &two;
+    let why = map(&row(rectangle(), on_plane()), &ctx).err().unwrap();
+    assert!(why.contains("don't match"), "{why}");
+    assert!(map(&row(loops, on_plane()), &ctx).is_ok());
+
+    // A hole the source states needs the proof, even resolved as a plain region.
+    ctx.design = &ring_pick;
+    let thin = map(&row(rectangle(), on_plane()), &ctx).unwrap().unwrap();
+    assert!(thin.prove_sides);
+}
+
+#[test]
 fn an_offset_start_is_the_projected_one() {
     let model = model();
     let mut design = design(vec![pick(stated_ring("a"), vec![])], one_side("inside"));

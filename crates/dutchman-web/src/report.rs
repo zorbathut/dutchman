@@ -147,6 +147,8 @@ pub struct Card {
     pub incomplete: bool,
     /// Shared assembly placement summary and causes.
     pub assembly_lines: Vec<String>,
+    /// Which SolidCraft the design takes, when that is worth saying.
+    pub release: Option<String>,
     /// What was written, in a sentence; or, for a failure, why it failed.
     pub outcome: String,
     /// For a failure: the stage it stopped in.
@@ -306,6 +308,7 @@ fn card(result: &Value) -> Card {
         ok,
         incomplete: present::incomplete(result),
         assembly_lines: dutchman::json::completeness_lines(result),
+        release: dutchman::json::release_notice(result, dutchman::json::Reader::Web).filter(|_| ok),
         outcome: if ok {
             outcome(result)
         } else {
@@ -663,6 +666,23 @@ mod tests {
         assert!(no_solidcraft(&found("none_found", 4)));
         assert!(!no_solidcraft(&found("none_found", 0)));
         assert!(!no_solidcraft(&found("current", 4)));
+    }
+
+    #[test]
+    fn a_card_says_the_release_only_when_no_solidcraft_was_found_or_picked() {
+        let card = |reason: &str| {
+            let report = json!({"results": [{"ok": true, "input": {"path": "part.f3d"},
+                "solidcraft": {"target": "0.69", "found": null, "target_reason": reason}}]});
+            cards(&report).remove(0).release
+        };
+        let line = card("no_cli").unwrap();
+        assert!(
+            line.starts_with("This file needs SolidCraft 0.69 or newer."),
+            "{line}"
+        );
+        assert!(line.contains("upload page"), "{line}");
+        assert_eq!(card("explicit"), None);
+        assert_eq!(card("installed_or_cached"), None);
     }
 
     #[test]

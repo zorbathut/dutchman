@@ -27,9 +27,46 @@ fn dot(a: P, b: P) -> f64 {
 fn cross(a: P, b: P) -> f64 {
     a.0 * b.1 - a.1 * b.0
 }
+/// Whether two sketch points are one point, within the tolerance every boundary proof uses.
 fn near(a: P, b: P) -> bool {
     let d = sub(a, b);
     dot(d, d) <= EPS * EPS
+}
+/// The corners of a sketch outline. Points that are `near` share one number.
+#[derive(Default)]
+pub(super) struct Corners {
+    points: Vec<[f64; 2]>,
+    cells: BTreeMap<[i64; 2], Vec<usize>>,
+}
+impl Corners {
+    /// Twice the tolerance, so that rounding never puts two near points more than one cell apart.
+    const CELL: f64 = 2.0 * EPS;
+
+    /// The number of the first known corner near `point`, or a new number.
+    pub(super) fn number(&mut self, point: [f64; 2]) -> usize {
+        let [u, v] = point;
+        let [column, row] = point.map(|value| (value / Self::CELL).floor() as i64);
+        let known = (-1..=1)
+            .flat_map(|c| (-1..=1).map(move |r| [column.saturating_add(c), row.saturating_add(r)]))
+            .filter_map(|cell| self.cells.get(&cell))
+            .flatten()
+            .copied()
+            .filter(|&index| {
+                self.points
+                    .get(index)
+                    .is_some_and(|&[a, b]| near((a, b), (u, v)))
+            })
+            .min();
+        known.unwrap_or_else(|| {
+            let index = self.points.len();
+            self.points.push(point);
+            self.cells.entry([column, row]).or_default().push(index);
+            index
+        })
+    }
+    pub(super) fn points(&self) -> &[[f64; 2]] {
+        &self.points
+    }
 }
 fn point(v: &Value) -> Result<P, String> {
     Ok((scalar(v, "u")?, scalar(v, "v")?))
@@ -1374,8 +1411,12 @@ fn split_overlaps<'a>(
             }
         }
         cuts.sort_by(f64::total_cmp);
-        // The two ends of a whole circle are one point a full turn apart, and both stay.
-        cuts.dedup_by(|x, y| near(carrier.at(*x), carrier.at(*y)) && *x - *y < 1.);
+        // The two ends of a whole closed curve are one point, and both stay.
+        let loops = carrier.closed() && near(start, stop);
+        let (low, high) = (from.min(to), from.max(to));
+        cuts.dedup_by(|x, y| {
+            near(carrier.at(*x), carrier.at(*y)) && !(loops && *y <= low && *x >= high)
+        });
         pieces += cuts.len() - 1;
         if pieces > MAX_PIECES {
             return Err("the fragment arrangement exceeds the supported size".into());
@@ -1495,6 +1536,36 @@ fn chain(mut uses: Vec<(Value, P, P)>, duplicates: usize) -> Result<Value, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_two_end_cuts_of_a_closed_piece_are_never_merged() {
+        // A closed spline whose whole parameter range is under one.
+        let path = Path::spline(&json!({"degree":3,"periodic":false,
+            "knots":[0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 0.5],
+            "poles":{"kind":"polynomial","points":[{"u":0.0,"v":0.0},{"u":2.0,"v":2.0},
+                {"u":-2.0,"v":2.0},{"u":0.0,"v":0.0}]}}))
+        .unwrap();
+        let curve = Curve::Spline(&path, 0.0, 0.5);
+        let row = json!({"entity":"loop","interval":[0.0, 0.5]});
+        let mut uses = vec![(row, curve.at(0.0), curve.at(0.5))];
+        let mut spans = vec![(curve, curve)];
+        assert_eq!(split_overlaps(&mut uses, &mut spans).unwrap(), 0);
+        assert_eq!(uses.len(), 1);
+    }
+
+    #[test]
+    fn corners_within_the_tolerance_share_the_first_number() {
+        let mut corners = Corners::default();
+        // Zero is the border of a cell, so the second point lies in another cell.
+        assert_eq!(corners.number([0.0, 0.0]), 0);
+        assert_eq!(corners.number([-0.9 * EPS, 0.0]), 0);
+        assert_eq!(corners.number([-1.1 * EPS, 0.0]), 1);
+        // Both corners are in reach, and the first one counts.
+        assert_eq!(corners.number([-0.5 * EPS, 0.0]), 0);
+        assert_eq!(corners.number([5.0, -5.0]), 2);
+        assert_eq!(corners.number([5.0, -5.0 - 0.9 * EPS]), 2);
+        assert_eq!(corners.points().len(), 3);
+    }
 
     #[test]
     fn fragment_circle_four_crossings_use_stated_ends_and_direction() {

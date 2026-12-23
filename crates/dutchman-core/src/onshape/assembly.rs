@@ -279,7 +279,16 @@ impl Studios {
             .and_then(Value::as_str)
             .unwrap_or(eid)
             .to_owned();
-        studio.source_file = Some(format!("{eid}.onshape-bundle"));
+        // It tells the Part Studios of one bundle apart, and names each step's part in the report.
+        let mut file = format!("{} (Part Studio)", studio.name);
+        if self
+            .parts
+            .iter()
+            .any(|part| part.source_file.as_deref() == Some(file.as_str()))
+        {
+            file = format!("{} (Part Studio {eid})", studio.name);
+        }
+        studio.source_file = Some(file);
         let tail = cadmpeg_ir::ids::IdentityKeyTail::try_new(format!(
             "/{}",
             cadmpeg_ir::ids::IdentityKey::encode_key_text(eid)

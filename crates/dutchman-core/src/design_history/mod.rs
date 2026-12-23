@@ -45,12 +45,15 @@ mod construction;
 mod consumed_picks;
 pub(crate) mod datum;
 mod dress_up;
+mod emboss;
 mod end_body;
 mod extent;
+mod face_edges;
 pub mod handover;
 mod helix;
 pub mod hidden;
 mod hole;
+mod hole_controls;
 mod imported;
 mod json;
 pub(crate) mod left_out;
@@ -62,6 +65,7 @@ mod parameters;
 mod pattern;
 mod pick;
 mod picked_face;
+pub(crate) use hole_controls::unstored_control;
 pub(crate) use pattern::restates_note;
 pub(crate) use sweep::unread_control;
 mod plane;
@@ -468,6 +472,23 @@ pub fn project(ir: &CadIr, report: &mut Report) -> Option<(Value, Projected)> {
     project_design(ir, &design, report)
 }
 
+/// [`project`], for a document whose reader reported `doubts` about its stored states.
+pub(crate) fn project_doubting(
+    ir: &CadIr,
+    doubts: &states::Doubts,
+    report: &mut Report,
+) -> Option<(Value, Projected)> {
+    #[cfg(test)]
+    PROJECTION_CALLS.with(|calls| calls.set(calls.get() + 1));
+    let design = history_design(ir).ok()?;
+    let rewritten = Rewritten {
+        doubts: doubts.clone(),
+        ..Rewritten::default()
+    };
+    let planned = project_planned(ir, &design, &rewritten, report);
+    planned.map(|(rows, projected, _)| (rows, projected))
+}
+
 /// Whether `subject`, as a source diagnostic states it, is the identity of the step `id`:
 /// the whole id, or the source's own key at its end.
 pub(crate) fn names_step(id: &str, subject: &str) -> bool {
@@ -486,6 +507,8 @@ fn project_design(ir: &CadIr, design: &Value, report: &mut Report) -> Option<(Va
 struct Rewritten {
     flat_ends: OnceCell<BTreeMap<String, Value>>,
     every_body: OnceCell<BTreeMap<String, Value>>,
+    /// What the reader of the document reported as assumed in its stored states.
+    doubts: states::Doubts,
 }
 
 /// [`project_design`], with the plan the rows were built from. A design saved without history
@@ -503,7 +526,7 @@ fn project_planned<'a>(
     if ir.design.features.is_empty() {
         return None;
     }
-    let mut plan = match Plan::new(design) {
+    let mut plan = match Plan::with_holders(design, &body_holders(ir)) {
         Ok(plan) => plan,
         Err(reason) => {
             report.push_coded(
@@ -517,6 +540,7 @@ fn project_planned<'a>(
             return None;
         }
     };
+    plan.idle_meshes = crate::assembly::consumed::idle_meshes(ir);
     #[cfg(feature = "onshape")]
     {
         plan.references = reference::references(ir, &plan.features);
@@ -609,7 +633,10 @@ fn project_planned<'a>(
             .bodies
             .iter()
             .all(|body| body.kind == cadmpeg_ir::topology::BodyKind::Solid);
-    let outputs_index = states::StateIndex::new(ir);
+    let mut outputs_index = states::StateIndex::new(ir);
+    let mut doubts = rewritten.doubts.clone();
+    doubts.add(states::Doubts::read(report.losses()));
+    outputs_index.doubt(doubts);
     // Both lists are read once, so the check below stays linear in the feature count.
     let referenced = referenced_by_others(&plan.features);
     let sketch_owners: BTreeSet<&str> = json::rows(plan.design, "sketches")
@@ -884,6 +911,8 @@ struct Plan<'a> {
     /// does not state the solid it starts from.
     base_copies: BTreeMap<String, Result<(Value, String), String>>,
     references: BTreeMap<String, Result<String, String>>,
+    /// The steps of meshes only that no later step can use.
+    idle_meshes: BTreeSet<String>,
     spatial_profiles: spatial_profiles::Profiles,
     input_topologies: Vec<Value>,
     /// Unread joins whose stored input state holds a body, cannot be read or is ambiguous.
@@ -1044,7 +1073,7 @@ impl<'a> Plan<'a> {
             .collect()
     }
 
-    /// The features the targets of an extrude or a revolve name.
+    /// The features the targets of an extrude, a revolve or a loft name.
     fn named_targets(&self, id: &str) -> impl Iterator<Item = &str> {
         self.features
             .get(id)
@@ -1053,7 +1082,7 @@ impl<'a> Plan<'a> {
                     feature
                         .pointer("/definition/operation/kind")
                         .and_then(Value::as_str),
-                    Some("extrude" | "revolve")
+                    Some("extrude" | "revolve" | "loft")
                 )
             })
             .and_then(|feature| {
@@ -1065,7 +1094,7 @@ impl<'a> Plan<'a> {
             .filter_map(body::named_feature)
     }
 
-    /// Whether the target of the extrude or revolve `id` names a feature that made several bodies.
+    /// Whether the target of the extrude, revolve or loft `id` names a feature that made several bodies.
     fn targets_one_of_several(&self, id: &str) -> bool {
         self.named_targets(id).any(|producer| {
             self.target_producers
@@ -1113,7 +1142,14 @@ impl<'a> Plan<'a> {
         })
     }
 
+    /// A plan of `design` alone, without the bodies its definitions hold.
+    #[cfg(test)]
     fn new(design: &'a Value) -> Result<Self, String> {
+        Self::with_holders(design, &BTreeMap::new())
+    }
+
+    /// `holders` names the one definition that holds each body, as [`body_holders`] reads it.
+    fn with_holders(design: &'a Value, holders: &BTreeMap<&str, &str>) -> Result<Self, String> {
         let mut order = timeline::order(design)?;
         let features: BTreeMap<String, &Value> = json::rows(design, "features")
             .filter_map(|feature| Some((text(feature, "id")?.to_owned(), feature)))
@@ -1161,7 +1197,15 @@ impl<'a> Plan<'a> {
                     .map(str::to_owned);
                 owners.insert(
                     id.clone(),
-                    component.or_else(|| several.then(|| scope.definition.clone())),
+                    component.or_else(|| {
+                        several.then(|| {
+                            features
+                                .get(id)
+                                .and_then(|feature| holder_of_bodies(feature, holders))
+                                .unwrap_or(&scope.definition)
+                                .to_owned()
+                        })
+                    }),
                 );
             }
         }
@@ -1345,6 +1389,7 @@ impl<'a> Plan<'a> {
             constructions: BTreeSet::new(),
             body_targets: body_targets::BodyTargets::default(),
             references: BTreeMap::new(),
+            idle_meshes: BTreeSet::new(),
             result_topologies: Vec::new(),
             made_flats: BTreeMap::new(),
             positions,
@@ -1577,6 +1622,7 @@ impl<'a> Plan<'a> {
                             | "chamfer"
                             | "shell"
                             | "draft"
+                            | "emboss"
                             | "offset"
                             | "sheet_metal"
                             | "move_faces"
@@ -1774,6 +1820,11 @@ impl<'a> Plan<'a> {
                 json!({"kind": "assembly_joint", "value": {"joint": id}}),
             );
             out.features.push(row);
+            return;
+        }
+        // A step of meshes only, of which no later step can make a solid, builds nothing to
+        // report, like a captured position.
+        if self.idle_meshes.contains(id) {
             return;
         }
         // Fusion's component marker owns no body geometry. Keep the same assembly
@@ -2044,6 +2095,16 @@ impl<'a> Plan<'a> {
                     "the zero helix taper is kept as its resolved angle; later changes to its parameter do not carry over",
                 );
             }
+            if kind(&normalized) == Some("sweep") {
+                for what in sweep::fixed_dimensions(&normalized) {
+                    report.push_coded(
+                        Severity::Degraded,
+                        &header.name,
+                        "design-history/sweep-value-resolved",
+                        format!("{what} is kept as its resolved value; later changes to its parameter do not carry over"),
+                    );
+                }
+            }
             header.bound = bound;
             if let Some(Ok((_, note))) = self.base_copies.get(id) {
                 report.push(Severity::Info, &header.name, note.clone());
@@ -2120,9 +2181,12 @@ impl<'a> Plan<'a> {
                 );
             }
         }
-        let only_body = (built.is_ok() && matches!(kind(operation), Some("extrude" | "revolve")))
-            .then(|| ops::only_body(operation.pointer("/value/output")?, id, self))
-            .flatten();
+        let only_body = (built.is_ok()
+            && matches!(kind(operation), Some("extrude" | "revolve" | "loft")))
+        .then(|| ops::only_body(operation.pointer("/value/output")?, id, self))
+        .flatten()
+        // A loft that starts the first body is proven by its own reading.
+        .filter(|only| kind(operation) != Some("loft") || matches!(only, ops::OnlyBody::Target));
         if let Some(only) = only_body {
             let what = match only {
                 ops::OnlyBody::Target => "the file doesn't settle which body it changes; Dutchman takes the only body there is at this point, and keeps the step only if the finished shape matches the original",
@@ -2389,6 +2453,39 @@ fn sketch_operation(sketch: &str) -> Value {
     json!({"kind": "sketch", "value": {"sketch": {"kind": "planar", "sketch": sketch}}})
 }
 
+/// Each body that exactly one product definition holds, with that definition.
+fn body_holders(ir: &CadIr) -> BTreeMap<&str, &str> {
+    let mut holders = BTreeMap::new();
+    for definition in &ir.model.product_definitions {
+        for body in &definition.bodies {
+            holders
+                .entry(body.as_str())
+                .and_modify(|held| *held = None)
+                .or_insert_with(|| Some(definition.id.as_str()));
+        }
+    }
+    holders
+        .into_iter()
+        .filter_map(|(body, held)| Some((body, held?)))
+        .collect()
+}
+
+/// The one definition that holds every body a stored feature names. A base feature states its
+/// bodies, so it belongs with them when it states no component of its own, whichever
+/// component's timeline lists it.
+fn holder_of_bodies<'a>(feature: &Value, holders: &BTreeMap<&str, &'a str>) -> Option<&'a str> {
+    let operation = feature.pointer("/definition/operation")?;
+    if kind(operation) != Some("stored") {
+        return None;
+    }
+    let mut bodies = payload(operation).get("bodies")?.as_array()?.iter();
+    let holder = |body: &Value| holders.get(body.as_str()?).copied();
+    let first = holder(bodies.next()?)?;
+    bodies
+        .all(|body| holder(body) == Some(first))
+        .then_some(first)
+}
+
 /// The features with an earlier step of their component that can have made a body.
 fn after_possible_body(
     members: &[String],
@@ -2416,7 +2513,7 @@ fn after_possible_body(
 }
 
 /// The sketch a feature of the `sketch` operation names.
-fn sketch_of(feature: &Value) -> Option<&str> {
+pub(crate) fn sketch_of(feature: &Value) -> Option<&str> {
     let operation = feature.pointer("/definition/operation")?;
     (kind(operation) == Some("sketch")).then(|| payload(operation).as_str())?
 }
@@ -2457,7 +2554,9 @@ fn unsupported_envelope(feature: &Value) -> Option<String> {
             .and_then(Value::as_str)
             == Some("hole")
     {
-        return Some("the reader assumed missing hole controls; replay of these unstated controls is not supported yet".into());
+        if let Some(reason) = hole_controls::refusal(feature) {
+            return Some(reason);
+        }
     }
 
     // Picks by surface carry no count of their own: a face the reader left out would stay shut.

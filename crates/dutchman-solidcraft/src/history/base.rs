@@ -10,8 +10,10 @@
 //! holding the final body. Any other later change (a move, a blend, a deleted face) would apply
 //! twice, so such a base feature is refused, naming the feature that changes its body.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use cadmpeg_ir::tessellation::Meshed;
+use cadmpeg_ir::topology::ShellMember;
 use serde_json::{json, Value};
 
 use dutchman_core::{LinkedBody, LinkedCopy, Model, Report, Severity};
@@ -41,6 +43,111 @@ pub(super) fn holds_none(definition: &Value) -> bool {
             .pointer("/value/bodies")
             .and_then(Value::as_array)
             .is_some_and(Vec::is_empty)
+}
+
+/// For stored geometry none of whose bodies has a face: the identities a later step would use
+/// it by. There is no solid or surface in it for SolidCraft to import. `None` as well when a
+/// body is a subdivision cage or a mesh, or when the document does not state all of it: those
+/// have a shape, so their step still stops the history.
+pub(super) fn unheld(feature: &Value, ctx: &Context) -> Option<BTreeSet<String>> {
+    if super::operation_kind(feature) != Some("stored_geometry")
+        || feature
+            .pointer("/source_properties/design_reference")
+            .is_some()
+    {
+        return None;
+    }
+    let bodies: BTreeSet<&str> = feature
+        .get("outputs")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    if bodies.is_empty() {
+        return None;
+    }
+    let geometry = &ctx.source?.ir.geometry;
+    // A body that is not in the final geometry may have faces in an earlier state.
+    let known: HashSet<&str> = geometry
+        .bodies
+        .iter()
+        .map(|body| body.id.as_str())
+        .collect();
+    if !bodies.iter().all(|body| known.contains(body)) {
+        return None;
+    }
+    let owned: Vec<_> = geometry
+        .regions
+        .iter()
+        .filter(|region| bodies.contains(region.body.as_str()))
+        .collect();
+    let regions: HashSet<&str> = owned.iter().map(|region| region.id.as_str()).collect();
+    let shells: Vec<_> = geometry
+        .shells
+        .iter()
+        .filter(|shell| regions.contains(shell.region.as_str()))
+        .collect();
+    // Faces the source has and the document does not state are no proof of an empty body.
+    if geometry
+        .bodies
+        .iter()
+        .any(|body| bodies.contains(body.id.as_str()) && body.unstated.is_some())
+        || owned.iter().any(|region| region.unstated.is_some())
+        || shells.iter().any(|shell| shell.unstated.is_some())
+    {
+        return None;
+    }
+    // A subdivision cage and a mesh are shapes without a face.
+    let caged = shells.iter().any(|shell| {
+        shell
+            .members
+            .iter()
+            .any(|member| matches!(member, ShellMember::Subd { .. }))
+    });
+    let meshed = ctx.source?.ir.model.tessellations.iter().any(
+        |mesh| matches!(&mesh.of, Meshed::Body { body, .. } if bodies.contains(body.as_str())),
+    );
+    if caged || meshed {
+        return None;
+    }
+    let owners: HashSet<&str> = shells.iter().map(|shell| shell.id.as_str()).collect();
+    if geometry
+        .faces
+        .iter()
+        .any(|face| owners.contains(face.shell.as_str()))
+    {
+        return None;
+    }
+    let mut ids: BTreeSet<String> = bodies.iter().map(|id| (*id).to_owned()).collect();
+    ids.extend(feature.get("id").and_then(Value::as_str).map(str::to_owned));
+    for shell in shells {
+        if let Ok(members) = serde_json::to_value(&shell.members) {
+            identities(&members, &mut ids);
+        }
+    }
+    Some(ids)
+}
+
+/// The strings in `value` that are record identities.
+fn identities(value: &Value, out: &mut BTreeSet<String>) {
+    match value {
+        Value::String(id) if id.contains('#') => {
+            out.insert(id.clone());
+        }
+        Value::Array(values) => values.iter().for_each(|value| identities(value, out)),
+        Value::Object(fields) => fields.values().for_each(|value| identities(value, out)),
+        _ => {}
+    }
+}
+
+/// Whether `value` names one of the identities `ids` anywhere in it.
+pub(super) fn names_any<T>(value: &Value, ids: &BTreeMap<String, T>) -> Option<String> {
+    match value {
+        Value::String(id) => ids.contains_key(id).then(|| id.clone()),
+        Value::Array(values) => values.iter().find_map(|value| names_any(value, ids)),
+        Value::Object(fields) => fields.values().find_map(|value| names_any(value, ids)),
+        _ => None,
+    }
 }
 
 /// Maps a base feature whose operation is `definition`.
@@ -189,7 +296,8 @@ const ASSUMED_FACE_PICKS: [&str; 5] = [
 ];
 
 /// Why a step bound by the source's name for a pick is refused when the decoder assumed such a
-/// pick. No check is sure to compare the step with the source, so it cannot be kept on trust.
+/// pick. No check is sure to compare the step with the source, so it cannot be kept on trust;
+/// only the shapes stored around the step can settle it ([`super::face_profile::settled`]).
 pub(super) fn assumed_pick(
     feature: &Value,
     design: &Value,
@@ -507,6 +615,9 @@ fn stored_bodies(feature: &Value, ids: &[&str], ctx: &Context) -> Vec<Stored> {
     // Producer evidence, including ambiguity, takes precedence over any fallback.
     let made = states.made_by(id);
     if made.is_empty() {
+        if let Some(stood) = states.stood_elsewhere(id, ids) {
+            return stood.into_iter().map(Stored::Proven).collect();
+        }
         return ids
             .iter()
             .map(|body| {
@@ -1387,6 +1498,10 @@ pub(super) fn stored(
     Ok(mapped)
 }
 
+/// Why stored geometry none of whose bodies is in the finished design is not imported.
+const ONLY_IN_HISTORY: &str = "none of its bodies is a body of the finished design under the same \
+    identity, and importing its shape from a state inside the history is not supported yet";
+
 fn import(feature: &Value, ids: &[&str], ctx: &mut Context) -> Result<Value, String> {
     if ids.is_empty() {
         return Err("it holds no bodies".to_owned());
@@ -1401,8 +1516,14 @@ fn import(feature: &Value, ids: &[&str], ctx: &mut Context) -> Result<Value, Str
     let model = ctx.source.ok_or("its source geometry is not available")?;
     let part = dutchman_core::with_bodies(model, ids, name.clone())
         .map_err(|why| format!("base feature \"{name}\": {why}"))?;
-    let text = step::restate(&part, &mut Report::default())
-        .map_err(|err| format!("base feature \"{name}\": {err}"))?;
+    let text = step::restate(&part, &mut Report::default()).map_err(|err| {
+        let mut finished = model.ir.geometry.bodies.iter();
+        if finished.any(|body| ids.contains(&body.id.as_str())) {
+            format!("base feature \"{name}\": {err}")
+        } else {
+            format!("base feature \"{name}\": {ONLY_IN_HISTORY}")
+        }
+    })?;
     let names = super::faces::import_names(ctx, ids, Some(&text));
     let mut mapped = json!({
         "id": id,
@@ -1577,6 +1698,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_step_uses_left_out_geometry_wherever_it_names_it() {
+        let ids = BTreeMap::from([("model:body#wire".to_owned(), ())]);
+        let user = json!({"definition": {"operation": {"bodies": ["model:body#wire"]}}});
+        assert_eq!(names_any(&user, &ids), Some("model:body#wire".to_owned()));
+        let other = json!({"definition": {"operation": {"bodies": ["model:body#solid"]}}});
+        assert_eq!(names_any(&other, &ids), None);
+    }
+
+    #[test]
     fn claimed_names_take_the_first_free_suffix() {
         let mut names = Names::default();
         names.taken.insert("Body (2)".to_owned());
@@ -1670,6 +1800,22 @@ mod tests {
         assert_eq!(mapped["type"], "import");
         assert!(mapped["_step"].as_str().unwrap().contains("ISO-10303-21"));
         assert_eq!(ctx.named_bodies.len(), 1);
+    }
+
+    #[test]
+    fn stored_geometry_that_the_finished_design_does_not_hold_says_so() {
+        let source = crate::testing::cube();
+        let model = json!({});
+        let mut ctx = Context::testing(&model);
+        ctx.set_source(&source);
+        let why = import(
+            &json!({"id":"insert","name":"Insert"}),
+            &["test:body#absent"],
+            &mut ctx,
+        )
+        .unwrap_err();
+        assert_eq!(why, format!("base feature \"Insert\": {ONLY_IN_HISTORY}"));
+        assert!(ctx.named_bodies.is_empty());
     }
 
     fn base(ordinal: u64) -> Value {

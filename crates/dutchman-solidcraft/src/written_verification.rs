@@ -79,7 +79,7 @@ impl SolidCraftWriter {
             if let Some(why) = verifier.memory_refusal() {
                 return Err(format!("memory limit: {why}"));
             }
-            let cli = available.map_err(|why| limit_reason(why.to_string()))?;
+            let cli = available.map_err(|why| limit_reason(why.to_string(), started.elapsed()))?;
             if builds && cli.supports_measured_rollbacks() {
                 for chunk in features.chunks_mut(BATCH) {
                     step = format!(
@@ -108,7 +108,7 @@ impl SolidCraftWriter {
                     }
                     let results = cli
                         .run(bytes, &script, remaining, "saved design checkpoints")
-                        .map_err(limit_reason)?;
+                        .map_err(|why| limit_reason(why, started.elapsed()))?;
                     if results.len() != script.len() {
                         return Err("the evaluator did not return every checkpoint".to_owned());
                     }
@@ -137,7 +137,7 @@ impl SolidCraftWriter {
                     remaining(allowance, started)?,
                     "saved design opening",
                 )
-                .map_err(limit_reason)?;
+                .map_err(|why| limit_reason(why, started.elapsed()))?;
             accepted(&result)?;
             // Hosts without measured rollbacks can confirm the complete replay only.
             for feature in &mut features {
@@ -183,18 +183,18 @@ fn remaining(
     allowance
         .checked_sub(started.elapsed())
         .filter(|time| !time.is_zero())
-        .ok_or_else(|| "time limit reached".to_owned())
+        .ok_or_else(|| limit_reason(crate::evaluator::ran_out(allowance), started.elapsed()))
 }
 
-fn limit_reason(why: String) -> String {
-    let lower = why.to_ascii_lowercase();
-    if lower.contains("memory") {
+/// `why`, with the limit that stopped the check `elapsed` after it started.
+fn limit_reason(why: String, elapsed: Duration) -> String {
+    if why.to_ascii_lowercase().contains("memory") {
         format!("memory limit: {why}")
-    } else if lower.contains("timed out")
-        || lower.contains("timeout")
-        || lower.contains("time limit")
-    {
-        format!("time limit: {why}")
+    } else if crate::evaluator::out_of_time(&why) {
+        format!(
+            "time limit: {}",
+            crate::evaluator::whole_check(why, elapsed)
+        )
     } else {
         why
     }

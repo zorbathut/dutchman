@@ -9,8 +9,9 @@
 //! surface loft (walls only, a new surface body). A first or last section of a solid loft that
 //! is a point (a position or a vertex) becomes a sketch holding that point, written just
 //! before the loft, since SolidCraft takes a loft's point end as a sketch point. A loft of a
-//! thin wall takes two closed section sketches written just before it (`thin_loft`). Edge and
-//! face simplification after the loft changes no shape and is left to SolidCraft.
+//! thin wall takes two closed section sketches written just before it (`thin_loft`). Curves of
+//! a 3D sketch can be a rail, or a section through an exact planar copy of them. Edge and face
+//! simplification after the loft changes no shape and is left to SolidCraft.
 
 use serde_json::{json, Value};
 
@@ -73,6 +74,62 @@ fn split_spline(sketch: &Mapped, ids: Option<&[&str]>) -> bool {
     })
 }
 
+/// Whether a section or rail is curves picked in a 3D sketch.
+fn is_spatial(operand: &Value) -> bool {
+    operand.get("kind").and_then(Value::as_str) == Some("spatial_sketch_curves")
+}
+
+/// The most curves of a 3D sketch one guide rail takes.
+const MAX_RAIL: usize = 1000;
+
+/// A guide rail of 3D sketch curves, with its curves in the order they connect. The solved
+/// curves must form one open chain without a branch.
+fn connected(guide: &Value, ctx: &Context) -> Result<Value, String> {
+    let malformed = || "its guide rail is malformed".to_owned();
+    if ctx.target_version < crate::SolidCraftVersion::V0_69_0 {
+        return Err("a loft guide rail drawn in a 3D sketch needs SolidCraft 0.69 or newer; choose a newer target to keep this feature editable".to_owned());
+    }
+    let picked = guide
+        .pointer("/value/curves")
+        .and_then(Value::as_array)
+        .filter(|curves| !curves.is_empty())
+        .ok_or_else(malformed)?;
+    if picked.len() > MAX_RAIL {
+        return Err(format!(
+            "a loft guide rail of more than {MAX_RAIL} 3D sketch curves is not supported yet"
+        ));
+    }
+    let broken = || {
+        "its guide rail curves in a 3D sketch do not meet end to end as one open chain, which is \
+         not supported yet"
+            .to_owned()
+    };
+    let mut ends = Vec::with_capacity(picked.len());
+    for curve in picked {
+        let geometry = curve
+            .as_str()
+            .and_then(|id| ctx.row("spatial_sketch_entities", id))
+            .and_then(|row| row.get("geometry"))
+            .ok_or("its guide rail uses a missing 3D sketch curve")?;
+        let [start, end] = super::spatial::ends(geometry)
+            .map_err(|why| {
+                format!("its guide rail uses a curve the 3D sketch does not carry: {why}")
+            })?
+            .ok_or_else(broken)?;
+        ends.push([start.at, end.at]);
+    }
+    let ordered: Vec<&Value> = super::sweep::order(&ends)
+        .ok_or_else(broken)?
+        .into_iter()
+        .filter_map(|index| picked.get(index))
+        .collect();
+    let mut guide = guide.clone();
+    if let Some(curves) = guide.pointer_mut("/value/curves") {
+        *curves = json!(ordered);
+    }
+    Ok(guide)
+}
+
 /// Maps a loft feature whose operation is `definition`, appending any apex sketches
 /// to `preceding` only once the complete loft has mapped.
 pub(crate) fn map(
@@ -81,6 +138,7 @@ pub(crate) fn map(
     ctx: &mut Context,
     preceding: &mut Vec<Value>,
 ) -> Result<Value, String> {
+    let targets = super::extrude::boolean_targets_after(feature, definition, preceding, ctx)?;
     let guidance = definition.get("guidance").unwrap_or(&Value::Null);
     let guides = match guidance.get("kind").and_then(Value::as_str) {
         None => &[][..],
@@ -97,7 +155,10 @@ pub(crate) fn map(
     let rails = guides
         .iter()
         .map(|guide| {
-            curves(Some(guide), ctx, "guide rail")
+            let chain = is_spatial(guide)
+                .then(|| connected(guide, ctx))
+                .transpose()?;
+            curves(Some(chain.as_ref().unwrap_or(guide)), ctx, "guide rail")
                 .map(|(sketch, curves)| json!({"sketch": sketch, "curves": curves}))
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -127,6 +188,9 @@ pub(crate) fn map(
         return Err("closed lofts are not mapped yet".to_owned());
     }
     let surface = !flag("solid", true);
+    if surface && targets.is_some() {
+        return Err("a surface loft that names target bodies is not supported yet".to_owned());
+    }
     let ruled = flag("ruled", false);
     if definition.get("max_degree").is_some_and(|d| !d.is_null()) {
         return Err("lofts with a degree limit are not mapped yet".to_owned());
@@ -154,6 +218,8 @@ pub(crate) fn map(
     }
     let mut sections = Vec::with_capacity(sources.len());
     let mut apex_sketches = Vec::new();
+    // Curves of a 3D sketch state no profile of their own: the rebuilt body must confirm them.
+    let mut from_spatial = guides.iter().any(is_spatial);
     let wall = definition.get("wall").filter(|wall| !wall.is_null());
     if let Some(wall) = wall {
         if surface || !rails.is_empty() {
@@ -242,17 +308,19 @@ pub(crate) fn map(
         if reference.get("kind").and_then(Value::as_str) == Some("native") {
             return Err("its loft section is a native profile: cadmpeg has not supplied a resolved boundary or point; this profile is not supported yet".to_owned());
         }
-        let (sketch_id, profiles) =
-            if reference.get("kind").and_then(Value::as_str) == Some("historical_faces") {
-                super::face_profile::map(
-                    feature,
-                    reference.get("value").unwrap_or(&Value::Null),
-                    ctx,
-                    Some(index),
-                )?
-            } else {
-                profile(Some(section), ctx)?
-            };
+        let (sketch_id, profiles) = if is_spatial(reference) {
+            from_spatial = true;
+            super::spatial::profile::section(reference.get("value"), ctx)?
+        } else if reference.get("kind").and_then(Value::as_str) == Some("historical_faces") {
+            super::face_profile::map(
+                feature,
+                reference.get("value").unwrap_or(&Value::Null),
+                ctx,
+                Some(index),
+            )?
+        } else {
+            profile(Some(section), ctx)?
+        };
         let sketch = ctx
             .sketches
             .get(&sketch_id)
@@ -362,9 +430,13 @@ pub(crate) fn map(
         if let Some(names) = body_names {
             fields.insert("body_names".to_owned(), json!(names));
         }
+        if let Some(targets) = targets {
+            fields.insert("targets".to_owned(), json!(targets));
+        }
     }
     // The wall's thickness is laid out in the section planes; the rebuilt body must confirm it.
     ctx.native_loft_replay_required |= wall.is_some()
+        || from_spatial
         || definition.get("native_option_names").is_some()
         || definition.get("unstated_body").is_some();
     preceding.extend(apex_sketches);
@@ -530,5 +602,40 @@ mod tests {
         assert!(!super::split_spline(&mapped, Some(&["l1"])));
         let plain = sketch(vec![("one", curve("s1", vec![]))]);
         assert!(!super::split_spline(&plain, None));
+    }
+
+    #[test]
+    fn a_rail_in_a_3d_sketch_is_one_open_chain_in_order() {
+        use serde_json::json;
+        let at = |x: f64, z: f64| json!({"x": x, "y": 1.0, "z": z});
+        let line = |id: &str, a, b| {
+            json!({"id": id, "sketch": "s",
+                "geometry": {"kind": "line", "start": a, "end": b}})
+        };
+        let model = json!({"spatial_sketch_entities": [
+            line("a", at(0.0, 0.0), at(0.0, 5.0)),
+            line("b", at(2.0, 9.0), at(0.0, 5.0)),
+            line("c", at(2.0, 9.0), at(2.0, 12.0)),
+            line("off", at(0.0, 5.0), at(-3.0, 9.0)),
+            {"id": "lost", "sketch": "s", "geometry": {"kind": "native", "native_kind": "x"}},
+        ]});
+        let mut ctx = super::Context::testing(&model);
+        ctx.target_version = crate::SolidCraftVersion::V0_69_0;
+        let rail = |curves: &[&str]| {
+            json!({"kind": "spatial_sketch_curves",
+                "value": {"sketch": "s", "curves": curves}})
+        };
+        let ordered = super::connected(&rail(&["b", "a", "c"]), &ctx).unwrap();
+        assert_eq!(ordered["value"]["curves"], json!(["a", "b", "c"]));
+        for curves in [&["a", "c"][..], &["a", "b", "off"][..]] {
+            let refusal = super::connected(&rail(curves), &ctx).unwrap_err();
+            assert!(refusal.contains("one open chain"), "{refusal}");
+        }
+        let refusal = super::connected(&rail(&["a", "lost"]), &ctx).unwrap_err();
+        assert!(refusal.contains("does not carry"), "{refusal}");
+        ctx.target_version = crate::SolidCraftVersion::V0_60_0;
+        assert!(super::connected(&rail(&["a"]), &ctx)
+            .unwrap_err()
+            .contains("0.69"));
     }
 }

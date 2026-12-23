@@ -640,12 +640,14 @@ fn blind_holes_require_drill_point_and_depth_reference_and_read_thread_facts() {
                 assert_eq!(hole["bottom"]["depth_to_tip"], true);
             }
         } else {
-            assert_eq!(kind(&wire, 5), "native", "{case}");
-            if matches!(
+            let assumed = matches!(
                 case,
                 "missing-angle" | "missing-thread-hand" | "missing-thread-mode"
-            ) {
-                // Defaults are decoded in CADIR even when projection lacks input topology.
+            );
+            // A value the reader assumes keeps the hole; the loss names the assumption.
+            let expected = if assumed { "hole" } else { "native" };
+            assert_eq!(kind(&wire, 5), expected, "{case}");
+            if assumed {
                 let design = serde_json::to_value(&result.ir().design).unwrap();
                 let feature = design["features"]
                     .as_array()

@@ -650,4 +650,8 @@ fn a_probe_that_times_out_counts_as_a_search_stopped_early() {
         coded(&report, "geometry/empty-body-search-stopped").len(),
         1
     );
+    assert!(report
+        .losses()
+        .iter()
+        .any(|loss| loss.detail.contains("SolidCraft ran out of time after ")));
 }

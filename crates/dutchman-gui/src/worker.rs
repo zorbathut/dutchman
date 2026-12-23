@@ -766,6 +766,9 @@ mod tests {
                 }
             }
             assert_eq!(reports.len(), 4);
+            for report in &reports {
+                assert_eq!(report["ok"], true, "{report}");
+            }
             for folder in folders {
                 // Folders are written with '/'; join each part so Windows paths compare equal.
                 let nested = |root: &std::path::Path| {

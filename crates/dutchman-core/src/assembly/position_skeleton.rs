@@ -6,6 +6,9 @@ use super::*;
 pub(super) struct Skeleton<'a> {
     pub assembly: Assembly,
     pub paths: BTreeMap<&'a str, Located>,
+    /// The active joints between occurrences that can't be written, so nothing says whether
+    /// they close.
+    pub unchecked: Vec<Value>,
     world_posed: BTreeSet<Vec<usize>>,
     unstored: BTreeSet<Vec<usize>>,
 }
@@ -71,8 +74,29 @@ impl<'a> Skeleton<'a> {
                 .and_then(Value::as_array)
                 .map_or(&[][..], Vec::as_slice)
         };
-        let ordered = joints_in_timeline_order(arena("assembly_joints"), arena("features"));
-        let (joints, _) = joints(&ordered, &paths, &worlds, &inserted_designs(&occurrences));
+        let inserted = inserted_designs(&occurrences);
+        let aliases = native_joint_aliases(document);
+        let (frame_paths, frame_worlds) = with_joint_aliases(&aliases, &paths, &worlds);
+        let framed = joint_container_frames(
+            arena("assembly_joints"),
+            &aliases,
+            &frame_paths,
+            &frame_worlds,
+            &inserted,
+            &Stated::read(&occurrences, worlds.clone()),
+        );
+        let unchecked = framed
+            .iter()
+            .filter(|row| {
+                row.get("suppressed").and_then(Value::as_bool) != Some(true)
+                    // A component the design doesn't have holds nothing.
+                    && row.get("frame_projection_error").and_then(Value::as_str) != Some(NOT_PLACED)
+                    && joint(row, &frame_paths, &frame_worlds, &inserted).is_err()
+            })
+            .cloned()
+            .collect();
+        let ordered = joints_in_timeline_order(&framed, arena("features"));
+        let (joints, _) = joints(&ordered, &frame_paths, &frame_worlds, &inserted);
         assembly.joints = joints;
         assembly.held = rows
             .iter()
@@ -96,6 +120,7 @@ impl<'a> Skeleton<'a> {
         Ok(Self {
             assembly,
             paths,
+            unchecked,
             world_posed,
             unstored,
         })

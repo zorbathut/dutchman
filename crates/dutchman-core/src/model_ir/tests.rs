@@ -31,7 +31,7 @@ fn same(a: &History, b: &History) {
 #[test]
 fn every_reader_of_an_unchanged_document_gets_the_kept_rows() {
     let ir = two_steps();
-    let fresh = History::of(&ir);
+    let fresh = History::of(&ir, &Default::default());
     let view = crate::ir_wire::to_value(&ir).unwrap();
     let before = calls();
     same(&ir.keep_history(), &fresh);
@@ -67,7 +67,7 @@ fn a_mutable_access_drops_the_kept_rows() {
     let before = calls();
     let changed = ir.history();
     assert_eq!(calls(), before + 1);
-    same(&changed, &History::of(&ir));
+    same(&changed, &History::of(&ir, &Default::default()));
     assert_ne!(changed.rows(), first.rows());
 
     // A copy made before the change still holds the document the rows belong to.
@@ -101,7 +101,7 @@ fn a_mutable_access_drops_the_kept_rows() {
 fn a_declined_history_is_projected_once_and_says_why_every_time() {
     let mut ir = two_steps();
     ir.design.containers.clear();
-    let fresh = History::of(&ir);
+    let fresh = History::of(&ir, &Default::default());
     assert!(fresh.rows().is_none());
     let before = calls();
     let _ = ir.keep_history();

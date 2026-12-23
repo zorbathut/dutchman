@@ -19,6 +19,15 @@ pub(super) const COINCIDENT: f64 = 1e-6;
 /// much, and SolidCraft cannot extrude a profile left open there.
 pub(super) const GAP: f64 = 1e-4;
 
+/// Why a line whose ends are one point stops a sketch.
+const NO_LENGTH: &str = "its line has zero length; give it a length or remove it before converting";
+
+/// Why a profile that names a left-out line is refused.
+const OPEN_WITHOUT_LINE: &str = "its profile uses a sketch line of zero length, and its other curves do not close without it; remove the line or close the profile before converting";
+
+/// How many left-out lines a loss names before it only counts them.
+const LISTED: usize = 8;
+
 /// Directions closer than this are the same axis.
 pub(super) const PARALLEL: f64 = 1e-9;
 
@@ -56,17 +65,47 @@ impl Mapped {
     ) -> Result<Vec<Vec<String>>, String> {
         entities
             .into_iter()
-            .map(|ring| {
-                ring.into_iter()
-                    .map(|entity| {
-                        self.curve(&entity).map(Curve::ids).ok_or_else(|| {
-                            "its profile uses a curve the sketch does not carry".to_owned()
-                        })
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-                    .map(|chains| chains.into_iter().flatten().collect())
-            })
+            .map(|ring| self.ring(ring.iter().map(|entity| (Some(entity.as_str()), false))))
             .collect()
+    }
+
+    /// The SolidCraft curves of one closed boundary, in traversal order, each source entity with
+    /// whether the boundary runs it backwards. A line left out for having no length bounds
+    /// nothing, so the boundary goes on without it, but only when its other curves still close.
+    pub(crate) fn ring<'a>(
+        &self,
+        members: impl IntoIterator<Item = (Option<&'a str>, bool)>,
+    ) -> Result<Vec<String>, String> {
+        let mut left_out = false;
+        let mut curves = Vec::new();
+        for (entity, reversed) in members {
+            if entity.is_some_and(|entity| self.left_out(entity)) {
+                left_out = true;
+                continue;
+            }
+            let curve = entity
+                .and_then(|entity| self.curve(entity))
+                .ok_or("its profile uses a curve the sketch does not carry")?;
+            curves.push((curve, reversed));
+        }
+        if left_out && !closes(&curves) {
+            return Err(OPEN_WITHOUT_LINE.to_owned());
+        }
+        Ok(curves
+            .into_iter()
+            .flat_map(|(curve, reversed)| {
+                let mut ids = curve.ids();
+                if reversed {
+                    ids.reverse();
+                }
+                ids
+            })
+            .collect())
+    }
+
+    /// Whether the source entity `entity` was left out because it has no length.
+    pub(crate) fn left_out(&self, entity: &str) -> bool {
+        matches!(self.shapes.get(entity), Some(Shape::Collapsed(_)))
     }
 
     /// Where the sketch point `at` is in model space.
@@ -91,6 +130,38 @@ impl Mapped {
             Shape::Point(_) | Shape::Collapsed(_) | Shape::Center(_) => None,
         }
     }
+}
+
+/// Whether the curves, in order, run from point to shared point back to the first one and can
+/// enclose an area.
+fn closes(curves: &[(&Curve, bool)]) -> bool {
+    let Some(((first, _), rest)) = curves.split_first() else {
+        return false;
+    };
+    let Some((start, end)) = first.start.zip(first.end) else {
+        // A circle or an ellipse is closed by itself.
+        return rest.is_empty() && first.center.is_some();
+    };
+    // Two straight lines between the same points enclose nothing.
+    if curves.len() < 3 && curves.iter().all(|(curve, _)| curve.kind == "line") {
+        return false;
+    }
+    [(start, end), (end, start)].into_iter().any(|(from, to)| {
+        let mut at = to;
+        rest.iter()
+            .all(|(curve, _)| match curve.start.zip(curve.end) {
+                Some((a, b)) if a == at => {
+                    at = b;
+                    true
+                }
+                Some((a, b)) if b == at => {
+                    at = a;
+                    true
+                }
+                _ => false,
+            })
+            && at == from
+    })
 }
 
 /// Maps a sketch feature whose operation is `definition`.
@@ -171,7 +242,7 @@ pub(crate) fn map(
     let stray_count = stray.difference(&crossing).count();
     let crossing_count = crossing.len();
     crossing.extend(stray);
-    let mut builder = Builder::default();
+    let mut builder = Builder::on_plane([origin, x, y]);
     for source in &entities {
         let moved = turn.and_then(|turn| turned(source, turn));
         let entity: &Value = moved.as_ref().unwrap_or(source);
@@ -211,6 +282,9 @@ pub(crate) fn map(
                 builder.point_displacement,
             ),
         );
+    }
+    if let Some(loss) = no_length_loss(&builder.no_length) {
+        report.push(Severity::Degraded, format!("sketch \"{name}\""), loss);
     }
     if stray_count > 0 {
         report.push(
@@ -376,6 +450,10 @@ pub(crate) fn synthesized(
     let mut report = Report::default();
     for entity in entities {
         builder.entity(entity, &mut report)?;
+        // These curves are the caller's own, and nothing here could report a missing one.
+        if !builder.no_length.is_empty() {
+            return Err(NO_LENGTH.to_owned());
+        }
     }
     let mapped = Mapped {
         feature: id,
@@ -766,6 +844,29 @@ pub(super) fn source_points(sketch: &Value, points: &[P2]) -> Option<Vec<V3>> {
     )
 }
 
+/// What to say about the solid lines a sketch lost for having no length.
+fn no_length_loss(ids: &[String]) -> Option<String> {
+    let named: Vec<String> = ids
+        .iter()
+        .take(LISTED)
+        .map(|id| format!("\"{id}\""))
+        .collect();
+    let more = match ids.len().saturating_sub(LISTED) {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    let named = named.join(", ");
+    match ids.len() {
+        0 => None,
+        1 => Some(format!(
+            "line {named} has zero length and is left out; its two ends are one point"
+        )),
+        count => Some(format!(
+            "{count} lines have zero length and are left out ({named}{more}); the two ends of each are one point"
+        )),
+    }
+}
+
 /// What a source sketch entity became.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Shape {
@@ -773,7 +874,8 @@ pub(crate) enum Shape {
     Point(usize),
     /// A curve.
     Curve(Curve),
-    /// A construction curve of no length or sweep that was left out: both ends are this point.
+    /// A line of no length, or a construction arc of no sweep, that was left out: both ends are
+    /// this point.
     Collapsed(usize),
     /// A construction circle of no radius that was left out: its center is this point.
     Center(usize),
@@ -825,6 +927,12 @@ pub(crate) struct Builder {
     pub(crate) point_displacement: f64,
     /// What each source entity became, by its id.
     pub(crate) shapes: BTreeMap<String, Shape>,
+    /// The solid lines left out because they have no length, by source id.
+    no_length: Vec<String>,
+    /// The model origin and the x and y directions of the sketch's plane, where it has one.
+    pub(crate) frame: Option<[V3; 3]>,
+    /// The fixed lines drawn to mirror about. They hold no profile to the sketch origin.
+    pub(crate) axes: Vec<usize>,
 }
 
 impl Default for Builder {
@@ -839,11 +947,22 @@ impl Default for Builder {
             counters: BTreeMap::new(),
             point_displacement: 0.0,
             shapes: BTreeMap::new(),
+            no_length: Vec::new(),
+            frame: None,
+            axes: Vec::new(),
         }
     }
 }
 
 impl Builder {
+    /// An empty sketch on the plane with this model origin and these x and y directions.
+    pub(crate) fn on_plane(frame: [V3; 3]) -> Self {
+        Builder {
+            frame: Some(frame),
+            ..Builder::default()
+        }
+    }
+
     /// The curve at `index`, as written.
     pub(crate) fn curve_json(&self, index: usize) -> Option<&Value> {
         self.curves.get(index)
@@ -974,9 +1093,10 @@ impl Builder {
             .iter()
             .skip(1)
             .any(|p| p.get("fixed").and_then(Value::as_bool) == Some(true))
-            || self.curves.iter().any(|c| {
-                c.get("fixed").and_then(Value::as_bool) == Some(true)
-                    || c.get("infinite").and_then(Value::as_bool) == Some(true)
+            || self.curves.iter().enumerate().any(|(index, c)| {
+                !self.axes.contains(&index)
+                    && (c.get("fixed").and_then(Value::as_bool) == Some(true)
+                        || c.get("infinite").and_then(Value::as_bool) == Some(true))
             });
         let on_origin = constraints.iter().any(|c| {
             ["p", "q"]
@@ -1072,13 +1192,17 @@ impl Builder {
                 let a = self.point(start, refs.first().copied());
                 let b = self.point(end, refs.get(1).copied());
                 if a == b {
-                    let Some(id) = source.filter(|_| construction) else {
-                        return Err(
-                            "its line has zero length; give it a length or remove it before converting"
-                                .to_owned(),
-                        );
-                    };
-                    self.collapse(id, a, "line", report);
+                    let id = source.ok_or(NO_LENGTH)?;
+                    if construction {
+                        self.collapse(id, a, "line", report);
+                    } else if distance(start, end) <= GAP {
+                        // The caller, which knows the sketch's name, reports it.
+                        self.shapes.insert(id.to_owned(), Shape::Collapsed(a));
+                        self.no_length.push(id.to_owned());
+                    } else {
+                        // Its ends share a point record but lie apart.
+                        return Err(NO_LENGTH.to_owned());
+                    }
                     return Ok(());
                 }
                 self.curve(
@@ -1514,6 +1638,9 @@ fn text_link(geometry: &Value, report: &mut Report) -> Result<Option<Value>, Str
             notes.push("a medium weight is set in the regular weight");
         }
         _ => {}
+    }
+    if geometry.get("italic").and_then(Value::as_bool) == Some(true) {
+        style.insert("italic".to_owned(), json!(true));
     }
     let kind_of = |key: &str| {
         geometry
@@ -2270,6 +2397,53 @@ mod tests {
     }
 
     #[test]
+    fn a_solid_line_without_length_is_left_out_with_a_loss_that_names_the_sketch() {
+        let mut plane = frame([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        plane["id"] = json!("s");
+        let line = |id: &str, a: P2, b: P2| {
+            json!({"id": id, "sketch": "s", "construction": false, "endpoint_refs": [],
+                "geometry": {"kind": "line", "start": {"u": a[0], "v": a[1]},
+                    "end": {"u": b[0], "v": b[1]}}})
+        };
+        let model = json!({"sketches": [plane], "sketch_entities": [
+            line("a", [0.0, 0.0], [4.0, 0.0]),
+            line("sliver", [4.0, 0.0], [4.0, 1e-5]),
+            line("b", [4.0, 1e-5], [4.0, 3.0]),
+            line("c", [4.0, 3.0], [0.0, 0.0]),
+        ]});
+        let mut report = Report::default();
+        let sketch = map(
+            &json!({"id": "f", "name": "Rib"}),
+            &json!({"sketch": {"kind": "planar", "sketch": "s"}}),
+            &mut Context::testing(&model),
+            &mut report,
+        )
+        .unwrap();
+        let curves = sketch["sketch"]["curves"].as_array().unwrap();
+        assert_eq!(curves.len(), 3);
+        // The curves beside the line now meet at one point.
+        assert_eq!(curves[0]["b"], curves[1]["a"]);
+        assert!(report.losses().iter().any(|loss| {
+            loss.subject == "sketch \"Rib\""
+                && loss
+                    .detail
+                    .contains("\"sliver\" has zero length and is left out")
+        }));
+    }
+
+    #[test]
+    fn a_line_without_length_still_stops_a_sketch_the_writer_makes() {
+        let frame = ([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let mut row = entity(json!({"kind": "line", "start": {"u": 1.0, "v": 1.0},
+            "end": {"u": 1.0, "v": 1.0}}));
+        row["id"] = json!("z");
+        assert!(synthesized(1, "Helper", frame, &[row])
+            .err()
+            .unwrap()
+            .contains("zero length"));
+    }
+
+    #[test]
     fn only_a_construction_circle_without_a_stated_size_is_left_out() {
         let free = json!({"kind": "fixed", "entity": "edge"});
         let sketch = zero_circle_sketch(true, &free).unwrap();
@@ -2993,6 +3167,15 @@ mod tests {
         );
         assert!(builder.curves.is_empty());
         assert!(report.losses().is_empty());
+    }
+
+    #[test]
+    fn sketch_text_in_an_italic_face_is_set_italic() {
+        let mut builder = Builder::default();
+        builder
+            .entity(&text(json!({"italic": true})), &mut Report::default())
+            .unwrap();
+        assert_eq!(builder.links[0]["source"]["style"], json!({"italic": true}));
     }
 
     #[test]

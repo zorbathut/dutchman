@@ -207,14 +207,19 @@ pub(crate) fn map(feature: &Value, definition: &Value, ctx: &mut Context) -> Res
         }
         extra.insert("scale".to_owned(), json!(scale.to_string()));
     }
-    if let Some(twist) = number(definition.get("twist")).filter(|twist| *twist != 0.0) {
+    // A twist turns a circular section onto itself, and SolidCraft would fit splines to the tube.
+    let twist = number(definition.get("twist")).filter(|twist| *twist != 0.0 && !generated);
+    if let Some(twist) = twist {
         if twist.abs() > 4.0 * std::f64::consts::TAU {
             return Err("sweep twists beyond four turns are not mapped yet".to_owned());
         }
-        extra.insert(
-            "twist".to_owned(),
-            json!(format!("{} deg", twist.to_degrees())),
-        );
+        // The bound name gives the magnitude; the sweep states the sense.
+        let text = match ctx.bound_parameter(feature, twist.abs()) {
+            Some(name) if twist < 0.0 => format!("-{name}"),
+            Some(name) => name,
+            None => format!("{} deg", twist.to_degrees()),
+        };
+        extra.insert("twist".to_owned(), json!(text));
     }
     if let Some(rail) = definition.get("guide_rail").filter(|rail| !rail.is_null()) {
         if ["orientation", "twist", "scale"]
@@ -231,6 +236,17 @@ pub(crate) fn map(feature: &Value, definition: &Value, ctx: &mut Context) -> Res
         extra.insert(
             "rails".to_owned(),
             json!([{"sketch": rail_sketch, "curves": rail_curves}]),
+        );
+    }
+    // Each of these shapes the sweep from the end it starts at.
+    if generated
+        && ["orientation", "scale", "rails"]
+            .iter()
+            .any(|key| extra.contains_key(*key))
+    {
+        return Err(
+            "a circular section with a fixed direction, an end scale, or a guide rail is not mapped yet: the source does not state at which end it starts"
+                .to_owned(),
         );
     }
     let operation = if surface {
@@ -392,7 +408,7 @@ fn chain(entries: Option<&Value>, ctx: &Context) -> Result<(u64, Vec<Value>), St
 
 /// The order in which curves with these end points form one open chain without a branch, from
 /// the free end of the curve picked first; `None` when they form no such chain.
-fn order(ends: &[[[f64; 3]; 2]]) -> Option<Vec<usize>> {
+pub(super) fn order(ends: &[[[f64; 3]; 2]]) -> Option<Vec<usize>> {
     let meet = |a: &[f64; 3], b: &[f64; 3]| {
         a.iter()
             .zip(b)
@@ -686,6 +702,60 @@ pub(super) fn plain(id: u64, name: &str, sketch: u64, profiles: Value, operation
 mod construction_tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+
+    /// The twist `map` writes for a sweep twisted by `twist` radians whose feature binds the
+    /// parameter `Turn`, which holds `held` radians.
+    fn written_twist(twist: f64, held: f64) -> Value {
+        let row = |id: &str, sketch: &str, geometry: Value| json!({"id": id, "sketch": sketch, "construction": false, "geometry": geometry});
+        let ring = row(
+            "ring",
+            "a",
+            json!({"kind": "circle", "center": {"u": 0.0, "v": 0.0}, "radius": 2.0}),
+        );
+        let rail = row(
+            "rail",
+            "b",
+            json!({"kind": "line", "start": {"u": 0.0, "v": 0.0}, "end": {"u": 0.0, "v": 9.0}}),
+        );
+        let model = json!({"sketches": [{"id": "a"}, {"id": "b"}],
+            "sketch_entities": [ring.clone(), rail.clone()]});
+        let source = crate::testing::with(
+            crate::testing::from_format("f3d"),
+            json!([]),
+            json!([{"id": "f3d:model:parameter#1", "name": "Turn", "ordinal": 0,
+                "expression": "1 rad", "value": {"kind": "angle", "value": held}}]),
+        );
+        let mut ctx = Context::testing(&model);
+        ctx.source = Some(&source);
+        ctx.params
+            .insert("f3d:model:parameter#1".to_owned(), "Turn".to_owned());
+        for (feature, id, y, entity) in [
+            (1, "a", [0.0, 1.0, 0.0], &ring),
+            (2, "b", [0.0, 0.0, 1.0], &rail),
+        ] {
+            let frame = ([0.0; 3], [1.0, 0.0, 0.0], y);
+            let entity = std::slice::from_ref(entity);
+            let (_, sketch) =
+                super::super::sketch::synthesized(feature, id, frame, entity).unwrap();
+            ctx.sketches.insert(id.to_owned(), sketch);
+        }
+        let feature = json!({"id": "f", "name": "Rail",
+            "source_properties": {"bound_parameter": "Turn"}});
+        let definition = json!({"twist": twist,
+            "shape": {"kind": "solid", "op": "new_body",
+                "section": {"kind": "profile", "value": {"kind": "sketch", "value": "a"}}},
+            "path": {"kind": "sketch_curves", "value": {"sketch": "b", "curves": ["rail"]}}});
+        map(&feature, &definition, &mut ctx).unwrap()["twist"].clone()
+    }
+
+    #[test]
+    fn a_bound_twist_follows_its_parameter_and_keeps_its_sense() {
+        assert_eq!(written_twist(0.5, 0.5), "Turn");
+        assert_eq!(written_twist(-0.5, 0.5), "-Turn");
+        // The parameter holds another value: the number stays.
+        let number = written_twist(std::f64::consts::FRAC_PI_2, 0.5);
+        assert_eq!(number, "90 deg");
+    }
 
     #[test]
     fn construction_curve_edges_become_a_3d_sketch_of_their_own() {

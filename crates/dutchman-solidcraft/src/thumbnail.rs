@@ -160,10 +160,13 @@ impl SolidCraftWriter {
                     Ok(None) if started.elapsed() < timeout => {
                         std::thread::sleep(Duration::from_millis(20))
                     }
-                    _ => {
+                    unfinished => {
                         let _ = child.kill();
                         let _ = child.wait();
-                        return Err("SolidCraft picture rendering stopped or timed out".into());
+                        return Err(match unfinished {
+                            Ok(_) => crate::evaluator::ran_out(started.elapsed()),
+                            Err(_) => "SolidCraft picture rendering stopped".to_owned(),
+                        });
                     }
                 }
             }

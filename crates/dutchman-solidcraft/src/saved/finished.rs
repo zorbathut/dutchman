@@ -41,7 +41,11 @@ pub fn finished(cli: &Path, design: &[u8], timeout: Duration) -> Result<Finished
             .stderr(Stdio::null());
     })
     .map_err(|err| verify::launch_failure(cli, err))?;
-    let status = verify::wait(&mut child, cli, Instant::now().checked_add(timeout))?;
+    // The export and the measurement share one deadline: a slow first start may use the time
+    // of both.
+    let started = Instant::now();
+    let shared = timeout.saturating_mul(2);
+    let status = verify::wait(&mut child, cli, started.checked_add(shared))?;
     if !status.success() {
         return Err(format!("solidcraft-cli exited with {status}"));
     }
@@ -54,7 +58,9 @@ pub fn finished(cli: &Path, design: &[u8], timeout: Duration) -> Result<Finished
     if step.len() as u64 > MAX_STEP {
         return Err("a finished shape over 256 MiB is not supported yet".to_owned());
     }
-    let measured = verify::evaluate_json(cli, timeout, dir.path(), "measure", design)?;
+    let left = shared.saturating_sub(started.elapsed());
+    let measured = verify::evaluate_json(cli, left, dir.path(), "measure", design)
+        .map_err(|why| crate::evaluator::whole_check(why, started.elapsed()))?;
     let mut shape = measure(step, &measured)?;
     shape.steps = steps(cli, design, timeout);
     Ok(shape)

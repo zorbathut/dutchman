@@ -541,14 +541,118 @@ impl FeatureOrder {
     }
 }
 
-/// Retain a resolved design pick from a standalone stored dependency evaluation.
+/// The stored state that the last blend read its picked edges from, so that blends which follow
+/// one another on one state resolve it once. One cache serves one design: its key is the id of the
+/// state's evaluation.
+#[derive(Default)]
+pub struct BlendStates {
+    /// `None` for a state that no pick can be bound in.
+    last: Option<(String, Option<PickedState>)>,
+    #[cfg(test)]
+    resolutions: usize,
+}
+
+impl BlendStates {
+    /// The state of `evaluation`, resolved unless the call before read the same one.
+    fn read(&mut self, ir: &cadmpeg_ir::CadIr, evaluation: &str) -> Option<&PickedState> {
+        if !matches!(&self.last, Some((held, _)) if held == evaluation) {
+            // Two states are not held at once.
+            self.last = None;
+            #[cfg(test)]
+            {
+                self.resolutions += 1;
+            }
+            self.last = Some((evaluation.to_owned(), PickedState::resolve(ir, evaluation)));
+        }
+        self.last.as_ref()?.1.as_ref()
+    }
+}
+
+/// A resolved state that picks can be bound in.
+struct PickedState {
+    state: cadmpeg_ir::design::edit::state_view::ResolvedState,
+    /// Each body, with the ids of the edges and other records it reaches.
+    bodies: Vec<(String, BTreeSet<String>)>,
+}
+
+impl PickedState {
+    fn resolve(ir: &cadmpeg_ir::CadIr, evaluation: &str) -> Option<Self> {
+        let evaluation = ir
+            .design
+            .evaluations
+            .iter()
+            .find(|row| row.id.as_str() == evaluation)?;
+        let state = ir
+            .evaluation_resolver()
+            .resolve(
+                &evaluation.id,
+                &cadmpeg_core::decode::ResourceLimits::desktop(),
+            )
+            .ok()?;
+        // Records placed apart from their own coordinates are not where the pick states them.
+        if !state.poses().is_empty() || !state.instance_bodies().is_empty() {
+            return None;
+        }
+        let bodies = body_reach(state.records())?;
+        Some(Self { state, bodies })
+    }
+}
+
+/// What each body of `geometry` reaches. `None` when the records are past the limits, repeat an
+/// id, or do not state the whole of a body.
+fn body_reach(
+    geometry: &cadmpeg_ir::document::Topology,
+) -> Option<Vec<(String, BTreeSet<String>)>> {
+    let records = serde_json::to_value(geometry).ok()?;
+    let count = records
+        .as_object()?
+        .values()
+        .try_fold(0usize, |n, rows| n.checked_add(rows.as_array()?.len()))?;
+    if count > LIMIT {
+        return None;
+    }
+    let rows: BTreeMap<&str, &Value> = records
+        .as_object()?
+        .values()
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(|row| Some((row.get("id")?.as_str()?, row)))
+        .collect();
+    if rows.len() != count {
+        return None;
+    }
+    let mut children: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
+    for (arena, key) in [("regions", "body"), ("faces", "shell")] {
+        for row in records.get(arena)?.as_array()? {
+            children
+                .entry(row.get(key)?.as_str()?)
+                .or_default()
+                .push(row);
+        }
+    }
+    let mut work = 100_000;
+    let mut bodies = Vec::new();
+    for body in records.get("bodies")?.as_array()? {
+        let reached = reachable(body, &rows, &children, &mut work)?;
+        bodies.push((
+            body.get("id")?.as_str()?.to_owned(),
+            reached.into_iter().map(str::to_owned).collect(),
+        ));
+    }
+    Some(bodies)
+}
+
+/// Retain a resolved design pick from the state stored after the feature it names. A state based
+/// on an earlier one is read with what it inherits and removes.
 /// The caller must still prove the sampled edge on the rebuilt body.
 ///
-/// `order` is asked for only when the feature holds a resolved pick.
+/// `order` is asked for only when the feature holds a resolved pick. `states` is one cache for all
+/// the blends of `ir`.
 pub fn resolved_blend_input<'o>(
     ir: &cadmpeg_ir::CadIr,
     feature: &str,
     order: impl FnOnce() -> &'o FeatureOrder,
+    states: &mut BlendStates,
 ) -> Result<Option<Value>, String> {
     let unreadable = |_: serde_json::Error| "its stored design could not be read".to_owned();
     // Most blends hold no resolved pick, so look at this feature alone first.
@@ -570,7 +674,7 @@ pub fn resolved_blend_input<'o>(
     }
     blend_design(ir, feature, &own)
         .map_err(unreadable)?
-        .and_then(|design| resolved_blend_state(&design, order(), feature))
+        .and_then(|design| resolved_blend_state(ir, &design, order(), feature, states))
         .map(Some)
         .ok_or_else(|| {
             "its native edge pick carries a resolved edge, but Dutchman could not bind it to a unique stored dependency edge; this selection is not supported yet".to_owned()
@@ -630,7 +734,22 @@ fn blend_design(
             })
             .take(2)
         {
-            evaluations.push(serde_json::to_value(evaluation)?);
+            // The resolver reads the records, which are many times the size of the rest.
+            let mut row = json!({
+                "id": evaluation.id.as_str(),
+                "scope": serde_json::to_value(&evaluation.scope)?,
+                "status": serde_json::to_value(evaluation.status)?,
+                "of": serde_json::to_value(&evaluation.of)?,
+            });
+            if let (Some(configuration), Some(fields)) =
+                (&evaluation.configuration, row.as_object_mut())
+            {
+                fields.insert(
+                    "configuration".to_owned(),
+                    serde_json::to_value(configuration)?,
+                );
+            }
+            evaluations.push(row);
         }
     }
     Ok(Some(json!({
@@ -640,7 +759,13 @@ fn blend_design(
     })))
 }
 
-fn resolved_blend_state(design: &Value, order: &FeatureOrder, id: &str) -> Option<Value> {
+fn resolved_blend_state(
+    ir: &cadmpeg_ir::CadIr,
+    design: &Value,
+    order: &FeatureOrder,
+    id: &str,
+    states: &mut BlendStates,
+) -> Option<Value> {
     let features = design
         .get("features")?
         .as_array()
@@ -730,62 +855,20 @@ fn resolved_blend_state(design: &Value, order: &FeatureOrder, id: &str) -> Optio
     if evaluations.next().is_some()
         || evaluation.get("status")?.as_str()? != "current"
         || evaluation.get("configuration").is_some()
-        || evaluation.pointer("/content/base/kind")?.as_str()? != "empty"
     {
         return None;
     }
-    let delta = evaluation.pointer("/content/delta")?;
-    // Composed, removed or separately posed records need the state composer.
-    for key in ["removed", "poses", "instance_bodies", "names"] {
-        if !delta.get(key)?.as_array()?.is_empty() {
-            return None;
-        }
-    }
-    for key in ["members", "owners"] {
-        if !delta.get(key)?.as_object()?.is_empty() {
-            return None;
-        }
-    }
-    let records = delta.get("records")?;
-    let count = records
-        .as_object()?
-        .values()
-        .try_fold(0usize, |n, rows| n.checked_add(rows.as_array()?.len()))?;
-    if count > LIMIT {
-        return None;
-    }
-    let geometry: cadmpeg_ir::document::Topology = serde_json::from_value(records.clone()).ok()?;
-    let rows: BTreeMap<&str, &Value> = records
-        .as_object()?
-        .values()
-        .filter_map(Value::as_array)
-        .flatten()
-        .filter_map(|row| Some((row.get("id")?.as_str()?, row)))
+    let picked = states.read(ir, evaluation.get("id")?.as_str()?)?;
+    let owners: Vec<&str> = picked
+        .bodies
+        .iter()
+        .filter(|(_, reached)| edges.iter().all(|edge| reached.contains(*edge)))
+        .map(|(body, _)| body.as_str())
         .collect();
-    if rows.len() != count {
-        return None;
-    }
-    let mut children: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
-    for (arena, key) in [("regions", "body"), ("faces", "shell")] {
-        for row in records.get(arena)?.as_array()? {
-            children
-                .entry(row.get(key)?.as_str()?)
-                .or_default()
-                .push(row);
-        }
-    }
-    let mut work = 100_000;
-    let mut owners = Vec::new();
-    for body in records.get("bodies")?.as_array()? {
-        let reached = reachable(body, &rows, &children, &mut work)?;
-        if edges.iter().all(|edge| reached.contains(edge)) {
-            owners.push(body.get("id")?.as_str()?);
-        }
-    }
     let [body] = owners.as_slice() else {
         return None;
     };
-    let lookup = Records::new(&geometry);
+    let lookup = Records::new(picked.state.records());
     let samples: Option<Vec<_>> = edges
         .iter()
         .map(|edge| sample_in(&lookup, edge, body))
@@ -1488,72 +1571,163 @@ mod curved_tests {
             operation_enum(feature).get("value").unwrap_or(&Value::Null)
         }
     }
-    #[test]
-    fn design_resolved_native_picks_require_unique_dependency_geometry() {
+    /// A sketch, then a fillet of an edge that the state stored after the sketch holds, and
+    /// that edge's id.
+    fn picked_blend() -> (cadmpeg_ir::CadIr, Value) {
         use crate::design_history::tests::{design_only, feature, sketch_id, square_sketch};
-        let first = square_sketch(1, 1);
-        let mut second = square_sketch(2, 2);
-        // State the dependency in the design frame: model rows are only a view.
-        second.0["plane"]["inputs"] = json!([{
-            "role": {"subject": "whole", "relation": {"kind": "coincident"}},
-            "reference": {"kind": "picks", "value": {"at": {"kind": "input"},
-                "picks": {"kind": "named", "value": [{"target": {"kind": "native",
-                    "value": {"within": {"kind": "feature", "value": "test:design:feature#1"}}}}]}}}
-        }]);
         let mut ir = design_only(
             vec![
                 feature(1, "Base", json!({"kind":"sketch","value":sketch_id(1)})),
-                feature(2, "Consumer", json!({"kind":"sketch","value":sketch_id(2)})),
+                feature(
+                    2,
+                    "Consumer",
+                    json!({"kind":"fillet","value":{
+                        "sets":[{"kind":"edges","edges":{
+                            "at":{"kind":"input"},"picks":{"kind":"named","value":[{
+                                "target":{"kind":"native","value":{"within":{"kind":"feature","value":"test:design:feature#1"}}},
+                                "resolved":[{"kind":"edge","value":"test:geometry:edge#placeholder"}]
+                            }]}
+                        },"section":{"size":{"kind":"radius","value":{"kind":"literal","value":1.0}}},"hold":[null,null]}],
+                        "controls":{"corners":[],"limits":[],"transitions":[]},
+                        "native_options":{},"source_settings":{}
+                    }}),
+                ),
             ],
-            vec![first, second],
+            vec![square_sketch(1, 1)],
             None,
         );
-        let wire = crate::ir_wire::to_value(&ir).unwrap();
-        let edge = wire["geometry"]["edges"][0]["id"].clone();
-        let mut design = json!({"scopes": [{"definition": "test:model:product_definition#root"}], "features": [
-            {"id": "test:design:feature#1"},
-            {"id": "test:design:feature#2", "definition": {"operation": {
-                "kind": "fillet", "value": {"sets": [{"edges": {
-                    "at": {"kind": "input"}, "picks": {"kind": "named", "value": [{
-                        "target": {"kind": "native", "value": {"within": {"kind": "feature", "value": "test:design:feature#1"}}},
-                        "resolved": [{"kind": "edge", "value": edge}]
-                    }]}
-                }}]}
-            }}}
-        ], "evaluations": [{
-            "status": "current", "scope": "test:model:product_definition#root",
-            "of": {"kind": "state", "value": {"kind": "after", "value": {"kind": "feature", "value": "test:design:feature#1"}}},
-            "content": {"base": {"kind": "empty"}, "delta": {
-                "removed": [], "poses": [], "instance_bodies": [], "names": [],
-                "members": {}, "owners": {}, "records": wire["geometry"]
+        let geometry = serde_json::to_value(&ir.geometry).unwrap();
+        let edge = geometry["edges"][0]["id"].clone();
+        edit_design(&mut ir, |design| {
+            pick_edge(design, &edge);
+            design["evaluations"] = json!([after_base(design, "dependency", &geometry)]);
+        });
+        (ir, edge)
+    }
+
+    /// The state stored after the sketch of [`picked_blend`], holding `records` alone.
+    fn after_base(design: &Value, key: &str, records: &Value) -> Value {
+        json!({
+            "id":format!("test:design:evaluation#{key}"),
+            "status":"current","scope":design["scopes"][0]["definition"],
+            "of":{"kind":"state","value":{"kind":"after","value":{"kind":"feature","value":"test:design:feature#1"}}},
+            "content":{"base":{"kind":"empty"},"delta":{
+                "removed":[],"poses":[],"instance_bodies":[],"names":[],
+                "members":{},"owners":{},"records":records
             }}
-        }]});
-        let order = FeatureOrder::projected(&ir);
+        })
+    }
+
+    fn pick_edge(design: &mut Value, edge: &Value) {
+        design["features"][1]["definition"]["operation"]["value"]["sets"][0]["edges"]["picks"]
+            ["value"][0]["resolved"][0]["value"] = edge.clone();
+    }
+
+    fn edit_design(ir: &mut cadmpeg_ir::CadIr, edit: impl FnOnce(&mut Value)) {
+        let mut design = serde_json::to_value(&ir.design).unwrap();
+        edit(&mut design);
+        ir.design = serde_json::from_value(design).unwrap();
+    }
+
+    /// What the fillet of [`picked_blend`] binds, or `None` when its pick is refused.
+    fn bound(ir: &cadmpeg_ir::CadIr) -> Option<Value> {
+        let order = FeatureOrder::projected(ir);
+        resolved_blend_input(
+            ir,
+            "test:design:feature#2",
+            || &order,
+            &mut BlendStates::default(),
+        )
+        .ok()
+        .map(|state| state.expect("the blend holds a resolved pick"))
+    }
+
+    #[test]
+    fn design_resolved_native_picks_require_unique_dependency_geometry() {
+        let (baseline, edge) = picked_blend();
+        let order = FeatureOrder::projected(&baseline);
         // Binding reads the rows it is given and projects nothing, however many blends ask.
         let projections = || crate::design_history::PROJECTION_CALLS.with(std::cell::Cell::get);
         let before = projections();
         for _ in 0..3 {
-            assert!(resolved_blend_state(&design, &order, "test:design:feature#2").is_some());
+            let state = resolved_blend_input(
+                &baseline,
+                "test:design:feature#2",
+                || &order,
+                &mut BlendStates::default(),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(state["edges"], json!([edge]));
+            assert_eq!(state["edge_geometry"].as_array().unwrap().len(), 1);
         }
         assert_eq!(projections(), before);
-        let state = resolved_blend_state(&design, &order, "test:design:feature#2").unwrap();
-        assert_eq!(state["edges"], json!([edge]));
-        assert_eq!(state["edge_geometry"].as_array().unwrap().len(), 1);
-        let baseline = design.clone();
-        design["features"][1]["definition"]["operation"]["value"]["sets"][0]["edges"]["picks"]
-            ["value"][0]["resolved"][0]["value"] = json!("test:model:edge#missing");
-        assert!(resolved_blend_state(&design, &order, "test:design:feature#2").is_none());
-        design = baseline.clone();
-        design["evaluations"]
-            .as_array_mut()
-            .unwrap()
-            .push(baseline["evaluations"][0].clone());
-        assert!(resolved_blend_state(&design, &order, "test:design:feature#2").is_none());
-        let mut wire = crate::ir_wire::to_value(&ir).unwrap();
-        wire["design"]["sketches"][1]["plane"]["inputs"] = json!([]);
-        ir = crate::ir_wire::from_value(wire).unwrap();
-        let order = FeatureOrder::projected(&ir);
-        assert!(resolved_blend_state(&baseline, &order, "test:design:feature#2").is_none());
+        let refused = |edit: fn(&mut Value)| {
+            let mut ir = baseline.clone();
+            edit_design(&mut ir, edit);
+            assert!(bound(&ir).is_none());
+        };
+        refused(|design| pick_edge(design, &json!("test:model:edge#missing")));
+        refused(|design| design["evaluations"][0]["status"] = json!("stale"));
+        refused(|design| {
+            let mut repeated = design["evaluations"][0].clone();
+            repeated["id"] = json!("test:design:evaluation#duplicate");
+            design["evaluations"].as_array_mut().unwrap().push(repeated);
+        });
+        // A refused consumer keeps its native pick, but its projected row
+        // proves no dependency. Geometry alone must not admit that selection.
+        refused(|design| {
+            design["features"][1]["definition"]["operation"]["value"]["source_settings"] = json!({
+                "dutchman:projection_refusal":{"kind":"text","value":{"kind":"literal","value":"its synthetic dependency is not supported yet"}}
+            });
+        });
+    }
+
+    #[test]
+    fn blends_on_one_state_resolve_it_once() {
+        let (first, edge) = picked_blend();
+        // The same design with the pick on another edge of the same state.
+        let other = json!(first.geometry.edges[1].id);
+        assert_ne!(edge, other);
+        let mut second = first.clone();
+        edit_design(&mut second, |design| pick_edge(design, &other));
+        let order = FeatureOrder::projected(&first);
+        let mut states = BlendStates::default();
+        for ir in [&first, &second, &first, &second] {
+            let cached =
+                resolved_blend_input(ir, "test:design:feature#2", || &order, &mut states).unwrap();
+            assert_eq!(cached, bound(ir));
+        }
+        assert_eq!(states.resolutions, 1);
+    }
+
+    #[test]
+    fn a_picked_edge_is_read_from_a_state_based_on_an_earlier_one() {
+        let (alone, edge) = picked_blend();
+        let expected = bound(&alone).unwrap();
+        let geometry = serde_json::to_value(&alone.geometry).unwrap();
+        let mut nothing = geometry.clone();
+        for arena in nothing.as_object_mut().unwrap().values_mut() {
+            *arena = json!([]);
+        }
+        // The state after the sketch only says what differs from the state at the start.
+        let based = |removed: Value| {
+            let mut ir = alone.clone();
+            edit_design(&mut ir, |design| {
+                let mut start = after_base(design, "start", &geometry);
+                start["of"]["value"] =
+                    json!({"kind":"start","value":design["scopes"][0]["definition"]});
+                let mut later = after_base(design, "dependency", &nothing);
+                later["content"]["base"] =
+                    json!({"kind":"evaluation","value":"test:design:evaluation#start"});
+                later["content"]["delta"]["removed"] = removed;
+                design["evaluations"] = json!([start, later]);
+            });
+            ir
+        };
+        assert_eq!(bound(&based(json!([]))).unwrap(), expected);
+        // An edge that the later state removed is not in it, though the earlier one holds it.
+        assert!(bound(&based(json!([{"kind":"edge","value":edge}]))).is_none());
     }
 
     #[test]

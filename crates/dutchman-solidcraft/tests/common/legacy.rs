@@ -1851,6 +1851,7 @@ fn hole(value: &Value) -> Option<Value> {
         "infer_target_face",
         "infer_target_body",
         "prove_design_entry",
+        "both_sides",
     ];
     if value
         .as_object()?
@@ -2157,7 +2158,14 @@ fn hole(value: &Value) -> Option<Value> {
         out.insert("thread".to_owned(), Value::Object(spec));
     }
     out.insert("series".to_owned(), json!([]));
-    out.insert("native_options".to_owned(), json!({}));
+    // The row's `both_sides` is read from this option of the design's hole.
+    let options = match value.get("both_sides") {
+        None => json!({}),
+        Some(Value::Bool(true)) => json!({"solidedge:hole-side":
+            {"kind":"text","value":{"kind":"literal","value":"both"}}}),
+        Some(_) => return None,
+    };
+    out.insert("native_options".to_owned(), options);
     out.insert("source_settings".to_owned(), json!({}));
     Some(json!({"kind": "hole", "value": out}))
 }

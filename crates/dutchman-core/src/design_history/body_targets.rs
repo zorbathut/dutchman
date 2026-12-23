@@ -426,9 +426,9 @@ impl BodyTargets {
         let (mut row, mut dependencies) = built?;
         let key = match kind(&row) {
             Some("extrude") => "scoped_targets",
-            Some("sweep") => "targets",
+            Some("sweep" | "loft") => "targets",
             _ => {
-                return Err("it changes only some of the bodies before it, which is supported only for extrudes and sweeps yet".to_owned())
+                return Err("it changes only some of the bodies before it, which is supported only for extrudes, sweeps, and lofts yet".to_owned())
             }
         };
         let bodies = makers

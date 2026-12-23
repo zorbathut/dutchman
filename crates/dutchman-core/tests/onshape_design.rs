@@ -344,6 +344,42 @@ fn assembly_instances_keep_studio_history_and_saved_transforms() {
 }
 
 #[test]
+fn each_part_studio_of_an_assembly_goes_by_its_own_name() {
+    for (names, expected) in [
+        (
+            ["Plate", "Lid"],
+            ["Plate (Part Studio)", "Lid (Part Studio)"],
+        ),
+        (
+            ["Plate", "Plate"],
+            ["Plate (Part Studio)", "Plate (Part Studio second)"],
+        ),
+    ] {
+        let bytes = changed(&assembly_bundle(false), |path, value| {
+            if path == "manifest.json" {
+                for (index, name) in names.iter().enumerate() {
+                    value["elements"][index]["name"] = json!(name);
+                }
+            }
+        });
+        let (model, _) = read(&bytes);
+        let model = model.unwrap();
+        let mut files: Vec<_> = model
+            .assembly
+            .as_ref()
+            .unwrap()
+            .parts
+            .iter()
+            .filter_map(|part| part.source_file.as_deref())
+            .collect();
+        files.sort_unstable();
+        let mut expected = expected.to_vec();
+        expected.sort_unstable();
+        assert_eq!(files, expected);
+    }
+}
+
+#[test]
 fn assembly_missing_studio_keeps_the_other_instances_and_reports_loss() {
     let (model, report) = read(&assembly_bundle(true));
     let model = model.unwrap();
@@ -787,6 +823,135 @@ fn a_cut_history_stops_there_on_the_codec_route() {
     );
 }
 
+/// The plate with its corner fillet variable: radii of 0.5 mm at the edge's first vertex and
+/// 1.5 mm at its second. `edit` changes the fillet record.
+fn variable_fillet(smooth: bool, edit: impl Fn(&mut Value)) -> Vec<u8> {
+    let vertex = |id: &str, radius: &str| {
+        json!({"parameters": [
+            {"parameterId": "vertex", "queries": [{"deterministicIds": [id]}]},
+            {"parameterId": "vertexRadius", "expression": radius},
+            {"parameterId": "vertexFlipAsymmetric", "value": false}]})
+    };
+    changed(&fixture("plate-fillet"), |path, value| {
+        if path.ends_with("/bodydetails/2.json") {
+            let body = &mut value["bodies"][0];
+            body["vertices"] = json!([
+                {"id": "low", "point": {"x": 0.0, "y": 0.0, "z": 0.0}},
+                {"id": "high", "point": {"x": 0.0, "y": 0.0, "z": 0.002}}]);
+            body["edges"][0]["vertices"] = json!(["low", "high"]);
+        }
+        if path.ends_with("/features.json") {
+            let fillet = &mut value["features"][2];
+            fillet["parameters"].as_array_mut().unwrap().extend([
+                json!({"parameterId": "isVariable", "value": true}),
+                json!({"parameterId": "blendControlType", "value": "RADIUS"}),
+                json!({"parameterId": "smoothTransition", "value": smooth}),
+                json!({"parameterId": "tangentPropagation", "value": false}),
+                // Listed against the edge's direction: the vertices decide, not the order.
+                json!({"parameterId": "vertexSettings",
+                    "items": [vertex("high", "1.5 mm"), vertex("low", "0.5 mm")]}),
+            ]);
+            edit(fillet);
+        }
+    })
+}
+
+/// The projected history row called `name`, and whether a note still says that variable
+/// fillets are not supported.
+fn projected_row(bytes: &[u8], name: &str) -> (Value, bool) {
+    let (model, mut report) = read(bytes);
+    let model = model.unwrap();
+    let (rows, _) = dutchman_core::design_history::project(&model.ir, &mut report).unwrap();
+    let row = rows["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == name)
+        .unwrap()
+        .clone();
+    let noted = report
+        .losses()
+        .iter()
+        .any(|loss| loss.detail.contains("isVariable is not supported yet"));
+    (row, noted)
+}
+
+#[test]
+fn a_variable_fillet_keeps_its_radius_at_each_end_and_its_law() {
+    for (smooth, law) in [(false, "linear"), (true, "smooth")] {
+        let (row, noted) = projected_row(&variable_fillet(smooth, |_| {}), "Corner round");
+        assert!(!noted, "{row}");
+        let definition = &row["definition"]["value"];
+        assert_eq!(definition["kind"], "fillet", "{row}");
+        let groups = definition["value"]["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0]["radius"]["kind"], "variable");
+        let stations = &groups[0]["radius"]["stations"];
+        assert_eq!(stations["law"]["kind"], law);
+        assert!(
+            stations["chain_start"]["vertex"]
+                .as_str()
+                .is_some_and(|vertex| vertex.ends_with("low")),
+            "{stations}"
+        );
+        let ends: Vec<_> = stations["points"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|point| {
+                assert_eq!(point["at"]["value"]["along"], json!({"kind": "chain"}));
+                (
+                    point["at"]["value"]["fraction"].as_f64().unwrap(),
+                    point["value"].as_f64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(ends, [(0.0, 0.5), (1.0, 1.5)]);
+    }
+}
+
+#[test]
+fn a_variable_fillet_with_an_unread_setting_stays_a_stop() {
+    let set = |key: &'static str, value: Value| {
+        move |fillet: &mut Value| {
+            let rows = fillet["parameters"].as_array_mut().unwrap();
+            rows.retain(|row| row["parameterId"] != key);
+            rows.push(json!({"parameterId": key, "value": value}));
+        }
+    };
+    for bytes in [
+        variable_fillet(false, set("isPartial", json!(true))),
+        variable_fillet(false, set("isAsymmetric", json!(true))),
+        variable_fillet(false, set("tangentPropagation", json!(true))),
+        variable_fillet(false, set("crossSection", json!("CONIC"))),
+        // No vertex states a radius, so nothing shows that the radius changes.
+        variable_fillet(false, set("vertexSettings", Value::Null)),
+    ] {
+        let (row, _) = projected_row(&bytes, "Corner round");
+        assert_eq!(row["definition"]["value"]["kind"], "native", "{row}");
+    }
+}
+
+#[test]
+fn a_suppressed_variable_fillet_stays_suppressed_and_stops_nothing() {
+    let bytes = changed(
+        &variable_fillet(false, |fillet| fillet["suppressed"] = json!(true)),
+        |path, value| {
+            if path.ends_with("/features.json") {
+                let features = value["features"].as_array_mut().unwrap();
+                let mut later = features[0].clone();
+                later["featureId"] = json!("Later sketch");
+                later["name"] = json!("Later sketch");
+                features.push(later);
+            }
+        },
+    );
+    let (row, _) = projected_row(&bytes, "Corner round");
+    assert_eq!(row["suppressed"], true, "{row}");
+    let (later, _) = projected_row(&bytes, "Later sketch");
+    assert_eq!(later["definition"]["value"]["kind"], "sketch", "{later}");
+}
+
 /// The plate alone: no step picks edges or faces, so the bundle needs no rollback states and the
 /// codec reads its whole history.
 fn plate(domain: &str) -> Vec<u8> {
@@ -915,4 +1080,95 @@ fn a_whole_sketch_of_crossing_outlines_stays_editable_and_a_bow_tie_does_not() {
     assert_eq!(profile["kind"], "sketch", "{profile}");
     let bow_tie = [[0.0, 0.0], [0.01, 0.01], [0.0, 0.01], [0.01, 0.0]];
     assert_eq!(extruded_profile(&with_outlines(&[&bow_tie])), None);
+}
+
+/// A plate, then an extrude that ends on the flat face `top` of a round disc. The disc's rims are
+/// whole circles, which the bundle stores without end vertices.
+fn to_round_face(surface: &Value) -> Vec<u8> {
+    let at = |x: f64, y: f64, z: f64| json!({"x": x, "y": y, "z": z});
+    let rim = |id: &str, z: f64| {
+        json!({"id": id, "vertices": [],
+            "curve": {"type": "CIRCLE", "origin": at(0.0, 0.0, z), "radius": 0.007,
+                "normal": at(0.0, 0.0, 1.0)},
+            "geometry": {"startPoint": at(0.007, 0.0, z), "endPoint": at(0.007, 0.0, z),
+                "midPoint": at(-0.007, 0.0, z), "arcSweep": std::f64::consts::TAU}})
+    };
+    let face = |id: &str, surface: Value, rims: &[&str]| {
+        let loops: Vec<Value> = rims
+            .iter()
+            .map(|rim| {
+                json!({"isOuter": rims.len() == 1,
+                    "coedges": [{"edgeId": rim, "orientation": true}]})
+            })
+            .collect();
+        json!({"id": id, "orientation": true, "surface": surface, "loops": loops})
+    };
+    let flat =
+        |z: f64| json!({"type": "PLANE", "origin": at(0.0, 0.0, z), "normal": at(0.0, 0.0, 1.0)});
+    let round = json!({"type": "CYLINDER", "origin": at(0.0, 0.0, 0.0),
+        "axis": at(0.0, 0.0, 1.0), "radius": 0.007});
+    changed(&fixture("plate-fillet"), |path, value| {
+        if path.ends_with("features.json") {
+            value["features"][2] = json!({"btType": "BTMFeature-134", "featureType": "extrude",
+                "featureId": "toFace", "name": "To face", "parameters": [
+                {"parameterId": "bodyType", "value": "SOLID"},
+                {"parameterId": "operationType", "value": "NEW"},
+                {"parameterId": "entities", "queries": [
+                    {"btType": "BTMIndividualSketchRegionQuery-140", "featureId": "Base sketch"}]},
+                {"parameterId": "endBound", "value": "UP_TO_SURFACE"},
+                {"parameterId": "endBoundEntityFace", "queries": [
+                    {"btType": "BTMIndividualQuery-138", "deterministicIds": ["top"]}]}
+            ]});
+        }
+        if path.ends_with("bodydetails/2.json") {
+            let body = &mut value["bodies"][0];
+            body["edges"] = json!([rim("low", 0.0), rim("high", 0.013)]);
+            body["faces"] = json!([
+                face("bottom", flat(0.0), &["low"]),
+                face("top", surface.clone(), &["high"]),
+                face("side", round.clone(), &["low", "high"])
+            ]);
+        }
+    })
+}
+
+#[test]
+fn an_extrude_ends_on_a_flat_face_whose_rim_is_a_whole_circle() {
+    let run = |surface: &Value| {
+        let mut report = Report::default();
+        let model = dutchman_core::read_onshape_codec(
+            std::path::Path::new("synthetic.onshape-bundle"),
+            &to_round_face(surface),
+            &mut report,
+        )
+        .unwrap();
+        let wire = dutchman_core::ir_wire::to_value(&model.ir).unwrap();
+        let row = wire["model"]["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"].as_str().unwrap().ends_with("#toFace"))
+            .unwrap()
+            .clone();
+        (row, format!("{:?}", report.losses()))
+    };
+    let at = |z: f64| json!({"x": 0.0, "y": 0.0, "z": z});
+    let (row, losses) = run(&json!({"type": "PLANE", "origin": at(0.013), "normal": at(1.0)}));
+    let end = &row["definition"]["value"]["value"]["extent"]["side"]["termination"];
+    assert_eq!(end["kind"], "to_plane", "{losses}");
+    assert_eq!(end["plane"]["origin"], at(13.0));
+    assert!(
+        losses.contains("design-history/plane-limit-fixed"),
+        "{losses}"
+    );
+    // The same end on a curved face has no plane to stop at.
+    let (row, losses) = run(
+        &json!({"type": "CYLINDER", "origin": at(0.0), "axis": at(1.0),
+        "radius": 0.007}),
+    );
+    assert_eq!(row["definition"]["value"]["kind"], "native");
+    assert!(
+        losses.contains("extended to a curved (cylinder) surface"),
+        "{losses}"
+    );
 }

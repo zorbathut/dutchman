@@ -175,27 +175,7 @@ pub(super) fn admit(
             }
         }
         // An unsupported touching joint cannot establish that a pose is safe.
-        let occurrences: Vec<_> = rows.iter().collect();
-        let wire_worlds: BTreeMap<_, _> = worlds.iter().map(|(id, p)| (id.as_str(), *p)).collect();
-        for row in document
-            .pointer("/model/assembly_joints")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            if row.get("suppressed").and_then(Value::as_bool) == Some(true) {
-                continue;
-            }
-            if joint(
-                row,
-                &trial.paths,
-                &wire_worlds,
-                &inserted_designs(&occurrences),
-            )
-            .is_ok()
-            {
-                continue;
-            }
+        for row in &trial.unchecked {
             for connector in row
                 .pointer("/operands/value/connectors")
                 .and_then(Value::as_array)
