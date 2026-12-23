@@ -9869,20 +9869,22 @@ mod tests {
     /// without a stated owner. Block is placed once for each of `places`, along x. With `cut`, a
     /// step Block owns changes the body afterwards.
     fn block_from(first: First, places: &[f64], cut: bool) -> Model {
-        block_stating(first, places, cut, false, |_| {})
+        block_stating(first, places, cut, false, None, |_| {})
     }
 
     /// [`block_from`]; with `records_body`, the step also records Block's body as its output.
     fn block_recording(first: First, places: &[f64], cut: bool, records_body: bool) -> Model {
-        block_stating(first, places, cut, records_body, |_| {})
+        block_stating(first, places, cut, records_body, None, |_| {})
     }
 
-    /// [`block_recording`] with its document changed by `edit`.
+    /// [`block_recording`] with its document changed by `edit`. The reader only assumed that the
+    /// stored states hold the body `assumed` as the current geometry does.
     fn block_stating(
         first: First,
         places: &[f64],
         cut: bool,
         records_body: bool,
+        assumed: Option<&str>,
         edit: impl FnOnce(&mut Value),
     ) -> Model {
         use crate::design_history::tests as design;
@@ -9987,6 +9989,20 @@ mod tests {
         wire["design"]["evaluations"] = json!(states);
         edit(&mut wire);
         *model.ir = crate::test_products::read(&wire);
+        let mut report = Report::default();
+        if let Some(assumed) = assumed {
+            report.push_coded(
+                Severity::Degraded,
+                "history",
+                "f3d/history.state-body-inherited",
+                format!(
+                    "scope {root}: the states after its timeline items hold the current bodies \
+                     {assumed} as the current geometry does"
+                ),
+            );
+        }
+        let doubts = crate::design_history::states::Doubts::read(report.losses());
+        model.ir.doubt(std::sync::Arc::new(doubts));
         let mut document = placed_document(&model);
         let occurrences = document["model"]["occurrences"].as_array_mut().unwrap();
         let template = occurrences
@@ -10010,7 +10026,8 @@ mod tests {
                 .unwrap();
             step["outputs"] = json!([body]);
         }
-        let slices = slicing::Index::value(&document).unwrap();
+        let mut slices = slicing::Index::value(&document).unwrap();
+        slices.doubts = model.ir.doubts().clone();
         slice(
             &model,
             &slices,
@@ -10122,15 +10139,16 @@ mod tests {
     /// Where Block, placed at `x` and `z`, holds the square that its steps take from the
     /// component `other`, placed at x = 30. The square's corner is at `corner` along x in the
     /// coordinates of `other`, and Block's body, a cube, at the origin of Block's. `cut` adds a
-    /// second step, and `edit` changes the design last.
+    /// second step, `assumed` is as in [`block_stating`], and `edit` changes the design last.
     fn shared_square_stating(
         corner: f64,
         [x, z]: [f64; 2],
         cut: bool,
+        assumed: Option<&str>,
         edit: impl FnOnce(&mut Value),
     ) -> [f64; 3] {
         use crate::design_history::tests as design;
-        let part = block_stating(First::Extrude(corner), &[x], cut, false, |wire| {
+        let part = block_stating(First::Extrude(corner), &[x], cut, false, assumed, |wire| {
             for feature in wire["design"]["features"].as_array_mut().unwrap() {
                 let owner = if feature["id"] == design::feature_id(4) {
                     "f3d:model:component#other"
@@ -10161,7 +10179,7 @@ mod tests {
     /// [`shared_square_stating`] for one extrude. `stored` is whether the design stores the state
     /// after it.
     fn shared_square(corner: f64, x: f64, z: f64, stored: bool) -> [f64; 3] {
-        shared_square_stating(corner, [x, z], false, |wire| {
+        shared_square_stating(corner, [x, z], false, None, |wire| {
             if !stored {
                 wire["design"]["evaluations"] = json!([]);
             }
@@ -10199,7 +10217,7 @@ mod tests {
         // of the sketch, or only those along it. The first takes the sketch too, or is a step
         // of another kind.
         let run = |first_shares: bool, makes_sides: bool| {
-            let [x, _, _] = shared_square_stating(0.0, [38.0, 0.0], true, |wire| {
+            let [x, _, _] = shared_square_stating(0.0, [38.0, 0.0], true, None, |wire| {
                 operation(wire, 2)["value"]["profile"] = design::whole_sketch(3);
                 if !first_shares {
                     *operation(wire, 1) = design::native("test:Shape");
@@ -10243,7 +10261,7 @@ mod tests {
         use crate::design_history::tests as design;
         // Block was moved by 8 after the revolve, or not since.
         for corner in [0.0, 8.0] {
-            let [x, _, _] = shared_square_stating(corner, [38.0, 0.0], false, |wire| {
+            let [x, _, _] = shared_square_stating(corner, [38.0, 0.0], false, None, |wire| {
                 *operation(wire, 1) = design::revolve(3, design::blind(1.5));
                 // The far side of the cube becomes the round side of a part turn about y.
                 let records = &mut wire["design"]["evaluations"][0]["content"]["delta"]["records"];
@@ -10299,6 +10317,21 @@ mod tests {
             for (found, expected) in square.into_iter().zip(expected) {
                 assert!((found - expected).abs() < 1e-9, "{what}: {square:?}");
             }
+        }
+    }
+
+    #[test]
+    fn a_body_the_reader_only_assumed_does_not_show_where_a_shared_sketch_lies() {
+        // Block was moved by 8 after the extrude, which only its stored body shows.
+        for (assumed, expected) in [
+            (None, 0.0),
+            // Another body than the one the step made.
+            (Some("synthetic:copy:body#copy"), 0.0),
+            // Without that proof the sketch moves with the components.
+            (Some("synthetic:cube:body#0"), -8.0),
+        ] {
+            let [x, _, _] = shared_square_stating(0.0, [38.0, 0.0], false, assumed, |_| {});
+            assert!((x - expected).abs() < 1e-9, "{assumed:?}: {x}");
         }
     }
 
