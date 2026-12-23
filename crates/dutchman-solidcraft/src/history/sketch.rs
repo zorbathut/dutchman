@@ -2438,7 +2438,8 @@ mod tests {
             "end": {"u": 1.0, "v": 1.0}}));
         row["id"] = json!("z");
         assert!(synthesized(1, "Helper", frame, &[row])
-            .unwrap_err()
+            .err()
+            .unwrap()
             .contains("zero length"));
     }
 
