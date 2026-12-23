@@ -79,6 +79,16 @@ name that in their refusal. Loops that touch, cross, or nest more than one deep,
 separation is not proved, are refused with that reason. Outlines run counterclockwise and holes
 clockwise.
 
+A trimmed region (one with pieces of curves) can also state loops that touch in single points as
+one boundary: a circle tangent to a side of the plate it is cut from is part of the plate's outer
+boundary, which then passes the touch point twice. Such a boundary comes apart into simple loops
+in only one way, in whatever order it is stated, when it is in one part and no two loops share a
+second point. The exact lines, arcs, and circles must then prove that the loops meet nowhere else
+and that one lies around all the others. That one is the outline and the others are its holes,
+beside the holes stated separately. A stated hole that is several such loops side by side is
+several holes. Areas joined only in a point, loops that touch twice, a contact where the boundary
+is not divided, and stated directions that put the region on both sides of a loop stay refused.
+
 Unsupported thin features remain represented in the design layer. Regression
 coverage checks their native fallback after a typed document round-trip, preserves
 geometry and design records, and retains named refusal and source-fidelity checks.

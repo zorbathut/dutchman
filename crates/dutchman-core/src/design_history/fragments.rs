@@ -980,21 +980,40 @@ pub(super) fn loops(
         .enumerate()
         .map(|(index, id)| (id.clone(), format!("curve {}", index + 1)))
         .collect();
-    loops_named(boundary, geometries, &labels)
+    let paths = paths(geometries);
+    let read = uses_named(boundary, geometries, &labels, &paths)?;
+    read_loops(&read).unwrap_or_else(Err)
 }
 
-pub(super) fn loops_named(
+/// One closed loop or several separate ones. The outer error is the refusal of a boundary that
+/// is neither.
+fn read_loops(read: &Uses) -> Result<Result<Loops, String>, String> {
+    match chain(read.rows.clone(), read.duplicates) {
+        Ok(ring) => Ok(Ok(Loops::One(ring))),
+        // Two picks of one piece leave no proof that every loop was meant once.
+        Err(reason) if read.duplicates > 0 => Ok(Err(reason)),
+        Err(reason) => separate::read(&read.rows, &read.spans).ok_or(reason),
+    }
+}
+
+/// [`loops`] for the outer boundary of a stated region or for the boundary of one `hole`, which
+/// can also touch itself in single points, and whether it does. An outer boundary is then the
+/// outline and the holes that touch it, and a hole the several holes that touch each other.
+pub(super) fn region_loops(
     boundary: &Value,
     geometries: &BTreeMap<String, Value>,
     labels: &BTreeMap<String, String>,
-) -> Result<Loops, String> {
+    hole: bool,
+) -> Result<(Loops, bool), String> {
     let paths = paths(geometries);
     let read = uses_named(boundary, geometries, labels, &paths)?;
-    match chain(read.rows.clone(), read.duplicates) {
-        Ok(ring) => Ok(Loops::One(ring)),
-        // Two picks of one piece leave no proof that every loop was meant once.
-        Err(reason) if read.duplicates > 0 => Err(reason),
-        Err(reason) => separate::read(&read.rows, &read.spans).unwrap_or(Err(reason)),
+    match read_loops(&read) {
+        Ok(found) => found.map(|loops| (loops, false)),
+        Err(reason) => match separate::touching(&read.rows, &read.spans, hole) {
+            Some(Ok(loops)) => Ok((loops, true)),
+            Some(Err(why)) => Err(format!("{reason}; {why}")),
+            None => Err(reason),
+        },
     }
 }
 
