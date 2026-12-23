@@ -1007,11 +1007,25 @@ pub(super) fn region_loops(
 ) -> Result<(Loops, bool), String> {
     let paths = paths(geometries);
     let read = uses_named(boundary, geometries, labels, &paths)?;
-    match read_loops(&read) {
+    let found = read_loops(&read);
+    let touching = || separate::touching(&read.rows, &read.spans, hole);
+    match found {
+        // A walk with stated directions that starts where two loops touch closes as one loop, and
+        // no choice along it shows the point it passes twice. Where the curves leave the
+        // loops unproved, the stated walk stands.
+        Ok(Ok(one @ Loops::One(_))) if read.duplicates == 0 => match touching() {
+            Some(separate::Touching::Read(loops)) => Ok((loops, true)),
+            Some(separate::Touching::NotOneRegion(why)) => Err(format!(
+                "the fragment boundary is not one region's: {why}; this is not supported yet"
+            )),
+            Some(separate::Touching::Unproved(_)) | None => Ok((one, false)),
+        },
         Ok(found) => found.map(|loops| (loops, false)),
-        Err(reason) => match separate::touching(&read.rows, &read.spans, hole) {
-            Some(Ok(loops)) => Ok((loops, true)),
-            Some(Err(why)) => Err(format!("{reason}; {why}")),
+        Err(reason) => match touching() {
+            Some(separate::Touching::Read(loops)) => Ok((loops, true)),
+            Some(separate::Touching::NotOneRegion(why) | separate::Touching::Unproved(why)) => {
+                Err(format!("{reason}; {why}"))
+            }
             None => Err(reason),
         },
     }

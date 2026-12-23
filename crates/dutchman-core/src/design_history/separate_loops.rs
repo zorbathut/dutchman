@@ -627,6 +627,16 @@ fn touching_chains(uses: &[(Value, P, P)]) -> Option<Vec<Vec<(usize, bool)>>> {
     if met.iter().any(|uses| uses.len() % 2 != 0) || met.iter().all(|uses| uses.len() == 2) {
         return None;
     }
+    // Ends of two corners this close could count as one contact below, which would hide a second.
+    let points = corners.points();
+    if points.iter().enumerate().any(|(i, a)| {
+        points
+            .iter()
+            .skip(i + 1)
+            .any(|b| (a[0] - b[0]).hypot(a[1] - b[1]) <= 4. * EPS)
+    }) {
+        return None;
+    }
     let mut used = vec![false; uses.len()];
     let mut loops = Vec::new();
     // The corners walked so far, to find the uses that a closed walk leaves over.
@@ -687,13 +697,22 @@ fn lies_inside(ring: &[Piece], other: &[Piece]) -> Option<bool> {
     surrounds(other, p)
 }
 
+/// What a boundary whose loops touch in single points is.
+pub(super) enum Touching {
+    Read(Loops),
+    /// The curves prove that it does not bound one region, or several holes.
+    NotOneRegion(String),
+    Unproved(String),
+}
+
 /// The loops of a boundary that touch in single points, proved from their exact curves.
-fn touching_meaning(rings: &[Vec<Piece>], hole: bool) -> Result<Loops, String> {
+fn touching_meaning(rings: &[Vec<Piece>], hole: bool) -> Result<Touching, String> {
     prove_contacts(rings, true)?;
     let total: usize = rings.iter().map(Vec::len).sum();
     if total.saturating_mul(total) > MAX_COMPARISONS {
         return Err(TOO_MANY.into());
     }
+    let refused = |why: &str| Ok(Touching::NotOneRegion(why.to_owned()));
     let mut around = Vec::new();
     for (i, ring) in rings.iter().enumerate() {
         for (j, other) in rings.iter().enumerate() {
@@ -712,8 +731,8 @@ fn touching_meaning(rings: &[Vec<Piece>], hole: bool) -> Result<Loops, String> {
         {
             Some(*outer)
         }
-        _ if hole => return Err("one lies inside another".into()),
-        _ => return Err("they do not all lie inside one of them".into()),
+        _ if hole => return refused("one lies inside another"),
+        _ => return refused("they do not all lie inside one of them"),
     };
     // The region lies on one side of the whole boundary, so the stated directions are either
     // all those of this reading or all the opposite.
@@ -726,7 +745,7 @@ fn touching_meaning(rings: &[Vec<Piece>], hole: bool) -> Result<Loops, String> {
             };
             let same = stated == (piece.back != flip);
             if *kept.get_or_insert(same) != same {
-                return Err("their stated directions put the region on both sides".into());
+                return refused("their stated directions put the region on both sides");
             }
         }
     }
@@ -739,10 +758,10 @@ fn touching_meaning(rings: &[Vec<Piece>], hole: bool) -> Result<Loops, String> {
             holes.push(directed(ring, true)?);
         }
     }
-    Ok(match outline {
+    Ok(Touching::Read(match outline {
         Some(outer) => Loops::Holed { outer, holes },
         None => Loops::Several(holes),
-    })
+    }))
 }
 
 /// Read a boundary whose loops touch each other in single points, as where a hole touches the
@@ -754,15 +773,17 @@ pub(super) fn touching(
     uses: &[(Value, P, P)],
     spans: &[(Curve, Curve)],
     hole: bool,
-) -> Option<Result<Loops, String>> {
+) -> Option<Touching> {
     let rings = touching_chains(uses)?
         .iter()
         .map(|steps| pieces(steps, uses, spans))
         .collect::<Option<Vec<_>>>()?;
-    Some(
-        touching_meaning(&rings, hole)
-            .map_err(|why| format!("its loops touch in single points, and {why}")),
-    )
+    let named = |why| format!("its loops touch in single points, and {why}");
+    Some(match touching_meaning(&rings, hole) {
+        Ok(Touching::NotOneRegion(why)) => Touching::NotOneRegion(named(why)),
+        Ok(read) => read,
+        Err(why) => Touching::Unproved(named(why)),
+    })
 }
 
 #[cfg(test)]
@@ -1139,6 +1160,32 @@ mod tests {
         assert!(loops(&json!(boundary), &curves)
             .unwrap_err()
             .contains("junctions with more than two incident ends=2"));
+    }
+
+    #[test]
+    fn a_stated_walk_may_start_anywhere_even_where_two_loops_touch() {
+        let (mut plate, curves) = plate_with_two_tangent_holes();
+        plate.drain(6..8);
+        let mut squares = rectangle("a", (0., 0.), (4., 4.));
+        squares.extend(rectangle("b", (4., 4.), (8., 8.)));
+        let eight_curves: Curves = squares.into_iter().collect();
+        // Both squares counterclockwise, the second walked where the first reaches (4, 4).
+        let mut eight: Vec<_> = ["a0", "a1", "b0", "b1", "b2", "b3", "a2", "a3"]
+            .iter()
+            .map(|id| json!({"entity":id,"reversed":false}))
+            .collect();
+        for _ in 0..plate.len() {
+            plate.rotate_left(1);
+            let (outer, holes) = holed(&plate, &curves);
+            assert!((outer - 800.).abs() < 1e-9, "{outer}");
+            assert_eq!(holes.len(), 1);
+            assert!((holes[0] + 18. * PI).abs() < 1e-9, "{holes:?}");
+        }
+        for _ in 0..eight.len() {
+            eight.rotate_left(1);
+            let error = region(&eight, &eight_curves, false).unwrap_err();
+            assert!(error.contains("do not all lie inside one"), "{error}");
+        }
     }
 
     #[test]

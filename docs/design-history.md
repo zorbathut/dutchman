@@ -88,6 +88,8 @@ and that one lies around all the others. That one is the outline and the others 
 beside the holes stated separately. A stated hole that is several such loops side by side is
 several holes. Areas joined only in a point, loops that touch twice, a contact where the boundary
 is not divided, and stated directions that put the region on both sides of a loop stay refused.
+Where the curves leave this unproved, as with an ellipse or a spline, a boundary that states its
+directions and closes as one walk is kept as that walk.
 
 Unsupported thin features remain represented in the design layer. Regression
 coverage checks their native fallback after a typed document round-trip, preserves
