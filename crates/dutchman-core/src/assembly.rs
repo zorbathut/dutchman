@@ -9649,9 +9649,17 @@ mod tests {
             ("f3d:model:occurrence#20", false),
             ("f3d:model:occurrence#0", true),
         ] {
-            let joint = joining(first, "f3d:model:occurrence#21");
-            let (model, resolved) = at_a_plane(false, &there, Some(joint), false, up_to);
+            // The joint takes the place of a step the fixtures build: they rebuild joints as
+            // steps of another timeline.
+            let (model, resolved) = up_to_a_plane(false, &there, true, false);
             let mut wire = crate::ir_wire::to_value(&model.ir).unwrap();
+            let step = crate::design_history::tests::feature_id(3);
+            wire["design"]["features"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|row| row["id"] == step.as_str())
+                .unwrap()["definition"]["operation"] = joining(first, "f3d:model:occurrence#21");
             let bare = "f3d:model:component#bare";
             let ids = ["f3d:model:occurrence#20", "f3d:model:occurrence#21"];
             let rows = wire["model"]["occurrences"].as_array_mut().unwrap();
@@ -9765,7 +9773,8 @@ mod tests {
 
     #[test]
     fn a_repeated_part_keeps_a_plane_that_one_of_its_places_has_as_stated() {
-        let repeated = |there: &Value| {
+        // Block stands at the origin and at `[x, y]`.
+        let repeated = |there: &Value, [x, y]: [f64; 2]| {
             let (model, resolved) = up_to_a_plane(false, there, false, false);
             let mut wire = crate::ir_wire::to_value(&model.ir).unwrap();
             let rows = wire["model"]["occurrences"].as_array_mut().unwrap();
@@ -9775,7 +9784,8 @@ mod tests {
                 .unwrap()
                 .clone();
             second["id"] = json!("f3d:model:occurrence#8");
-            second["transform"][0][3] = json!(70.0);
+            second["transform"][0][3] = json!(x);
+            second["transform"][1][3] = json!(y);
             rows.push(second);
             for definition in wire["model"]["product_definitions"].as_array_mut().unwrap() {
                 if let Some(children) = definition["occurrences"].as_array_mut() {
@@ -9787,13 +9797,19 @@ mod tests {
             let ir = crate::ir_wire::from_str(&wire.to_string()).unwrap().into();
             (Model { ir, ..model }, resolved)
         };
-        let (model, resolved) = repeated(&json!(IDENTITY));
+        let (model, resolved) = repeated(&json!(IDENTITY), [70.0, 0.0]);
         assert_eq!(limit_of(&model), Ok(resolved));
         assert!(unsure_of_a_plane(&model));
         // Neither place of the part puts the plane where the step states it.
-        let (model, _) = repeated(&json!(TURNED));
+        let (model, _) = repeated(&json!(TURNED), [70.0, 70.0]);
         let why = limit_of(&model).unwrap_err();
         assert!(why.contains(solved_plane::REPEATED), "{why}");
+        // Moved along the turned plane, the second place has it where the first does.
+        let (model, _) = repeated(&json!(TURNED), [70.0, 0.0]);
+        let plane = limit_of(&model).unwrap();
+        assert!(near_mm(&plane["origin"]["y"], 5.0), "{plane}");
+        assert!(near_mm(&plane["normal"]["y"], 1.0), "{plane}");
+        assert!(!unsure_of_a_plane(&model));
     }
 
     #[test]
