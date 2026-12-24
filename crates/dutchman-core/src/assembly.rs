@@ -10214,11 +10214,12 @@ mod tests {
     fn the_first_step_that_shares_a_sketch_shows_where_it_lies() {
         use crate::design_history::tests as design;
         // Block was moved by 8 after its steps. The second makes the faces square to the plane
-        // of the sketch, or only those along it. The first takes the sketch too, or is a step
+        // of the sketch and its end, or only those along the plane. The first takes the sketch too, or is a step
         // of another kind.
         let run = |first_shares: bool, makes_sides: bool| {
             let [x, _, _] = shared_square_stating(0.0, [38.0, 0.0], true, None, |wire| {
                 operation(wire, 2)["value"]["profile"] = design::whole_sketch(3);
+                operation(wire, 2)["value"]["span"] = design::blind(10.0);
                 if !first_shares {
                     *operation(wire, 1) = design::native("test:Shape");
                 }
@@ -10228,13 +10229,14 @@ mod tests {
                 let mut removed = Vec::new();
                 for (face, plane) in face_planes(&records) {
                     let side = plane["normal"]["z"].as_f64().unwrap().abs() < 0.5;
-                    if side == makes_sides {
+                    let top = plane["origin"]["z"].as_f64().unwrap() > 5.0;
+                    if top || side == makes_sides {
                         let old = format!("{face}-earlier");
                         earlier = earlier.replace(&format!("\"{face}\""), &format!("\"{old}\""));
                         removed.push(json!({"kind": "face", "value": old}));
                     }
                 }
-                assert!(matches!(removed.len(), 2 | 4));
+                assert!(matches!(removed.len(), 2 | 5));
                 states[0]["content"]["delta"]["records"] = serde_json::from_str(&earlier).unwrap();
                 states[1]["content"]["delta"]["removed"] = json!(removed);
             });
@@ -10262,8 +10264,8 @@ mod tests {
         // Block was moved by 8 after the revolve, or not since.
         for corner in [0.0, 8.0] {
             let [x, _, _] = shared_square_stating(corner, [38.0, 0.0], false, None, |wire| {
-                *operation(wire, 1) = design::revolve(3, design::blind(1.5));
-                // The far side of the cube becomes the round side of a part turn about y.
+                *operation(wire, 1) = design::revolve(3, design::blind(std::f64::consts::TAU));
+                // The far side of the cube becomes the round side of a turn about y.
                 let records = &mut wire["design"]["evaluations"][0]["content"]["delta"]["records"];
                 let far = records["surfaces"]
                     .as_array_mut()
@@ -10280,6 +10282,20 @@ mod tests {
                     "ref_direction": design::xyz([1.0, 0.0, 0.0]), "radius": 10.0}});
             });
             assert!(x.abs() < 1e-9, "drawn at {corner}, taken over at {x}");
+        }
+    }
+
+    #[test]
+    fn a_shared_sketch_beside_the_place_its_step_made_is_not_taken_for_it() {
+        // `other` stands 40 from Block, and stood somewhere else for the extrude. At its own
+        // coordinates the square lies beside the cube, with one side on it, or on its other end.
+        for corner in [[-10.0, 0.0], [10.0, 0.0], [0.0, 10.0]] {
+            let [x, z] = corner;
+            let found = shared_square_stating(x, [-10.0, 0.0], false, None, |wire| {
+                let plane = &mut wire["design"]["sketches"][0]["plane"]["resolved"];
+                plane["origin"]["z"] = json!(z);
+            });
+            assert!((found[0] - x - 40.0).abs() < 1e-9, "{corner:?}: {found:?}");
         }
     }
 
