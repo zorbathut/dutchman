@@ -62,7 +62,7 @@ pub(super) fn parameters(slice: &mut Design, source: &Design) -> Result<(), Stri
 /// its identity, name and position, and names nothing the slice may not hold.
 pub(super) fn refuse(
     slice: &mut Design,
-    refused: &BTreeMap<String, &'static str>,
+    refused: &BTreeMap<String, impl AsRef<str>>,
 ) -> Result<(), String> {
     for feature in &mut slice.features {
         let Some(reason) = refused.get(feature.id.as_str()) else {
@@ -72,7 +72,7 @@ pub(super) fn refuse(
             serde_json::from_value(json!({"operation": {"kind": "native", "value": {
             "kind": "dutchman:validation-refused", "native_options": {},
             "source_settings": {"dutchman:validation_reason": {"kind": "text",
-                "value": {"kind": "literal", "value": reason}}}}}}))
+                "value": {"kind": "literal", "value": reason.as_ref()}}}}}}))
             .map_err(|err| err.to_string())?;
         feature.placement = None;
         feature.driven_by = None;

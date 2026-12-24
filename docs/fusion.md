@@ -819,6 +819,11 @@ from its component's coordinates into the part's by where both components are pl
 - **A sketch** keeps its dimensions when they use nothing but its own curves. Otherwise its curves
   come in fixed, and the report says so.
 
+A step that states the solved position of such a plane itself, as a mirror and the start or end of
+an extrude do, gets that position moved the same way. It stays where the step states it when the
+stored result shows it there: a face the step made on its start or end plane, or a mirror image of
+every flat and round face the mirror made.
+
 When the position isn't certain, the history stops at the step and the report says why. For a
 plane, axis, or point that is when either component is placed more than once, isn't placed, or is
 scaled or mirrored, or when a later joint or captured position can have moved the components

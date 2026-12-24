@@ -815,6 +815,20 @@ pub(super) fn project(feature: &Value) -> Result<Value, String> {
     }
 }
 
+/// The origin and normal of the plane the datum `feature` states, where [`project`] reads it.
+pub(crate) fn plane_of(feature: &Value) -> Option<([f64; 3], [f64; 3])> {
+    let projected = project(feature).ok()?;
+    if kind(&projected) != Some("datum_plane") {
+        return None;
+    }
+    let read = |path: &str| {
+        payload(&projected)
+            .pointer(path)
+            .and_then(super::json::vector)
+    };
+    Some((read("/frame/origin")?, read("/frame/normal")?))
+}
+
 /// The datum `feature` as a component placed elsewhere holds it: its position moved by `by`,
 /// and nothing of how it was made, which stays with the component that made it. The position is
 /// the one [`project`] reads, so the feature's own placement is in it already.

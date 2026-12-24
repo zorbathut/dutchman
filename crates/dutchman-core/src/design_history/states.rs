@@ -1216,6 +1216,48 @@ impl<'a> StateIndex<'a> {
         }
     }
 
+    /// The faces the model holds right before `feature`, or `None` when no stored state says.
+    pub fn faces_before(&self, feature: &str) -> Option<BTreeSet<String>> {
+        let place = self.outputs.places.get(feature)?;
+        let Some(position) = self.input_position(place)? else {
+            return Some(BTreeSet::new());
+        };
+        let (_, _, state) = bodies(self, place.scope, &position)?;
+        let faces = &state.state.records().faces;
+        Some(
+            faces
+                .iter()
+                .map(|face| face.id.as_str().to_owned())
+                .collect(),
+        )
+    }
+
+    /// Where the state right before the step at `place` stands: `Some(None)` when the model holds
+    /// nothing there, and `None` when no stored state says.
+    fn input_position(&self, place: &Place<'_>) -> Option<Option<Position>> {
+        if self.omits_around(place) {
+            return None;
+        }
+        if self.evaluations.at(place.scope, &place.before).is_some() {
+            return Some(Some(place.before.clone()));
+        }
+        if let Some(earlier) = &place.input_after {
+            let earlier = Position::After(Member::Feature(earlier.clone()));
+            return (!self.omits_at(place.scope, &earlier)).then_some(Some(earlier));
+        }
+        if !self.opens_history(place) {
+            return None;
+        }
+        // Before the first step of a scope that can build a body, the model holds what the
+        // state at the timeline's start states, and nothing where none is stored there.
+        match timeline_start(place)
+            .filter(|start| self.evaluations.at(place.scope, start).is_some())
+        {
+            Some(start) if self.omits_at(place.scope, &start) => None,
+            start => Some(start),
+        }
+    }
+
     /// Whether no step of the scope that can build a body comes before `place`.
     fn opens_history(&self, place: &Place<'_>) -> bool {
         let Some(rank) = self.outputs.positions.get(&place.after) else {

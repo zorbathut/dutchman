@@ -276,12 +276,12 @@ fn states_a_vector(value: &Value) -> bool {
     }
 }
 
-fn moved(point: Vector, by: &Placement3x4) -> Vector {
+pub(super) fn moved(point: Vector, by: &Placement3x4) -> Vector {
     let [x, y, z] = point;
     by.map(|[a, b, c, t]| a * x + b * y + c * z + t)
 }
 
-fn turned(direction: Vector, by: &Placement3x4) -> Vector {
+pub(super) fn turned(direction: Vector, by: &Placement3x4) -> Vector {
     let [x, y, z] = direction;
     by.map(|[a, b, c, _]| a * x + b * y + c * z)
 }
