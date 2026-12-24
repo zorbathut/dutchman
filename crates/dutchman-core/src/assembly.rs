@@ -9827,9 +9827,20 @@ mod tests {
         }
     }
 
-    /// `model` with the occurrences 20 and 21 of a component without bodies.
-    fn beside_two_others(model: Model) -> Model {
+    /// `model` with the occurrences 20 and 21 of a component without bodies. A joint between
+    /// `joined` and the second of them takes the place of step 3, which the fixtures have to build
+    /// first: they rebuild joints as steps of another timeline.
+    fn beside_two_others(model: Model, joined: Option<&str>) -> Model {
         let mut wire = crate::ir_wire::to_value(&model.ir).unwrap();
+        if let Some(first) = joined {
+            let step = crate::design_history::tests::feature_id(3);
+            wire["design"]["features"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|row| row["id"] == step.as_str())
+                .unwrap()["definition"]["operation"] = joining(first, "f3d:model:occurrence#21");
+        }
         let bare = "f3d:model:component#bare";
         let ids = ["f3d:model:occurrence#20", "f3d:model:occurrence#21"];
         let rows = wire["model"]["occurrences"].as_array_mut().unwrap();
@@ -9855,8 +9866,8 @@ mod tests {
         Model { ir, ..model }
     }
 
-    /// `model` with a second `Block` at x = 70.
-    fn with_a_second_block(model: Model) -> Model {
+    /// `model` with a second `Block` at `[x, y]`.
+    fn with_a_second_block(model: Model, [x, y]: [f64; 2]) -> Model {
         let mut wire = crate::ir_wire::to_value(&model.ir).unwrap();
         let rows = wire["model"]["occurrences"].as_array_mut().unwrap();
         let mut second = rows
@@ -9865,7 +9876,8 @@ mod tests {
             .unwrap()
             .clone();
         second["id"] = json!("f3d:model:occurrence#8");
-        second["transform"][0][3] = json!(70.0);
+        second["transform"][0][3] = json!(x);
+        second["transform"][1][3] = json!(y);
         rows.push(second);
         for definition in wire["model"]["product_definitions"].as_array_mut().unwrap() {
             if let Some(children) = definition["occurrences"].as_array_mut() {
@@ -9885,9 +9897,8 @@ mod tests {
             ("f3d:model:occurrence#20", false),
             ("f3d:model:occurrence#0", true),
         ] {
-            let joint = joining(first, "f3d:model:occurrence#21");
-            let (model, resolved) = at_a_plane(false, &there, Some(joint), false, up_to);
-            let model = beside_two_others(model);
+            let (model, resolved) = up_to_a_plane(false, &there, true, false);
+            let model = beside_two_others(model, Some(first));
             assert_eq!(unsure_of_a_plane(&model), unsure, "{first}");
             assert_eq!(limit_of(&model).unwrap() == resolved, unsure, "{first}");
         }
@@ -9990,17 +10001,24 @@ mod tests {
 
     #[test]
     fn a_repeated_part_keeps_a_plane_that_one_of_its_places_has_as_stated() {
-        let repeated = |there: &Value| {
+        // Block stands at the origin and at `[x, y]`.
+        let repeated = |there: &Value, [x, y]: [f64; 2]| {
             let (model, resolved) = up_to_a_plane(false, there, false, false);
-            (with_a_second_block(model), resolved)
+            (with_a_second_block(model, [x, y]), resolved)
         };
-        let (model, resolved) = repeated(&json!(IDENTITY));
+        let (model, resolved) = repeated(&json!(IDENTITY), [70.0, 0.0]);
         assert_eq!(limit_of(&model), Ok(resolved));
         assert!(unsure_of_a_plane(&model));
         // Neither place of the part puts the plane where the step states it.
-        let (model, _) = repeated(&json!(TURNED));
+        let (model, _) = repeated(&json!(TURNED), [70.0, 70.0]);
         let why = limit_of(&model).unwrap_err();
         assert!(why.contains(solved_plane::REPEATED), "{why}");
+        // Moved along the turned plane, the second place has it where the first does.
+        let (model, _) = repeated(&json!(TURNED), [70.0, 0.0]);
+        let plane = limit_of(&model).unwrap();
+        assert!(near_mm(&plane["origin"]["y"], 5.0), "{plane}");
+        assert!(near_mm(&plane["normal"]["y"], 1.0), "{plane}");
+        assert!(!unsure_of_a_plane(&model));
     }
 
     /// Component `Block`, at the origin, extrudes the 10 mm square of component `Layout` by 10 mm,
@@ -10202,19 +10220,17 @@ mod tests {
 
     #[test]
     fn a_sketch_is_named_only_when_a_later_joint_can_move_one_of_the_components() {
-        use crate::design_history::tests as design;
-        let joint =
-            |first: &str| design::feature(3, "Joint", joining(first, "f3d:model:occurrence#21"));
-        for (later, named) in [
-            (vec![], false),
-            (vec![joint("f3d:model:occurrence#20")], false),
-            (vec![joint("f3d:model:occurrence#0")], true),
-            (vec![joint("f3d:model:occurrence#1")], true),
+        for (joined, named) in [
+            (None, false),
+            (Some("f3d:model:occurrence#20"), false),
+            (Some("f3d:model:occurrence#0"), true),
+            (Some("f3d:model:occurrence#1"), true),
         ] {
-            let model = beside_two_others(on_a_layout_sketch(-30.0, 30.0, later, false));
-            let (x, notes) = corner_and_notes(&model);
-            assert!(x.abs() < 1e-9, "{x}");
-            assert_eq!(notes.len(), usize::from(named), "{notes:?}");
+            let later = joined.map(|_| captured()).into_iter().collect();
+            let model = on_a_layout_sketch(-30.0, 30.0, later, false);
+            let (x, notes) = corner_and_notes(&beside_two_others(model, joined));
+            assert!(x.abs() < 1e-9, "{joined:?}: {x}");
+            assert_eq!(notes.len(), usize::from(named), "{joined:?}: {notes:?}");
         }
     }
 
@@ -10223,7 +10239,8 @@ mod tests {
         // Only the Block at the origin has the square on its cube.
         for later in [vec![], vec![captured()]] {
             let named = !later.is_empty();
-            let model = with_a_second_block(on_a_layout_sketch(-30.0, 30.0, later, false));
+            let model =
+                with_a_second_block(on_a_layout_sketch(-30.0, 30.0, later, false), [70.0, 0.0]);
             let (x, notes) = corner_and_notes(&model);
             assert!(x.abs() < 1e-9, "{x}");
             assert_eq!(notes.len(), usize::from(named), "{notes:?}");

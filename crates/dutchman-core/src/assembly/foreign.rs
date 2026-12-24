@@ -666,7 +666,7 @@ fn placed_once(
         if !rows.iter().any(|row| scope(row) == Some("local")) {
             return format!("the design doesn't state where {whose} is");
         }
-        let chain = rows.first().map_or_else(Vec::new, |row| tree.upwards(*row));
+        let chain = rows.first().map_or_else(Vec::new, |row| tree.upwards(row));
         if chain.iter().any(|row| transform(row).is_err()) {
             SCALED.to_owned()
         } else {
