@@ -126,7 +126,7 @@ pub const PLAIN_NOTES: &[PlainNote] = &[
     ),
     coded(
         "history/foreign-plane-unsure",
-        "A feature uses a plane of another component, and the file doesn't show for certain where that plane was; check that the feature starts, ends, or mirrors at the right place.",
+        "A feature uses a sketch or plane of another component, and the file doesn't show for certain where that was when the feature was made; check that the feature is at the right place.",
         Shown::Yes,
     ),
     coded(

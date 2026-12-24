@@ -67,8 +67,10 @@ pub(super) struct Evidence {
     curves: Vec<Curve>,
     faces: Vec<Face>,
     /// Whether the sketch, at its own coordinates, lies on faces the step made. Only a step whose
-    /// sketch another component owns is asked. See [`Evidence::made_unmoved`].
+    /// sketch or body another component owns is asked. See [`Evidence::shows`].
     pub unmoved: bool,
+    /// The faces the step made, where that is known. Those it found show no place by themselves.
+    new: Vec<Face>,
 }
 
 /// Where the sketch of another component lay when a step took its profile from it.
@@ -225,38 +227,64 @@ impl Evidence {
             curves,
             faces,
             unmoved: false,
+            new: made,
         };
-        evidence.unmoved = evidence.made_unmoved(&made);
+        evidence.unmoved = evidence.shows(&IDENTITY);
         Some(evidence)
     }
 
-    /// Whether the sketch lies on the body at its own coordinates, with its sides along faces the
-    /// step `made`. Faces that were there before say nothing about the sides, but a pocket starts
-    /// on one.
-    fn made_unmoved(&self, made: &[Face]) -> bool {
+    /// Whether the sketch, moved by `by`, lies on the body, with its sides along faces the step
+    /// made. Faces that were there before say nothing about the sides, but a pocket starts on one.
+    fn shows(&self, by: &Placement3x4) -> bool {
         self.on_plane
             && match self.axis {
-                Some((origin, direction)) => {
-                    self.about(origin, direction, &IDENTITY, made)
-                        && self.begins(origin, &IDENTITY, made)
-                }
-                None => self.sided(&IDENTITY, made) && self.based(&IDENTITY, &self.faces),
+                Some(axis) => self.axes(axis, by).into_iter().any(|(origin, direction)| {
+                    self.about(origin, direction, by, &self.new)
+                        && self.begins(origin, by, &self.new)
+                }),
+                None => self.sided(by, &self.new) && self.based(by, &self.faces),
             }
+    }
+
+    /// Where the axis of a revolve can lie when its sketch is moved by `by`: it can be stated in
+    /// the coordinates of the sketch or of the step.
+    fn axes(&self, axis: (Vector, Vector), by: &Placement3x4) -> Vec<(Vector, Vector)> {
+        let carried = unit(turned(axis.1, by)).map(|along| (moved(axis.0, by), along));
+        std::iter::once(axis).chain(carried).collect()
+    }
+
+    /// The one of `places` that the faces the step made show its sketch at. `None` when they show
+    /// none, or several.
+    pub fn shown(&self, places: &[Placement3x4]) -> Option<Placement3x4> {
+        let mut found: Option<Placement3x4> = None;
+        for by in places.iter().filter(|by| self.shows(by)) {
+            match &found {
+                Some(held) if !super::poses::close(held, by) => return None,
+                Some(_) => {}
+                None => found = Some(*by),
+            }
+        }
+        found
+    }
+
+    /// Drops the faces that [`Self::shown`] doesn't read.
+    pub fn keep_for_shown(&mut self) {
+        self.faces
+            .retain(|face| self.axis.is_none() && matches!(face, Face::Plane { .. }));
     }
 
     /// Whether the sketch lay where `by` puts it or at its own coordinates when the step was
     /// made. A step need not leave a face on its sketch's plane, so a place that has the sides
     /// and only lacks that face is not ruled out: the sketch can have moved along its normal.
-    fn drawn(&self, by: &Placement3x4) -> Drawn {
+    pub fn drawn(&self, by: &Placement3x4) -> Drawn {
         if !self.on_plane {
             return Drawn::Unknown;
         }
         let (sides, start) = match self.axis {
-            Some((origin, direction)) => {
-                // The axis can be stated in the coordinates of the sketch or of the step.
-                let carried = unit(turned(direction, by)).map(|along| (moved(origin, by), along));
-                let axes: Vec<(Vector, Vector)> = std::iter::once((origin, direction))
-                    .chain(carried)
+            Some(axis) => {
+                let axes: Vec<(Vector, Vector)> = self
+                    .axes(axis, by)
+                    .into_iter()
                     .filter(|(origin, axis)| self.about(*origin, *axis, by, &self.faces))
                     .collect();
                 (
@@ -543,6 +571,7 @@ mod tests {
             fixed: false,
             on_plane: true,
             unmoved: false,
+            new: Vec::new(),
             curves: vec![
                 Curve::Line(a, b),
                 Curve::Line(b, c),
@@ -621,6 +650,7 @@ mod tests {
             fixed: true,
             on_plane: true,
             unmoved: false,
+            new: Vec::new(),
             curves: vec![
                 Curve::Line(a, b),
                 Curve::Line(b, c),
@@ -677,6 +707,7 @@ mod tests {
             fixed: false,
             on_plane: true,
             unmoved: false,
+            new: Vec::new(),
             curves: vec![Curve::Round([3.0, 4.0, 0.0], 1.5)],
             faces: vec![
                 plane([0.0; 3], [0.0, 0.0, -1.0]),
@@ -708,6 +739,7 @@ mod tests {
             fixed: false,
             on_plane: true,
             unmoved: false,
+            new: Vec::new(),
             curves: vec![
                 Curve::Line([0.0; 3], [4.0, 0.0, 0.0]),
                 Curve::Round([4.0, 1.0, 0.0], 1.0),
@@ -750,7 +782,8 @@ mod tests {
             .filter(|(at, _)| made(*at))
             .map(|(_, face)| face.clone())
             .collect();
-        evidence.unmoved = evidence.made_unmoved(&made);
+        evidence.new = made;
+        evidence.unmoved = evidence.shows(&IDENTITY);
         evidence
     }
 
@@ -779,6 +812,25 @@ mod tests {
         }
         // The top of the block is 5 above the sketch: both places fit, so the current one counts.
         assert_eq!(all_made(block()).drawn(&shift(0.0, 0.0, 5.0)), Drawn::Moved);
+    }
+
+    #[test]
+    fn faces_show_a_place_only_when_the_step_made_them_and_no_other_place_fits() {
+        let away = shift(6.3, 0.0, 0.0);
+        for of in [block, slot] {
+            let mut moved = all_made(body_moved(of(), &away));
+            assert_eq!(moved.shown(&[IDENTITY, away]), Some(away));
+            moved.keep_for_shown();
+            assert_eq!(moved.shown(&[IDENTITY, away]), Some(away));
+            assert_eq!(all_made(of()).shown(&[IDENTITY, away]), Some(IDENTITY));
+            assert_eq!(all_made(of()).shown(&[away]), None);
+            let found = making(body_moved(of(), &away), |_| false);
+            assert_eq!(found.shown(&[IDENTITY, away]), None);
+        }
+        // The bottom and the top of the block both fit.
+        let up = shift(0.0, 0.0, 5.0);
+        assert_eq!(all_made(block()).shown(&[IDENTITY, up]), None);
+        assert_eq!(all_made(disc()).shown(&[IDENTITY, away]), Some(IDENTITY));
     }
 
     #[test]

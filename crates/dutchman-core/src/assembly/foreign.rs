@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use cadmpeg_ir::design::feature::Feature;
+use cadmpeg_ir::design::feature::{Feature, FeatureDefinition};
 use cadmpeg_ir::CadIr;
 use serde_json::Value;
 
@@ -408,6 +408,48 @@ impl Lookup {
         self.moved_since(histories, (step, datum), &chain)
     }
 
+    /// Whether one of the steps `shown` runs before or after `step` with nothing between the two
+    /// that can move one of the `components`, so that they were at one place for both.
+    pub fn still_with(
+        &self,
+        histories: &[ScopeHistory],
+        tree: &Tree<'_>,
+        (step, datum): (&str, &str),
+        components: [Option<&str>; 2],
+        shown: &BTreeSet<&str>,
+    ) -> bool {
+        if shown.is_empty() {
+            return false;
+        }
+        let Some((history, at)) = histories.iter().find_map(|history| {
+            let at = history.members.iter().position(|id| id == step)?;
+            Some((history, at))
+        }) else {
+            return false;
+        };
+        let chain = tree.chains(components);
+        // What another history moves has no stated order against these steps.
+        let elsewhere = histories.iter().any(|other| {
+            other.definition != history.definition
+                && other.members.iter().any(|id| id == datum)
+                && other.members.iter().any(|id| self.can_move(id, &chain))
+        });
+        let reaches = |ids: &mut dyn Iterator<Item = &String>| {
+            for id in ids {
+                if shown.contains(id.as_str()) {
+                    return true;
+                }
+                if self.can_move(id, &chain) {
+                    return false;
+                }
+            }
+            false
+        };
+        !elsewhere
+            && (reaches(&mut history.members.iter().take(at).rev())
+                || reaches(&mut history.members.iter().skip(at.saturating_add(1))))
+    }
+
     /// Every way a solved plane of the component `there` can move into the coordinates of `here`
     /// for `step`, by the places the two have now, and whether that settles it.
     pub fn places(
@@ -461,11 +503,82 @@ pub(super) const MOVED: &str =
 /// Why a plane beside a sketch the part holds unmoved isn't certain.
 pub(super) const UNMOVED: &str =
     "the part holds the step's sketch at its own coordinates, though the two components aren't at one place";
+/// Why a sketch isn't certain that the part holds where another step used it.
+pub(super) const KEPT: &str =
+    "another step shows the sketch there, and the components moved between the two steps";
+/// Why a sketch isn't certain that the step's own result shows at another place.
+pub(super) const OTHERWISE: &str = "the stored result of the step shows another place";
 const OWNER: &str = "the component it belongs to";
 const PART: &str = "this part's component";
 
 /// Stands for the side of a joint that was not read.
 const UNREAD: &str = "";
+
+/// Whether a step can move components: a joint or a captured position.
+pub(super) fn moves_components(definition: &FeatureDefinition) -> bool {
+    let row = serde_json::to_value(definition).unwrap_or(Value::Null);
+    let text = |path: &str| row.pointer(path).and_then(Value::as_str);
+    match text("/operation/kind") {
+        Some("joint") => true,
+        Some("native") => text("/operation/value/kind") == Some("f3d:Position"),
+        Some("unresolved") => text("/operation/value/family") == Some("joint"),
+        _ => false,
+    }
+}
+
+/// What a step uses of other components at a place that isn't certain.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Doubt {
+    /// Where the part holds a sketch, and why that isn't certain.
+    pub sketch: Option<(&'static str, &'static str)>,
+    /// Where a plane is that the step states solved, and why that isn't certain.
+    pub plane: Option<(&'static str, String)>,
+    /// Whether a plane, axis, or point was brought in from a component that is at the part's place
+    /// now and can have been elsewhere.
+    pub datum: bool,
+}
+
+impl Doubt {
+    /// What the report says of it: one note, however much of the step it is about.
+    pub fn note(&self, part: &str, step: &str) -> String {
+        match (&self.sketch, &self.plane, self.datum) {
+            (None, None, _) => format!(
+                "{part}: {step} uses a plane, axis, or point of another component at the place it has now; a later step can have moved the components, so check where the step is"
+            ),
+            (Some((at, why)), None, false) => format!(
+                "{part}: {step} uses a sketch of another component {at}, which isn't certain to be its place in this part: {why}; check where the step is"
+            ),
+            (None, Some((at, why)), false) => format!(
+                "{part}: {step} uses a plane of another component {at}, which isn't certain to be its place in this part: {why}; check where the step is"
+            ),
+            (sketch, plane, datum) => {
+                let mut used = Vec::new();
+                let mut reasons: Vec<&str> = Vec::new();
+                if let Some((at, why)) = sketch {
+                    used.push(format!("a sketch {at}"));
+                    reasons.push(why);
+                }
+                if let Some((at, why)) = plane {
+                    used.push(format!("a plane {at}"));
+                    if !reasons.contains(&why.as_str()) {
+                        reasons.push(why);
+                    }
+                }
+                if datum {
+                    used.push("a plane, axis, or point at the place it has now".to_owned());
+                    if !reasons.contains(&MOVED) {
+                        reasons.push(MOVED);
+                    }
+                }
+                format!(
+                    "{part}: {step} uses geometry of other components: {}. These places aren't certain to be right in this part: {}; check where the step is",
+                    used.join(", and "),
+                    reasons.join("; ")
+                )
+            }
+        }
+    }
+}
 
 /// The most ways two repeated components can lie to each other that are looked at.
 const MAX_PLACES: usize = 1_000;

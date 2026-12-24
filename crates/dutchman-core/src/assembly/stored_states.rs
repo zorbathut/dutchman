@@ -750,9 +750,11 @@ impl Index {
                 continue;
             };
             // Bodies the reader only assumed around the step don't show which faces it made.
-            let before = (shared && !stored.rests_on_assumed(id))
-                .then(|| stored.faces_before(id))
-                .flatten();
+            let before = if (shared || !at_home) && !stored.rests_on_assumed(id) {
+                stored.faces_before(id)
+            } else {
+                None
+            };
             if let Some(found) = super::profile_frame::Evidence::of(
                 feature,
                 &ir.design,
@@ -767,13 +769,26 @@ impl Index {
             }
         }
         // A sketch only stays unmoved when a step shows it. Without one, the faces that the steps
-        // sharing it hold decide nothing.
+        // sharing it hold only say whether it was already where it is now, which nobody asks of a
+        // design whose components never move.
+        let moves = !sharing.is_empty()
+            && ir
+                .design
+                .features
+                .iter()
+                .any(|feature| super::foreign::moves_components(&feature.definition));
         let unmoved: BTreeSet<String> = evidence
             .values()
             .filter(|found| found.unmoved)
             .map(|found| found.sketch.clone())
             .collect();
-        evidence.retain(|id, found| !sharing.contains(id) || unmoved.contains(&found.sketch));
+        evidence.retain(|id, found| {
+            if !sharing.contains(id) || unmoved.contains(&found.sketch) {
+                return true;
+            }
+            found.keep_for_shown();
+            moves
+        });
         self.evidence = evidence;
         self.descendants = descendants;
     }

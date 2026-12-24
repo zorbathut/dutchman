@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
-use super::{sketch_instance, slicing, stored_states, strings};
+use super::{foreign, profile_frame, sketch_instance, slicing, stored_states, strings};
 use super::{HistoryOwner, NOT_GEOMETRY};
 use crate::design_history::ScopeHistory;
 use crate::placement::{compose, inverse, Placement3x4, IDENTITY};
@@ -38,6 +38,12 @@ pub(super) struct Part<'a> {
     pub world: &'a dyn Fn(&str) -> Option<Placement3x4>,
     /// The design's own definition of each feature.
     pub stated: &'a BTreeMap<&'a str, &'a cadmpeg_ir::design::feature::Feature>,
+    pub lookup: &'a foreign::Lookup,
+    /// The feature that builds each sketch, as the design states it.
+    pub sketch_builders: &'a BTreeMap<&'a str, &'a str>,
+    /// What steps use of other components without a certain place. The sketches of the visiting
+    /// steps aren't in it yet.
+    pub doubts: &'a BTreeMap<String, foreign::Doubt>,
 }
 
 /// The slice with the visiting steps: its rows, the sketches it moves, and the features it takes.
@@ -45,6 +51,8 @@ pub(super) struct Extended<'s> {
     pub keep: BTreeMap<&'s str, ()>,
     pub carried: BTreeMap<String, Placement3x4>,
     pub carried_features: BTreeSet<String>,
+    /// [`Part::doubts`], with those about the sketches of the visiting steps.
+    pub doubts: BTreeMap<String, foreign::Doubt>,
 }
 
 /// Adds the visiting steps of `part` to the slice of `keep`, in the order of the history, up to
@@ -101,7 +109,9 @@ pub(super) fn extend<'s>(
         keep: keep.clone(),
         carried: carried.clone(),
         carried_features: carried_features.clone(),
+        doubts: part.doubts.clone(),
     };
+    let tree = foreign::Tree::new(part.occurrences);
     let mut taken_from = None;
     let mut taken = 0usize;
     'histories: for (at, history) in part.histories.iter().enumerate() {
@@ -112,7 +122,7 @@ pub(super) fn extend<'s>(
             let ordered =
                 home.iter().all(|home| *home == at) && taken_from.is_none_or(|from| from == at);
             let added = if ordered {
-                add(slices, part, &mut out, id)?
+                add(slices, part, &tree, &mut out, id)?
             } else {
                 Err("its timeline is not the one holding the part's own steps, so its place among them is not stated")
             };
@@ -150,6 +160,7 @@ fn has_coordinates(value: &Value) -> bool {
 fn add<'s>(
     slices: &'s slicing::Index<'_>,
     part: &Part<'_>,
+    tree: &foreign::Tree<'_>,
     out: &mut Extended<'s>,
     id: &str,
 ) -> Result<Result<(), &'static str>, String> {
@@ -225,6 +236,7 @@ fn add<'s>(
     let mut carried_features = out.carried_features.clone();
     let mut queue: Vec<&'s str> = vec![id.as_str()];
     let mut builders_of_used: BTreeSet<&str> = BTreeSet::new();
+    let mut doubt = None;
     for sketch in sketches {
         let builders = part.binders.get(sketch).map_or(&[][..], Vec::as_slice);
         builders_of_used.extend(builders.iter().copied());
@@ -269,6 +281,34 @@ fn add<'s>(
                 "the component its sketch is in has no one place"
             }));
         };
+        let elsewhere = sketch_owner.as_deref() != Some(part.frame);
+        let evidence = part
+            .states
+            .evidence
+            .get(id)
+            .filter(|found| elsewhere && found.sketch == *sketch);
+        let now = movement;
+        // The faces of the step can show that a component moved after it was made. A plane or
+        // direction the step states was placed by the current positions, so its sketch stays with
+        // it, and a sketch the part holds already has its place.
+        let stays = !keep.contains_key(sketch.as_str())
+            && !has_coordinates(&design)
+            && !super::poses::close(&now, &IDENTITY)
+            && evidence.is_some_and(|found| found.drawn(&now) == profile_frame::Drawn::Unmoved);
+        let movement = if stays { IDENTITY } else { now };
+        if elsewhere && doubt.is_none() {
+            let builder = part.sketch_builders.get(sketch.as_str()).copied();
+            let step = (id.as_str(), builder.unwrap_or(sketch.as_str()));
+            let components = [Some(part.frame), sketch_owner.as_deref()];
+            doubt = match evidence.and_then(|found| found.shown(&[IDENTITY, now])) {
+                Some(at) if super::poses::close(&at, &movement) => None,
+                Some(_) => Some(foreign::OTHERWISE),
+                None => part
+                    .lookup
+                    .met_since(part.histories, tree, step, components)
+                    .then_some(foreign::MOVED),
+            };
+        }
         let unmoved = super::poses::close(&movement, &IDENTITY);
         if keep.contains_key(sketch.as_str()) {
             let held = carried.get(sketch.as_str()).copied().unwrap_or(IDENTITY);
@@ -343,5 +383,8 @@ fn add<'s>(
     out.keep = keep;
     out.carried = carried;
     out.carried_features = carried_features;
+    if let Some(why) = doubt {
+        out.doubts.entry(id.clone()).or_default().sketch = Some(("at the place it has now", why));
+    }
     Ok(Ok(()))
 }

@@ -842,7 +842,11 @@ component that only a motion link moves gets no note. When the position isn't ce
   only when the part or the other component is placed more than once and none of the places fits.
 - **When the two components are at one place now but can have been apart,** the position is used,
   and the report says that it isn't certain.
-- **For a sketch,** see [the rules for each component's history](#components).
+- **For a sketch,** the step keeps the position that the components have now, and the report names
+  the step (`history/foreign-plane-unsure`), unless the stored result shows the position as
+  described below. A step gets one note, also when a plane it uses isn't certain either. When a
+  component is placed more than once, see
+  [the rules for each component's history](#components).
 
 A component can also have been moved after an extrude or revolve took its profile from another
 component's sketch. When the stored result shows that the sketch lay at its own coordinates in
@@ -854,8 +858,9 @@ or no result is stored, the current positions count.
 
 The first step of the part that uses the sketch decides for all of them. A later step that shows
 nothing follows it, and one that shows the sketch at the current positions overrules it. An
-extrude that starts away from its sketch's plane or goes to both sides of it shows nothing. Only
-the profiles of extrudes and revolves are checked this way. Planes, axes, and points are not: they
+extrude that starts away from its sketch's plane or goes to both sides of it shows nothing. A step
+that shows nothing is named in the report when a joint or captured position can have moved the
+components between it and every step that does show the sketch. Only the profiles of extrudes and revolves are checked this way. Planes, axes, and points are not: they
 follow the components' positions.
 
 ## Sketch text

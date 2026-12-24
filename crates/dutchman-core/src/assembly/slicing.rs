@@ -179,7 +179,7 @@ pub(super) struct Index<'a> {
     lookup: std::sync::OnceLock<Result<super::foreign::Lookup, String>>,
     /// What the report says of sketches taken over from another component.
     pub notes: std::sync::Mutex<std::collections::BTreeSet<String>>,
-    /// What the report says of planes of other components whose place is not certain.
+    /// What the report says of sketches and planes of other components whose place is not certain.
     pub unsure: std::sync::Mutex<std::collections::BTreeSet<String>>,
     /// The components whose history could not be sliced out and which came across as geometry
     /// alone, each with why. Slicing runs on several threads, so the list is shared.
