@@ -148,6 +148,53 @@ fn a_step_after_a_sketch_makes_only_the_bodies_the_step_before_the_sketch_did_no
 }
 
 #[test]
+fn the_faces_before_a_step_after_a_sketch_are_those_the_step_before_it_left() {
+    let (ir, first, _) = second_body_after_a_sketch();
+    let index = super::StateIndex::new(&ir);
+    let left: std::collections::BTreeSet<String> = ir
+        .geometry
+        .faces
+        .iter()
+        .map(|face| face.id.as_str().to_owned())
+        .collect();
+    assert!(!left.is_empty());
+    assert_eq!(index.faces_before(&feature_id(3)), Some(left));
+    // The model holds nothing before its first step, and the sketch changes nothing.
+    assert_eq!(index.faces_before(&feature_id(1)), Some(Default::default()));
+    let place = |n: u32| index.outputs.places.get(&feature_id(n)).unwrap();
+    let after = |n: u32| {
+        serde_json::from_value::<super::Position>(
+            json!({"kind": "after", "value": {"kind": "feature", "value": feature_id(n)}}),
+        )
+        .unwrap()
+    };
+    assert_eq!(index.input_position(place(1)), Some(None));
+    assert_eq!(index.input_position(place(3)), Some(Some(after(1))));
+    assert_eq!(index.input_position(place(4)), Some(Some(after(3))));
+    assert_eq!(
+        index.held_before(place(3)),
+        Some(std::collections::BTreeSet::from([first]))
+    );
+}
+
+#[test]
+fn an_earlier_state_that_leaves_a_body_out_says_nothing_of_what_a_step_after_a_sketch_made() {
+    // The state after the second step holds the body that the state after the first leaves out.
+    let (ir, _, second) = second_body_after_a_sketch();
+    let mut wire = crate::ir_wire::to_value(&ir).unwrap();
+    wire["source"] = json!({"identity":{"kind":"unclassified","format":"f3d"},"attributes":{}});
+    let mut ir = crate::ir_wire::from_str(&wire.to_string()).unwrap();
+    crate::design_history::omitted::record(&mut ir, &[stopped(&second)]);
+    let index = super::StateIndex::new(&ir);
+    let place = index.outputs.places.get(&feature_id(3)).unwrap();
+    assert!(!index.omits_around(place));
+    assert_eq!(index.input_position(place), None);
+    assert_eq!(index.held_before(place), None);
+    assert_eq!(index.faces_before(&feature_id(3)), None);
+    assert!(index.sole_new_body(&feature_id(3)).is_none());
+}
+
+#[test]
 fn a_first_step_after_a_sketch_makes_only_what_the_state_at_the_start_does_not_hold() {
     // A component's history can begin while the model already holds another body.
     let ir = design_only(

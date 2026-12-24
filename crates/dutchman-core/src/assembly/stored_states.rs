@@ -34,7 +34,7 @@ pub(super) struct Index {
     /// they made.
     pub framed: BTreeSet<String>,
     /// What the body an extrude or revolve changed says of where its sketch lies, for a step of
-    /// another component than the one that holds the body.
+    /// another component than the one that holds the body, or than the one that owns the sketch.
     pub evidence: BTreeMap<String, super::profile_frame::Evidence>,
     /// The faces of the part right after a step that takes a solved plane of another component.
     pub faces: BTreeMap<String, super::solved_plane::Faces>,
@@ -675,7 +675,30 @@ impl Index {
                 self.faces.insert(id.to_owned(), found);
             }
         }
+        let owner_of = |feature: &cadmpeg_ir::design::feature::Feature| {
+            feature
+                .component
+                .as_ref()
+                .map(|id| id.as_str().to_owned())
+                .or_else(|| {
+                    timelines
+                        .get(feature.id.as_str())
+                        .map(|id| (*id).to_owned())
+                })
+        };
+        let owners: BTreeMap<&str, Option<String>> = features
+            .iter()
+            .map(|&feature| (feature.id.as_str(), owner_of(feature)))
+            .collect();
+        let builders: BTreeMap<&str, &str> = ir
+            .design
+            .sketches
+            .iter()
+            .map(|sketch| (sketch.id.as_str(), sketch.owner.as_str()))
+            .collect();
         let mut evidence = BTreeMap::new();
+        // The steps whose evidence only says where the sketch of another component lay.
+        let mut sharing = BTreeSet::new();
         for feature in features {
             let id = feature.id.as_str();
             if !matches!(
@@ -692,17 +715,19 @@ impl Index {
             else {
                 continue;
             };
-            let owner = feature
-                .component
-                .as_ref()
-                .map(|id| id.as_str())
-                .or_else(|| timelines.get(id).copied());
+            let owner = owners.get(id).and_then(Option::as_deref);
             let home = |body: &String| {
                 homes
                     .get(body.as_str())
                     .is_some_and(|parts| owner.is_some_and(|owner| parts.contains(owner)))
             };
-            if changed.iter().any(home) {
+            // Whether another component owns the sketch the step takes its profile from.
+            let shared = super::profile_frame::profile_sketch(feature)
+                .and_then(|sketch| builders.get(sketch.as_str()))
+                .and_then(|builder| owners.get(builder))
+                .is_some_and(|builder| builder.is_some() && builder.as_deref() != owner);
+            let at_home = changed.iter().any(home);
+            if !shared && at_home {
                 continue;
             }
             let after = stored.records_after(id);
@@ -724,12 +749,31 @@ impl Index {
             let (Some(body), None) = (held.next(), held.next()) else {
                 continue;
             };
-            if let Some(found) =
-                super::profile_frame::Evidence::of(feature, &ir.design, body.id.as_str(), records)
-            {
+            // Bodies the reader only assumed around the step don't show which faces it made.
+            let before = (shared && !stored.rests_on_assumed(id))
+                .then(|| stored.faces_before(id))
+                .flatten();
+            if let Some(found) = super::profile_frame::Evidence::of(
+                feature,
+                &ir.design,
+                body.id.as_str(),
+                records,
+                before.as_ref(),
+            ) {
+                if at_home {
+                    sharing.insert(id.to_owned());
+                }
                 evidence.insert(id.to_owned(), found);
             }
         }
+        // A sketch only stays unmoved when a step shows it. Without one, the faces that the steps
+        // sharing it hold decide nothing.
+        let unmoved: BTreeSet<String> = evidence
+            .values()
+            .filter(|found| found.unmoved)
+            .map(|found| found.sketch.clone())
+            .collect();
+        evidence.retain(|id, found| !sharing.contains(id) || unmoved.contains(&found.sketch));
         self.evidence = evidence;
         self.descendants = descendants;
     }

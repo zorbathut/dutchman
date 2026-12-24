@@ -844,6 +844,20 @@ component that only a motion link moves gets no note. When the position isn't ce
   and the report says that it isn't certain.
 - **For a sketch,** see [the rules for each component's history](#components).
 
+A component can also have been moved after an extrude or revolve took its profile from another
+component's sketch. When the stored result shows that the sketch lay at its own coordinates in
+the part, and not where the components' current positions put it, the sketch stays there. The
+result shows this by side faces that the step made along the profile and a face on the sketch's
+plane (for a revolve, by a cylinder and flat faces about its axis). When the side faces also fit
+the current positions, as after a move straight along the sketch's normal, or when nothing fits
+or no result is stored, the current positions count.
+
+The first step of the part that uses the sketch decides for all of them. A later step that shows
+nothing follows it, and one that shows the sketch at the current positions overrules it. An
+extrude that starts away from its sketch's plane or goes to both sides of it shows nothing. Only
+the profiles of extrudes and revolves are checked this way. Planes, axes, and points are not: they
+follow the components' positions.
+
 ## Sketch text
 
 Fusion sketch text maps to SolidCraft sketch text, and SolidCraft sets the letters. The words,
@@ -1160,7 +1174,7 @@ transform, and each component as a product definition.
   A step owned by a component without bodies goes to the part whose body it changed when the
   stored result shows where the step was made: a fillet, chamfer, shell, face offset, or face
   removal works on the body's own faces, an extrude must have a face on its sketch plane and
-  side faces along its profile, and a revolve must have a cylinder and a flat face about its
+  side faces along its profile (for a slot, along every line and arc), and a revolve must have a cylinder and a flat face about its
   axis where its profile has them. The part's component can have been moved since. The result of
   the last step of a timeline is the current geometry, when the source states that its current
   state stands after that step. When the result shows no place, or more than one, the history

@@ -1189,29 +1189,9 @@ impl<'a> StateIndex<'a> {
     /// Sketches and datums before the step store no state of their own and change no body, so the
     /// state after the step before them is the input.
     fn held_before(&self, place: &Place<'_>) -> Option<BTreeSet<String>> {
-        if self.omits_around(place) {
-            return None;
-        }
-        let held = |position: &Position| {
-            bodies(self, place.scope, position)
-                .map(|(_, bodies, _)| bodies.into_keys().collect::<BTreeSet<_>>())
-        };
-        if self.evaluations.at(place.scope, &place.before).is_some() {
-            return held(&place.before);
-        }
-        if let Some(earlier) = &place.input_after {
-            return held(&Position::After(Member::Feature(earlier.clone())));
-        }
-        if !self.opens_history(place) {
-            return None;
-        }
-        // Before the first step of a scope that can build a body, the model holds what the
-        // state at the timeline's start states, and nothing where none is stored there.
-        match timeline_start(place)
-            .filter(|start| self.evaluations.at(place.scope, start).is_some())
-        {
-            Some(start) if self.omits_at(place.scope, &start) => None,
-            Some(start) => held(&start),
+        match self.input_position(place)? {
+            Some(position) => bodies(self, place.scope, &position)
+                .map(|(_, bodies, _)| bodies.into_keys().collect()),
             None => Some(BTreeSet::new()),
         }
     }

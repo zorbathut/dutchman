@@ -85,6 +85,21 @@ pub(super) fn surfaces(
     records: &Topology,
     most: usize,
 ) -> Option<Vec<(String, Value)>> {
+    let found = face_surfaces(body, records, most)?;
+    Some(
+        found
+            .into_iter()
+            .map(|(_, kind, surface)| (kind, surface))
+            .collect(),
+    )
+}
+
+/// [`surfaces`], each after the id of its face.
+pub(super) fn face_surfaces<'a>(
+    body: &str,
+    records: &'a Topology,
+    most: usize,
+) -> Option<Vec<(&'a str, String, Value)>> {
     let row = records.bodies.iter().find(|row| row.id.as_str() == body)?;
     if let Some(transform) = &row.transform {
         if serde_json::to_value(transform).ok()? != serde_json::to_value(IDENTITY).ok()? {
@@ -123,7 +138,11 @@ pub(super) fn surfaces(
             return None;
         }
         let solved = geometry.get("value")?;
-        found.push((solved.get("kind")?.as_str()?.to_owned(), solved.clone()));
+        found.push((
+            face.id.as_str(),
+            solved.get("kind")?.as_str()?.to_owned(),
+            solved.clone(),
+        ));
     }
     (!found.is_empty()).then_some(found)
 }
