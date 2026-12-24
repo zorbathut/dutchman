@@ -6011,6 +6011,11 @@ fn slice(
                 continue;
             }
             let needs = lookup.needs(&model.ir, feature)?;
+            // Where the faces of the step's own result show its sketch.
+            let evident = placed
+                .get(id)
+                .filter(|_| rows.get(id).is_some_and(|entry| !beside(entry.row)))
+                .zip(state_index.and_then(|index| index.evidence.get(id)));
             // Where the part holds a sketch the step uses, by the component that builds it.
             let held = |sketch: &str| -> Option<(BTreeSet<Option<String>>, Placement3x4)> {
                 if taken.left_out.contains_key(sketch) {
@@ -6057,29 +6062,50 @@ fn slice(
                     Err([to, from]) => {
                         // A sketch of the same component that the step uses says where the part
                         // takes that component to be. Only faces show that it was there then.
-                        let beside: Vec<(bool, Placement3x4)> = needs
+                        let beside: Vec<(bool, bool, Placement3x4)> = needs
                             .sketches
                             .iter()
                             .filter_map(|sketch| {
                                 let (owners, by) = held(sketch)?;
-                                let proven =
-                                    shown.get(sketch.as_str()).is_some_and(Option::is_some);
-                                (owners.len() == 1 && owners.contains(&from.0))
-                                    .then_some((proven, by))
+                                let proven = evident.is_some_and(|(at, evidence)| {
+                                    evidence.sketch == *sketch && poses::close(at, &by)
+                                });
+                                (owners.len() == 1 && owners.contains(&from.0)).then_some((
+                                    proven,
+                                    carried.contains_key(sketch),
+                                    by,
+                                ))
                             })
                             .collect();
                         let step = (id, used.datum.as_str());
-                        match beside.iter().max_by_key(|(proven, _)| *proven) {
-                            Some((proven, by)) => foreign::Places::with_sketch(
-                                *by,
-                                !proven
-                                    && lookup.met_since(
-                                        &histories,
-                                        tree(),
-                                        step,
-                                        [to.0.as_deref(), from.0.as_deref()],
-                                    ),
-                            ),
+                        match beside
+                            .iter()
+                            .max_by_key(|(proven, carried, _)| (*proven, *carried))
+                        {
+                            Some((proven, carried, by)) => {
+                                // A sketch the part holds without moving it is right only while the
+                                // components have the same place.
+                                let apart = !carried
+                                    && !to
+                                        .1
+                                        .zip(from.1)
+                                        .is_some_and(|(to, from)| poses::close(&to, &from));
+                                let why = if *proven {
+                                    None
+                                } else if apart {
+                                    Some(foreign::UNMOVED)
+                                } else {
+                                    lookup
+                                        .met_since(
+                                            &histories,
+                                            tree(),
+                                            step,
+                                            [to.0.as_deref(), from.0.as_deref()],
+                                        )
+                                        .then_some(foreign::MOVED)
+                                };
+                                foreign::Places::with_sketch(*by, why)
+                            }
                             None => lookup.places(
                                 &histories,
                                 tree(),
@@ -9688,6 +9714,52 @@ mod tests {
             let sketch = &block["design"]["sketches"][0]["plane"]["resolved"];
             assert!(near_mm(&sketch["origin"]["x"], 27.0), "{later} {sketch}");
             assert_eq!(unsure_of_a_plane(&model), later);
+        }
+    }
+
+    #[test]
+    fn a_root_plane_stays_with_a_root_sketch_the_part_holds_unmoved() {
+        use crate::design_history::tests as design;
+        for away in [0.0, 30.0] {
+            // Block, `away` from the origin, extrudes a sketch of the root up to a plane of the
+            // root. Neither states a component.
+            let (model, resolved) = up_to_a_plane(false, &json!(IDENTITY), false, false);
+            let mut wire = crate::ir_wire::to_value(&model.ir).unwrap();
+            let block = wire["model"]["occurrences"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|row| row["id"] == "f3d:model:occurrence#0")
+                .unwrap();
+            block["transform"][0][3] = json!(away);
+            let history = &mut wire["design"];
+            history["sketches"][0]["owner"] = json!(design::feature_id(6));
+            history["features"]
+                .as_array_mut()
+                .unwrap()
+                .push(design::feature(
+                    6,
+                    "Square",
+                    json!({"kind": "sketch", "value": design::sketch_id(1)}),
+                ));
+            let member = |n: u32| json!({"kind": "feature", "value": design::feature_id(n)});
+            history["containers"][1]["value"]["members"] = json!([member(4)]);
+            let mut timeline = history["containers"][1].clone();
+            timeline["value"]["id"] = json!("test:design:container#3");
+            timeline["value"]["members"] = json!([member(6), member(2)]);
+            history["containers"].as_array_mut().unwrap().push(timeline);
+            let mut scope = history["scopes"][1].clone();
+            scope["definition"] = json!("synthetic:fixture:definition#file");
+            scope["roots"] = json!(["test:design:container#3"]);
+            history["scopes"].as_array_mut().unwrap().push(scope);
+            let ir = crate::ir_wire::from_str(&wire.to_string()).unwrap().into();
+            let model = Model { ir, ..model };
+            // Both keep their own coordinates, so they stay 8 mm apart.
+            assert_eq!(limit_of(&model), Ok(resolved), "{away}");
+            let (block, _) = block_of(&model);
+            let sketch = &block["design"]["sketches"][0]["plane"]["resolved"];
+            assert!(near_mm(&sketch["origin"]["x"], -3.0), "{away} {sketch}");
+            assert_eq!(unsure_of_a_plane(&model), away != 0.0, "{away}");
         }
     }
 

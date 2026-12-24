@@ -456,8 +456,11 @@ impl Lookup {
 }
 
 const SCALED: &str = "one of the components is scaled or mirrored where it is placed";
-const MOVED: &str =
+pub(super) const MOVED: &str =
     "the components can have moved after this step, and the design doesn't state where they were";
+/// Why a plane beside a sketch the part holds unmoved isn't certain.
+pub(super) const UNMOVED: &str =
+    "the part holds the step's sketch at its own coordinates, though the two components aren't at one place";
 const OWNER: &str = "the component it belongs to";
 const PART: &str = "this part's component";
 
@@ -490,13 +493,13 @@ impl Places {
         }
     }
 
-    /// The way the part has moved a sketch of the component that the step uses too. `moved` is
-    /// whether the components can have moved since.
-    pub fn with_sketch(by: Placement3x4, moved: bool) -> Self {
+    /// The way the part has moved a sketch of the component that the step uses too, and why that
+    /// isn't certain, when it isn't.
+    pub fn with_sketch(by: Placement3x4, why: Option<&str>) -> Self {
         Self {
             now: vec![by],
-            settled: !moved,
-            why: moved.then(|| MOVED.to_owned()),
+            settled: why.is_none(),
+            why: why.map(str::to_owned),
             follows: true,
         }
     }

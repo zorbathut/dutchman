@@ -828,7 +828,8 @@ A plane whose component the design doesn't state also stays, without a note in t
 
 A later joint or captured position can have moved the components since. Joints count only when they
 connect to one of the two components, directly or through other joints and rigid groups, or when a
-side of one of them can't be read. When the position isn't certain:
+side of one of them can't be read. Motion links (`f3d:MotionLink`) aren't read as connections, so a
+component that only a motion link moves gets no note. When the position isn't certain:
 
 - **For a plane, axis, or point that is brought in,** the history stops at the step and the report
   says why. That is when either component is placed more than once, isn't placed, is scaled or
@@ -837,8 +838,8 @@ side of one of them can't be read. When the position isn't certain:
   where they show it: a cap the step made on its end plane, or a mirror image of every flat and
   round face the mirror made. Otherwise the step keeps the stated position, and the report says
   that it isn't certain (`history/foreign-plane-unsure`). When the step also uses a sketch of the
-  same component, the plane goes with that sketch instead, with the same note. The history stops only when the part or
-  the other component is placed more than once and none of the places fits.
+  same component, the plane goes with that sketch instead, with the same note. The history stops
+  only when the part or the other component is placed more than once and none of the places fits.
 - **When the two components are at one place now but can have been apart,** the position is used,
   and the report says that it isn't certain.
 - **For a sketch,** see [the rules for each component's history](#components).
