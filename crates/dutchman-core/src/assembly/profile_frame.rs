@@ -255,7 +255,7 @@ impl Evidence {
             full_turn: turn(operation, design)
                 .is_some_and(|angle| (angle.abs() - std::f64::consts::TAU).abs() <= NEAR),
             turn: turn(operation, design),
-            depth: depth(operation, design),
+            depth: depth(operation, design, unit(cross(x, y))?),
             unread,
             fixed: states_a_vector(operation),
             on_plane: starts_on_plane(operation),
@@ -271,7 +271,8 @@ impl Evidence {
     /// Whether the step made its body from the sketch at the place `by` moves it to. Planes have no
     /// bounds here, so some sides of another place can lie on them by chance, and the sketch can
     /// be taken to lie at the other end of the step: the step must have made a face along every
-    /// curve, and the one it ends with as far from the sketch as it states. What was there before
+    /// curve, between the sketch and its end, and the one it ends with as far from the sketch as it
+    /// states. What was there before
     /// says nothing, but a pocket starts on such a face.
     ///
     /// A place that differs only by a turn that lays the profile onto itself passes too. It gives
@@ -444,10 +445,24 @@ impl Evidence {
     }
 
     /// Whether the step made a face along every line, circle and arc of the sketch, moved by
-    /// `by`. A flat face has to reach some of its line, between the face's own corners.
+    /// `by`, and none that goes past the ends of the step. A flat face has to reach some of its
+    /// line, between the face's own corners.
     fn made_along(&self, by: &Placement3x4) -> bool {
         let Some(normal) = unit(turned(self.normal, by)) else {
             return false;
+        };
+        let base = moved(self.origin, by);
+        // Between the sketch and the end of the step. A face without corners has no known bounds.
+        let within = |corners: &[Vector]| {
+            let (low, high) = range(
+                corners
+                    .iter()
+                    .map(|corner| dot(minus(*corner, base), normal)),
+            );
+            !corners.is_empty()
+                && self.depth.is_none_or(|depth| {
+                    low >= depth.min(0.0) - NEAR && high <= depth.max(0.0) + NEAR
+                })
         };
         self.curves.iter().all(|curve| match curve {
             Curve::Line(start, end) => {
@@ -457,7 +472,7 @@ impl Evidence {
                 };
                 self.made.iter().any(|(face, corners)| {
                     // First, so that only faces on the line have their corners read.
-                    if !beside(std::slice::from_ref(face), start, end, normal) {
+                    if !beside(std::slice::from_ref(face), start, end, normal) || !within(corners) {
                         return false;
                     }
                     let (low, high) = range(
@@ -468,13 +483,13 @@ impl Evidence {
                     high.min(length(minus(end, start))) - low.max(0.0) > NEAR
                 })
             }
-            Curve::Round(center, radius) => self.made.iter().any(|(face, _)| {
+            Curve::Round(center, radius) => self.made.iter().any(|(face, corners)| {
                 around(
                     std::slice::from_ref(face),
                     moved(*center, by),
                     *radius,
                     normal,
-                )
+                ) && within(corners)
             }),
         })
     }
@@ -576,46 +591,54 @@ fn range(values: impl Iterator<Item = f64>) -> (f64, f64) {
     })
 }
 
-/// The corners of each of `faces`, as `records` hold them: the ends of its edges.
+/// The corners of each of `faces`, as `records` hold them: the ends of its edges. The records are
+/// those of a whole model, so only what the faces reach is indexed.
 fn corners<'a>(faces: &[&'a str], records: &Topology) -> BTreeMap<&'a str, Vec<Vector>> {
+    let mut found: BTreeMap<&'a str, Vec<Vector>> = BTreeMap::new();
+    if faces.is_empty() {
+        return found;
+    }
     let asked: BTreeMap<&str, &'a str> = faces.iter().map(|id| (*id, *id)).collect();
     let loops: BTreeMap<&str, &'a str> = records
         .loops
         .iter()
         .filter_map(|row| Some((row.id.as_str(), *asked.get(row.face.as_str())?)))
         .collect();
-    let edges: BTreeMap<&str, _> = records
-        .edges
+    let bounds: Vec<(&'a str, &str)> = records
+        .coedges
         .iter()
-        .map(|row| (row.id.as_str(), &row.ends))
+        .filter_map(|row| Some((*loops.get(row.owner_loop.as_str())?, row.edge.as_str())))
         .collect();
-    let points: BTreeMap<&str, _> = records
-        .points
-        .iter()
-        .map(|row| (row.id.as_str(), row))
-        .collect();
+    let reached: BTreeSet<&str> = bounds.iter().map(|(_, edge)| *edge).collect();
+    let mut edges: BTreeMap<&str, [&str; 2]> = BTreeMap::new();
+    for row in &records.edges {
+        if reached.contains(row.id.as_str()) {
+            if let Some(ends) = &row.ends {
+                edges.insert(row.id.as_str(), [ends.start.as_str(), ends.end.as_str()]);
+            }
+        }
+    }
+    let reached: BTreeSet<&str> = edges.values().flatten().copied().collect();
     let vertices: BTreeMap<&str, &str> = records
         .vertices
         .iter()
+        .filter(|row| reached.contains(row.id.as_str()))
         .map(|row| (row.id.as_str(), row.point.as_str()))
         .collect();
-    let position = |vertex: &str| {
-        let point = points.get(vertices.get(vertex)?)?;
-        field(&serde_json::to_value(point).ok()?, "position")
-    };
-    let mut found: BTreeMap<&'a str, Vec<Vector>> = BTreeMap::new();
-    for coedge in &records.coedges {
-        let Some(face) = loops.get(coedge.owner_loop.as_str()) else {
-            continue;
-        };
-        let Some(Some(ends)) = edges.get(coedge.edge.as_str()) else {
-            continue;
-        };
-        found.entry(*face).or_default().extend(
-            [ends.start.as_str(), ends.end.as_str()]
-                .into_iter()
-                .filter_map(position),
-        );
+    let reached: BTreeSet<&str> = vertices.values().copied().collect();
+    let points: BTreeMap<&str, Vector> = records
+        .points
+        .iter()
+        .filter(|row| reached.contains(row.id.as_str()))
+        .filter_map(|row| {
+            let position = field(&serde_json::to_value(row).ok()?, "position")?;
+            Some((row.id.as_str(), position))
+        })
+        .collect();
+    for (face, edge) in bounds {
+        let ends = edges.get(edge).into_iter().flatten();
+        let at = ends.filter_map(|vertex| points.get(vertices.get(vertex)?).copied());
+        found.entry(face).or_default().extend(at);
     }
     found
 }
@@ -658,15 +681,21 @@ fn turn(operation: &Value, design: &Design) -> Option<f64> {
     if end.get("kind")?.as_str()? != "amount" {
         return None;
     }
-    let amount = end.get("value")?;
+    measured(end.get("value")?, design)
+}
+
+/// The number a dimension states, as itself or by a parameter.
+fn measured(amount: &Value, design: &Design) -> Option<f64> {
     let stated = amount.get("value")?;
-    match amount.get("kind")?.as_str()? {
+    let kind = amount.get("kind")?.as_str()?;
+    match kind {
         "literal" => stated.as_f64(),
-        "parameter" => {
+        "parameter" | "negated" => {
             let id = stated.as_str()?;
             let row = design.parameters.iter().find(|row| row.id.as_str() == id)?;
             let value = serde_json::to_value(&row.value).ok()?;
-            value.get("value")?.as_f64()
+            let value = value.get("value")?.as_f64()?;
+            Some(if kind == "negated" { -value } else { value })
         }
         _ => None,
     }
@@ -684,14 +713,54 @@ fn about_axis(vector: Vector, axis: Vector, angle: f64) -> Vector {
     ]
 }
 
-/// How far an extrude that goes straight to one side of its sketch goes along the sketch's normal.
-fn depth(operation: &Value, design: &Design) -> Option<f64> {
-    let direction = operation.pointer("/direction/kind").and_then(Value::as_str);
-    if !matches!(direction, None | Some("profile_normal")) {
+/// How far an extrude that goes straight to one side of its sketch goes along `normal`, the
+/// sketch's own. `None` when it doesn't state that, or when it tapers.
+fn depth(operation: &Value, design: &Design, normal: Vector) -> Option<f64> {
+    let stated = |key: &str| operation.get(key).filter(|value| !value.is_null());
+    // A step can state a taper of nothing.
+    let tapered = stated("draft").is_some_and(|draft| {
+        ["end", "start"].into_iter().any(|side| {
+            draft
+                .get(side)
+                .filter(|angle| !angle.is_null())
+                .is_some_and(|angle| measured(angle, design).is_none_or(|angle| angle.abs() > NEAR))
+        })
+    });
+    if tapered || stated("fit").is_some() || stated("outside").is_some() {
         return None;
     }
+    let start = operation
+        .pointer("/span/start/kind")
+        .and_then(Value::as_str);
+    if start != Some("at_origin") {
+        return None;
+    }
+    let direction = stated("direction")?;
+    let sense = match direction.get("kind")?.as_str()? {
+        "profile_normal" => match direction.get("reversed").filter(|value| !value.is_null()) {
+            None => 1.0,
+            Some(reversed) => {
+                if reversed.get("kind")?.as_str()? != "literal" {
+                    return None;
+                }
+                if reversed.get("value")?.as_bool()? {
+                    -1.0
+                } else {
+                    1.0
+                }
+            }
+        },
+        "along" => {
+            let along = unit(vector(direction.pointer("/direction/resolved")?)?)?;
+            if !parallel(along, normal) {
+                return None;
+            }
+            dot(along, normal).signum()
+        }
+        _ => return None,
+    };
     // An extrude states its amount as a revolve states its angle.
-    turn(operation, design)
+    Some(sense * turn(operation, design)?)
 }
 
 /// Whether anything in `value` is a point or a direction.
@@ -811,8 +880,10 @@ fn read(kind: &str, surface: &Value) -> Option<Face> {
 }
 
 #[cfg(test)]
+#[allow(clippy::indexing_slicing)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     const UP: Vector = [0.0, 0.0, 1.0];
 
@@ -1058,8 +1129,9 @@ mod tests {
     fn making(mut evidence: Evidence, made: impl Fn(usize) -> bool) -> Evidence {
         let mut ends = Vec::new();
         for curve in &evidence.curves {
-            if let Curve::Line(start, end) = curve {
-                ends.extend([*start, *end]);
+            match curve {
+                Curve::Line(start, end) => ends.extend([*start, *end]),
+                Curve::Round([x, y, z], radius) => ends.push([x + radius, *y, *z]),
             }
         }
         for [x, y, z] in ends.clone() {
@@ -1201,6 +1273,93 @@ mod tests {
         assert!(part_turn.unmoved);
         assert_eq!(part_turn.drawn(&quarter), Drawn::Unknown);
         assert_eq!(part_turn.drawn(&away), Drawn::Unmoved);
+    }
+
+    #[test]
+    fn a_body_past_the_end_of_its_step_was_made_elsewhere() {
+        // A rib standing 5 above a face that was there before, at the place of the sketch: the
+        // face the rib starts with is where one from there would end.
+        let up = shift(0.0, 0.0, 5.0);
+        let mut rib = body_moved(all_made(block()), &up);
+        rib.faces.push(plane([0.0, 0.0, 1.0], UP));
+        assert!(!rib.made_at(&IDENTITY));
+        assert!(rib.made_at(&up));
+    }
+
+    /// What the unit cube from 0 to 10, made by an extrude of a 10 mm square by 10, says of the
+    /// square drawn at `z`: whether it lay there. `edit` changes the extrude, and with `on_top` the
+    /// cube's top was there before.
+    fn drawn_at(z: f64, on_top: bool, edit: impl FnOnce(&mut Value)) -> bool {
+        use crate::design_history::tests as design;
+        let mut extrude = design::extrude(1, Some(design::blind(10.0)), design::new_body());
+        edit(&mut extrude["value"]);
+        let mut square = design::square_sketch(1, 1);
+        square.0["plane"]["resolved"]["origin"] = design::xyz([0.0, 0.0, z]);
+        let ir = design::design_only(
+            vec![design::feature(1, "Block", extrude)],
+            vec![square],
+            None,
+        );
+        let body = "synthetic:cube:body#0";
+        let before: BTreeSet<String> = face_surfaces(body, &ir.geometry, MAX_FACES)
+            .unwrap()
+            .into_iter()
+            .filter(|(_, _, surface)| on_top && surface["origin"]["z"] == 10.0)
+            .map(|(id, _, _)| id.to_owned())
+            .collect();
+        assert_eq!(before.len(), usize::from(on_top));
+        Evidence::of(
+            &ir.design.features[0],
+            &ir.design,
+            body,
+            &ir.geometry,
+            Some(&before),
+        )
+        .unwrap()
+        .unmoved
+    }
+
+    #[test]
+    fn a_step_ends_on_the_side_of_its_sketch_that_its_direction_states() {
+        use crate::design_history::tests as design;
+        let normal = |reversed: bool| {
+            move |extrude: &mut Value| {
+                extrude["direction"]["reversed"] = json!({"kind": "literal", "value": reversed});
+            }
+        };
+        let along = |direction: [f64; 3]| {
+            move |extrude: &mut Value| {
+                extrude["direction"] = json!({"kind": "along",
+                    "direction": design::construction(design::xyz(direction))});
+            }
+        };
+        assert!(drawn_at(0.0, false, |_| {}));
+        assert!(!drawn_at(10.0, false, |_| {}));
+        assert!(drawn_at(0.0, false, normal(false)));
+        // A new body and a pocket that go down from the top.
+        for on_top in [false, true] {
+            assert!(drawn_at(10.0, on_top, normal(true)), "{on_top}");
+            assert!(!drawn_at(0.0, on_top, normal(true)), "{on_top}");
+        }
+        assert!(drawn_at(10.0, false, along([0.0, 0.0, -1.0])));
+        assert!(drawn_at(0.0, false, along([0.0, 0.0, 1.0])));
+        assert!(!drawn_at(0.0, false, along([0.0, 0.0, -1.0])));
+        assert!(!drawn_at(0.0, false, along([0.0, 0.6, 0.8])));
+        // No direction, a taper, and a second side say too little.
+        assert!(!drawn_at(0.0, false, |extrude| {
+            extrude.as_object_mut().unwrap().remove("direction");
+        }));
+        for angle in [0.0, 0.1] {
+            let tapered = |extrude: &mut Value| {
+                extrude["draft"] =
+                    json!({"end": {"kind": "literal", "value": angle}, "neutral": "origin"});
+            };
+            assert_eq!(drawn_at(0.0, false, tapered), angle == 0.0);
+        }
+        assert!(!drawn_at(0.0, false, |extrude| {
+            extrude["span"]["start"] =
+                json!({"kind": "amount", "value": {"kind": "literal", "value": 2.0}});
+        }));
     }
 
     #[test]

@@ -827,18 +827,24 @@ since. For a sketch, see [the rules for each component's history](#components).
 A component can also have been moved after an extrude or revolve took its profile from another
 component's sketch. When the stored result shows that the sketch lay at its own coordinates in
 the part, and not where the components' current positions put it, the sketch stays there. The
-result shows this when a face lies on the sketch's plane and the step made a side face along every
-line, circle, and arc of the profile and a face where it ends (for a revolve, a face about the
-axis for every line, and for a part turn its first and last face). Faces that were there before
-don't count, nor do pieces of them. A profile with another kind of curve, a side that merges with
-an older face, or an extrude that doesn't state how far it goes shows nothing. When the side faces
-also fit the current positions, as after a move straight along the sketch's normal, or when
-nothing fits or no result is stored, the current positions count.
+result shows this when a face lies on the sketch's plane and the step made these faces:
+
+- for an extrude, a side face along every line, circle, and arc of the profile, between the sketch
+  and the end of the step, and a face where it ends
+- for a revolve, a face about the axis for every line, and for a part turn its first and last face
+
+Faces that were there before don't count, nor do pieces of them. These show nothing:
+
+- a profile with another kind of curve, or with a side that merges with an older face
+- a taper, or an extrude that doesn't state how far it goes, such as one through everything
+- an extrude that starts away from its sketch's plane or goes to both sides of it
+
+When the side faces also fit the current positions, as after a move straight along the sketch's
+normal, or when nothing fits or no result is stored, the current positions count.
 
 The first step of the part that uses the sketch decides for all of them. A later step that shows
-nothing follows it, and one that shows the sketch at the current positions overrules it. An
-extrude that starts away from its sketch's plane or goes to both sides of it shows nothing. Only
-the profiles of extrudes and revolves are checked this way. Planes, axes, and points are not: they
+nothing follows it, and one that shows the sketch at the current positions overrules it. Only the
+profiles of extrudes and revolves are checked this way. Planes, axes, and points are not: they
 follow the components' positions.
 
 ## Sketch text
