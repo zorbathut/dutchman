@@ -872,7 +872,7 @@ mod tests {
     #[test]
     fn a_plane_goes_with_a_sketch_of_its_component() {
         let used = sole(&mirror());
-        let placed = |by, moved| {
+        let placed = |by, moved: bool| {
             let places = Places::with_sketch(by, moved.then_some("moved"));
             place(&used, Some(at(5.0)), &places, None, None)
         };
