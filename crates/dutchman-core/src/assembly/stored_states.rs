@@ -23,7 +23,8 @@ use super::strings;
 use crate::design_history::states::Doubts;
 use crate::ir_retain;
 
-/// The most faces and corners kept for all the steps that share a sketch of another component.
+/// The most faces and corners kept to show where the sketches of steps lay, after which no other
+/// step gets any.
 const MAX_SHARED: usize = 500_000;
 
 /// The records of a whole document by the bodies they belong to, in every state that holds them.
@@ -735,7 +736,9 @@ impl Index {
                 .and_then(|builder| owners.get(builder))
                 .is_some_and(|builder| builder.is_some() && builder.as_deref() != owner);
             let at_home = changed.iter().any(home);
-            if !shared && at_home {
+            // Without its faces, a step has no certain place, and the report names it.
+            let full = weight > MAX_SHARED;
+            if at_home && (!shared || full) {
                 continue;
             }
             let after = stored.records_after(id);
@@ -758,7 +761,7 @@ impl Index {
                 continue;
             };
             // Bodies the reader only assumed around the step don't show which faces it made.
-            let before = if (shared || moves) && !stored.rests_on_assumed(id) {
+            let before = if !full && (shared || moves) && !stored.rests_on_assumed(id) {
                 let among = super::primitive_frame::face_ids(body.id.as_str(), records);
                 stored.faces_kept(id, &among)
             } else {
@@ -771,12 +774,8 @@ impl Index {
                 records,
                 before.as_ref(),
             ) {
+                weight = weight.saturating_add(found.weight());
                 if at_home {
-                    // Without its faces, a step has no certain place, and the report names it.
-                    weight = weight.saturating_add(found.weight());
-                    if weight > MAX_SHARED {
-                        continue;
-                    }
                     sharing.insert(id.to_owned());
                 }
                 evidence.insert(id.to_owned(), found);

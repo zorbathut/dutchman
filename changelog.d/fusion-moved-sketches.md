@@ -1,5 +1,8 @@
-### History
+### Assemblies
 
-- When a joint or a captured position can have moved a component after a Fusion step used another
-  component's sketch, and the file doesn't show where the sketch was, the report now names the
-  step to check.
+- When a component was moved after a Fusion extrude or revolve used another component's sketch, the
+  sketch now stays where the step used it, if the faces the step made prove that place.
+- Where the file doesn't show where such a sketch was, and a joint or captured position can have
+  moved a component since, the report names the step to check.
+- Slots are now recognized when a step of a component without bodies is matched to the part it
+  changed.

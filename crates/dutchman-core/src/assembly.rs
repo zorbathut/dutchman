@@ -5771,7 +5771,7 @@ fn slice(
                         owner,
                         by: IDENTITY,
                         in_place: true,
-                        fitted: false,
+                        fitted: shown.contains_key(sketch),
                     };
                     foreign_sketches.insert(sketch, held);
                 }
@@ -5996,7 +5996,7 @@ fn slice(
                 let places: Vec<Placement3x4> =
                     [IDENTITY, held.by].into_iter().chain(held.now).collect();
                 let at = evidence.shown(&places)?;
-                let whole = evidence.places_component();
+                let whole = evidence.places_component(&at);
                 (whole || evidence.sketch == sketch).then_some((at, whole))
             };
         let mut evident: BTreeMap<(&str, &str), (Placement3x4, bool)> = BTreeMap::new();
@@ -6014,10 +6014,10 @@ fn slice(
             let now = held.now.is_none_or(|now| poses::close(&now, &held.by));
             let (at, why) = if now {
                 ("at the place it has now", foreign::MOVED)
-            } else if held.in_place {
-                ("at its own coordinates", foreign::UNMOVED)
             } else if held.fitted {
                 ("where its result fits it", foreign::FITTED)
+            } else if held.in_place {
+                ("at its own coordinates", foreign::UNMOVED)
             } else {
                 ("where another step shows it", foreign::KEPT)
             };
@@ -10151,18 +10151,33 @@ mod tests {
         ] {
             let mut model = on_a_layout_sketch(0.0, 30.0, later, true);
             if uneven {
-                // One side of the square is drawn in two parts.
+                // One corner of the square, and of the cube the step made, is at x = 6.
                 let mut wire = crate::ir_wire::to_value(&model.ir).unwrap();
-                let entities = wire["design"]["sketch_entities"].as_array_mut().unwrap();
-                let side = entities
+                for row in wire["design"]["sketch_entities"].as_array_mut().unwrap() {
+                    for end in ["start", "end"] {
+                        let at = &mut row["definition"]["value"]["value"][end];
+                        if at["u"] == 10.0 && at["v"] == 10.0 {
+                            at["u"] = json!(6.0);
+                        }
+                    }
+                }
+                let records = &mut wire["design"]["evaluations"][0]["content"]["delta"]["records"];
+                for point in records["points"].as_array_mut().unwrap() {
+                    let at = &mut point["position"];
+                    if at["x"] == 10.0 && at["y"] == 10.0 {
+                        at["x"] = json!(6.0);
+                    }
+                }
+                let plane = records["surfaces"]
+                    .as_array_mut()
+                    .unwrap()
                     .iter_mut()
-                    .find(|row| row["id"] == "test:design:sketch-entity#20")
+                    .map(|row| &mut row["geometry"]["value"])
+                    .find(|plane| plane["normal"]["x"] == 1.0)
                     .unwrap();
-                let mut rest = side.clone();
-                side["definition"]["value"]["value"]["end"] = json!({"u": 4.0, "v": 0.0});
-                rest["id"] = json!("test:design:sketch-entity#24");
-                rest["definition"]["value"]["value"]["start"] = json!({"u": 4.0, "v": 0.0});
-                entities.push(rest);
+                let size = 116.0_f64.sqrt();
+                plane["normal"] = design::xyz([10.0 / size, 4.0 / size, 0.0]);
+                plane["u_axis"] = design::xyz([0.0, 0.0, 1.0]);
                 model.ir = crate::ir_wire::from_str(&wire.to_string()).unwrap().into();
             }
             let (x, notes) = corner_and_notes(&model);
@@ -10231,6 +10246,55 @@ mod tests {
             let (x, notes) = corner_and_notes(&beside_two_others(model, joined));
             assert!(x.abs() < 1e-9, "{joined:?}: {x}");
             assert_eq!(notes.len(), usize::from(named), "{joined:?}: {notes:?}");
+        }
+    }
+
+    #[test]
+    fn a_position_the_design_is_rolled_back_by_moved_nothing() {
+        use crate::design_history::tests as design;
+        for rolled_back in [false, true] {
+            let mut model = on_a_layout_sketch(-30.0, 30.0, vec![captured()], false);
+            if rolled_back {
+                let mut wire = crate::ir_wire::to_value(&model.ir).unwrap();
+                wire["design"]["containers"][0]["value"]["rollback"] = json!({"kind": "before",
+                    "value": {"kind": "feature", "value": design::feature_id(3)}});
+                model.ir = crate::ir_wire::from_str(&wire.to_string()).unwrap().into();
+            }
+            let (x, notes) = corner_and_notes(&model);
+            assert!(x.abs() < 1e-9, "{x}");
+            assert_eq!(notes.len(), usize::from(!rolled_back), "{notes:?}");
+        }
+    }
+
+    #[test]
+    fn a_root_sketch_that_an_adopted_steps_result_fits_is_named_only_after_a_move() {
+        use crate::design_history::tests as design;
+        // A step of the root cut its square through the cube of Block, which stands 8 away. It
+        // states no end, so the faces fit the place without proving it.
+        for moved in [false, true] {
+            let mut notes = Vec::new();
+            block_stating_noted(
+                First::Extrude(0.0),
+                &[8.0],
+                false,
+                false,
+                None,
+                |wire| {
+                    let through = json!({"kind": "between", "start": {"kind": "at_origin"},
+                        "end": {"kind": "through_all"}});
+                    operation(wire, 1)["value"]["span"] = through;
+                    if moved {
+                        let design = &mut wire["design"];
+                        design["features"].as_array_mut().unwrap().push(captured());
+                        design["containers"][0]["value"]["members"]
+                            .as_array_mut()
+                            .unwrap()
+                            .push(json!({"kind": "feature", "value": design::feature_id(3)}));
+                    }
+                },
+                &mut notes,
+            );
+            assert_eq!(notes.len(), usize::from(moved), "{notes:?}");
         }
     }
 
@@ -11336,6 +11400,28 @@ mod tests {
         assumed: Option<&str>,
         edit: impl FnOnce(&mut Value),
     ) -> Model {
+        block_stating_noted(
+            first,
+            places,
+            cut,
+            records_body,
+            assumed,
+            edit,
+            &mut Vec::new(),
+        )
+    }
+
+    /// [`block_stating`], with what the report says of uncertain places.
+    #[allow(clippy::too_many_arguments)]
+    fn block_stating_noted(
+        first: First,
+        places: &[f64],
+        cut: bool,
+        records_body: bool,
+        assumed: Option<&str>,
+        edit: impl FnOnce(&mut Value),
+        notes: &mut Vec<String>,
+    ) -> Model {
         use crate::design_history::tests as design;
         let size = json!({"kind": "literal", "value": 10.0});
         let axis = design::xyz;
@@ -11477,7 +11563,7 @@ mod tests {
         }
         let mut slices = slicing::Index::value(&document).unwrap();
         slices.doubts = model.ir.doubts().clone();
-        slice(
+        let part = slice(
             &model,
             &slices,
             &[body.as_str()],
@@ -11485,7 +11571,9 @@ mod tests {
             "Block".to_owned(),
             true,
         )
-        .unwrap()
+        .unwrap();
+        notes.extend(slices.unsure.lock().unwrap().iter().cloned());
+        part
     }
 
     #[test]
