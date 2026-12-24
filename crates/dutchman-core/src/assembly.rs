@@ -5901,6 +5901,12 @@ fn slice(
             let Some(builders) = binders.get(sketch.as_str()) else {
                 continue;
             };
+            // The part holds the sketch where its own coordinates put it, and the axis with it.
+            if !taken.left_out.contains_key(&sketch)
+                && builders.iter().any(|id| keep.contains_key(id))
+            {
+                continue;
+            }
             let away = builders.iter().any(|id| {
                 rows.get(*id).is_some_and(|entry| {
                     let there = feature_owner(entry.row);
@@ -5919,7 +5925,7 @@ fn slice(
             if away {
                 taken
                     .unplaced_axes
-                    .insert(step.to_owned(), revolve_axis::UNCERTAIN);
+                    .insert(step.to_owned(), revolve_axis::LACKING);
             }
         }
         // The planes, axes and points of other components, moved the same way. Nothing of how
@@ -10535,7 +10541,7 @@ mod tests {
             [0.0, 0.0, 1.0, 0.0]
         ]);
         for (there, why) in [
-            (apart, Some(revolve_axis::UNCERTAIN)),
+            (apart, Some(revolve_axis::LACKING)),
             (json!(IDENTITY), None),
         ] {
             let model = placed_at(model.clone(), &[json!(IDENTITY), there]);
@@ -10547,6 +10553,66 @@ mod tests {
                 .unwrap();
             assert_eq!(refusal(block, &design::feature_id(1)).as_deref(), why);
         }
+    }
+
+    #[test]
+    fn an_unread_axis_line_stays_with_a_sketch_the_part_holds_unmoved() {
+        use crate::design_history::tests as design;
+        // Block, 30 mm away from the origin, turns a square about a line known only to lie in the
+        // same sketch. A step of the root's timeline without a stated component draws the sketch.
+        let mut operation = design::revolve(3, design::blind(std::f64::consts::TAU));
+        operation["value"]["axis"]["inputs"] = json!([{
+            "role": {"subject": "whole", "relation": {"kind": "coincident"}},
+            "reference": {"kind": "picks", "value": {"at": {"kind": "input"},
+                "picks": {"kind": "named", "value": [{"target": {"kind": "native", "value":
+                    {"within": {"kind": "sketch", "value": design::sketch_id(3)}}}}]}}}}]);
+        let model = component_histories(
+            design::scopes(
+                vec![
+                    design::feature(1, "Turn", operation),
+                    design::feature(
+                        2,
+                        "Layout",
+                        design::extrude(2, Some(design::blind(1.0)), design::new_body()),
+                    ),
+                    design::feature(
+                        4,
+                        "Square",
+                        json!({"kind": "sketch", "value": design::sketch_id(3)}),
+                    ),
+                ],
+                vec![design::square_sketch(2, 2), design::square_sketch(3, 4)],
+                &[&[2], &[4]],
+            ),
+            "layout",
+            false,
+            0,
+        );
+        let away = json!([
+            [1.0, 0.0, 0.0, 30.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0]
+        ]);
+        let model = placed_at(model, &[away]);
+        let assembly = local_assembly(&model).unwrap().unwrap();
+        let block = assembly
+            .parts
+            .iter()
+            .find(|part| part.name == "Block")
+            .unwrap();
+        let step = design::feature_id(1);
+        assert_eq!(refusal(block, &step), None);
+        let feature = block
+            .ir
+            .design
+            .features
+            .iter()
+            .find(|feature| feature.id.as_str() == step)
+            .unwrap();
+        let row = serde_json::to_value(&feature.definition).unwrap();
+        let axis = &row["operation"]["value"]["axis"]["resolved"]["origin"]["x"];
+        assert_eq!(*axis, sketch_plane(&block.ir, 3)["origin"]["x"]);
+        assert!(near_mm(axis, 0.0));
     }
 
     #[test]

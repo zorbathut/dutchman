@@ -20,6 +20,9 @@ use crate::placement::{Placement3x4, IDENTITY};
 /// Why a step stops whose axis can be in the coordinates of either component.
 pub(super) const UNCERTAIN: &str = "it uses a sketch of another component, and the design doesn't state which component's coordinates its axis is in";
 
+/// Why a step stops whose axis lies in a sketch the part doesn't hold.
+pub(super) const LACKING: &str = "its axis is a line of another component's sketch, and that sketch couldn't be brought into this part";
+
 /// Why a part turn stops whose profile and axis moved apart, when the two don't show which way it
 /// goes.
 pub(super) const APART: &str = "its profile and its axis belong to different components, and where they are now doesn't show the direction it turns in";
@@ -319,11 +322,12 @@ fn profile_points(
         if entity.sketch.as_str() != id || !(whole || wanted.contains(entity.id.as_str())) {
             continue;
         }
-        let row = serde_json::to_value(entity).ok()?;
-        let helper = row.get("roles").and_then(Value::as_array);
-        if whole && helper.is_some_and(|roles| !roles.is_empty()) {
+        // No profile uses construction geometry. Point entities, such as the ends of its lines,
+        // give no points below.
+        if whole && entity.construction == Some(true) {
             continue;
         }
+        let row = serde_json::to_value(entity).ok()?;
         points.extend(curve_points(row.get("definition")?)?.into_iter().map(at));
     }
     Some((unit(cross(x, y))?, points))
@@ -687,6 +691,26 @@ mod tests {
                 json!({"kind": "amount", "value": {"kind": "literal", "value": PART_TURN}});
             let both: Design = serde_json::from_value(wire).unwrap();
             assert_eq!(followed(&both, &[(1, by)], false), Ok(STATED));
+        }
+    }
+
+    #[test]
+    fn construction_lines_across_the_axis_do_not_hide_the_side_of_the_profile() {
+        let part = revolve(Some(line(2)), PART_TURN);
+        let mut wire = serde_json::to_value(&part).unwrap();
+        let entities = wire["sketch_entities"].as_array_mut().unwrap();
+        let mut across = entities[0].clone();
+        across["id"] = json!("test:design:sketch-entity#across");
+        across["sketch"] = json!(design::sketch_id(1));
+        across["definition"]["value"]["value"] =
+            json!({"start": {"u": -5.0, "v": 2.0}, "end": {"u": 5.0, "v": 2.0}});
+        entities.push(across);
+        for (construction, expected) in [(true, Ok(STATED)), (false, Err(APART))] {
+            let mut wire = wire.clone();
+            let entities = wire["sketch_entities"].as_array_mut().unwrap();
+            entities.last_mut().unwrap()["construction"] = json!(construction);
+            let source: Design = serde_json::from_value(wire).unwrap();
+            assert_eq!(followed(&source, &[(1, SHIFTED)], false), expected);
         }
     }
 
