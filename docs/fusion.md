@@ -819,6 +819,11 @@ from its component's coordinates into the part's by where both components are pl
 - **A sketch** keeps its dimensions when they use nothing but its own curves. Otherwise its curves
   come in fixed, and the report says so.
 
+The axis of a revolve moves with the sketch it is a line of. An origin axis, edge, or face of the
+part stays where it is. When a sketch the revolve uses moves, the history stops at the revolve if
+the design doesn't state whose coordinates the axis is in, or if the profile and the axis move
+differently and the revolve is neither a full turn nor symmetric.
+
 When the position isn't certain, the history stops at the step and the report says why. For a
 plane, axis, or point that is when either component is placed more than once, isn't placed, or is
 scaled or mirrored, or when a later joint or captured position can have moved the components
