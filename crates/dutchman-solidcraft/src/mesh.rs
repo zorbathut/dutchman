@@ -757,8 +757,8 @@ mod tests {
         let mut zip = zip::ZipArchive::new(Cursor::new(out)).unwrap();
         let names: Vec<String> = zip
             .file_names()
+            .map(|name| name.unwrap().into_owned())
             .filter(|name| name.ends_with(".mesh"))
-            .map(str::to_owned)
             .collect();
         let parts = names
             .into_iter()
