@@ -5708,6 +5708,31 @@ fn slice(
                     .map(str::to_owned),
             );
         }
+        // The sketches the axes of revolves are unread lines of. A step doesn't need the sketch of an axis
+        // it states solved, so the part can lack one, and then nothing moved the axis.
+        let mut axes: Vec<(&str, String)> = Vec::new();
+        for id in keep.keys().filter(|id| !placed.contains_key(*id)) {
+            if !rows.get(*id).is_some_and(|entry| {
+                entry.arena == "features" && (owned(entry.row) || adopted(entry.row))
+            }) {
+                continue;
+            }
+            let Some(feature) = stated.get(id).filter(|feature| {
+                matches!(
+                    feature.definition.operation,
+                    cadmpeg_ir::design::feature::FeatureOperation::Revolve(_)
+                )
+            }) else {
+                continue;
+            };
+            let definition =
+                serde_json::to_value(&feature.definition).map_err(|err| err.to_string())?;
+            axes.extend(
+                revolve_axis::line_sketches(&definition)
+                    .into_iter()
+                    .map(|sketch| (*id, sketch)),
+            );
+        }
         for id in unprojected {
             keep.insert(id, ());
         }
@@ -5867,6 +5892,34 @@ fn slice(
                         }
                     }
                 }
+            }
+        }
+        for (step, sketch) in axes {
+            if carried.contains_key(&sketch) {
+                continue;
+            }
+            let Some(builders) = binders.get(sketch.as_str()) else {
+                continue;
+            };
+            let away = builders.iter().any(|id| {
+                rows.get(*id).is_some_and(|entry| {
+                    let there = feature_owner(entry.row);
+                    let here = match frame_of {
+                        HistoryOwner::Definition(id) => Some(id),
+                        HistoryOwner::Root | HistoryOwner::Unknown => None,
+                    };
+                    !owned(entry.row)
+                        && there.as_deref() != here
+                        && !here_world
+                            .zip(there.as_deref().map_or(Some(IDENTITY), world))
+                            .or_else(|| Some((inside(there.as_deref()?)?, IDENTITY)))
+                            .is_some_and(|(here, there)| poses::close(&here, &there))
+                })
+            });
+            if away {
+                taken
+                    .unplaced_axes
+                    .insert(step.to_owned(), revolve_axis::UNCERTAIN);
             }
         }
         // The planes, axes and points of other components, moved the same way. Nothing of how
@@ -6202,6 +6255,8 @@ struct Taken {
     in_place: BTreeSet<String>,
     /// The bodies of the part.
     bodies: BTreeSet<String>,
+    /// Why a revolve stops whose axis is a line of a sketch that isn't in the part, by id.
+    unplaced_axes: BTreeMap<String, &'static str>,
 }
 
 /// The component's document: `keep`'s rows of `model`, in their order, with the history edits a
@@ -6244,6 +6299,7 @@ fn typed_part(
         },
     )?;
     history_slice::refuse(&mut ir.design, &unplaced)?;
+    history_slice::refuse(&mut ir.design, &taken.unplaced_axes)?;
     for feature in &mut ir.design.features {
         if let Some(row) = taken.datums.get(feature.id.as_str()) {
             *feature = serde_json::from_value(row.clone()).map_err(|err| err.to_string())?;
@@ -10189,6 +10245,8 @@ mod tests {
     enum First {
         Box(f64),
         Extrude(f64),
+        /// A revolve all round the part's y axis, of a square that component `other` draws.
+        Revolve,
     }
 
     /// The slice of `Block`, whose body `first` built, a step of the document's own timeline
@@ -10233,6 +10291,23 @@ mod tests {
                     ),
                 ]
             }
+            First::Revolve => {
+                sketches.push(design::square_sketch(3, 4));
+                let mut turn = design::revolve(3, design::blind(std::f64::consts::TAU));
+                turn["value"]["axis"]["inputs"] = json!([{
+                    "role": {"subject": "whole", "relation": {"kind": "coincident"}},
+                    "reference": {"kind": "picks", "value": {"at": {"kind": "input"},
+                        "picks": {"kind": "named", "value": [{"target": {"kind": "principal",
+                            "value": {"entity": "y_axis"}}}]}}}}]);
+                vec![
+                    design::feature(
+                        4,
+                        "Square",
+                        json!({"kind": "sketch", "value": design::sketch_id(3)}),
+                    ),
+                    design::feature(1, "Revolve", turn),
+                ]
+            }
         };
         if cut {
             features.push(design::feature(
@@ -10263,6 +10338,21 @@ mod tests {
             if feature["id"] == design::feature_id(2) {
                 feature.insert("component".to_owned(), json!(block));
             }
+            if matches!(first, First::Revolve) && feature["id"] == design::feature_id(4) {
+                feature.insert("component".to_owned(), json!("f3d:model:component#other"));
+            }
+        }
+        if matches!(first, First::Revolve) {
+            // The square's far side turns into a cylinder of its width.
+            let side = wire["geometry"]["surfaces"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|row| row["geometry"]["value"]["normal"]["x"] == 1.0)
+                .unwrap();
+            side["geometry"]["value"] = json!({"kind": "cylinder", "origin": axis([0.0; 3]),
+                "axis": axis([0.0, 1.0, 0.0]), "ref_direction": axis([1.0, 0.0, 0.0]),
+                "radius": 10.0});
         }
         let mut records = wire["geometry"].clone();
         records["bodies"]
@@ -10334,6 +10424,129 @@ mod tests {
             true,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_revolve_beside_the_part_stops_when_its_sketch_moved_since() {
+        use crate::design_history::tests as design;
+        // The step's component stands where the part does, and the faces show the revolve at its
+        // own coordinates. The component that draws its square stands 30 mm away by now.
+        let part = block_from(First::Revolve, &[0.0], false);
+        assert_eq!(
+            refusal(&part, &design::feature_id(1)).as_deref(),
+            Some(revolve_axis::ELSEWHERE)
+        );
+    }
+
+    #[test]
+    fn the_edge_a_revolve_turns_about_is_the_parts_only_when_a_state_shows_it() {
+        use crate::design_history::tests as design;
+        // Block turns Layout's square all round about an edge of its own cube.
+        let cube = cadmpeg_ir::examples::unit_cube().unwrap();
+        let edge = serde_json::to_value(&cube.geometry.edges[0]).unwrap()["id"].clone();
+        let mut operation = design::revolve(2, design::blind(std::f64::consts::TAU));
+        operation["value"]["axis"]["inputs"] = json!([{
+            "role": {"subject": "whole", "relation": {"kind": "coincident"}},
+            "reference": {"kind": "picks", "value": {"at": {"kind": "input"},
+                "picks": {"kind": "named", "value": [{"target": {"kind": "native", "value": {}},
+                    "native": {"codec": "f3d", "value": {"kind": "integers", "value": [7]}},
+                    "resolved": [{"kind": "edge", "value": edge}]}]}}}}]);
+        let extrude = |n, sketch, name| {
+            design::feature(
+                n,
+                name,
+                design::extrude(sketch, Some(design::blind(10.0)), design::new_body()),
+            )
+        };
+        let model = component_histories(
+            design::two_scopes(
+                vec![
+                    extrude(5, 1, "Cube"),
+                    design::feature(1, "Turn", operation),
+                    extrude(2, 2, "Layout"),
+                ],
+                vec![design::square_sketch(1, 5), design::square_sketch(2, 2)],
+                &[2],
+            ),
+            "layout",
+            false,
+            0,
+        );
+        for stored in [true, false] {
+            let mut wire = crate::ir_wire::to_value(&model.ir).unwrap();
+            if stored {
+                let mut records = wire["geometry"].clone();
+                records["bodies"]
+                    .as_array_mut()
+                    .unwrap()
+                    .retain(|row| row["id"] != "synthetic:copy:body#copy");
+                wire["design"]["evaluations"] = json!([{"id": "test:design:evaluation#after-5",
+                    "scope": wire["design"]["scopes"][0]["definition"], "status": "current",
+                    "of": {"kind": "state", "value": {"kind": "after",
+                        "value": {"kind": "feature", "value": design::feature_id(5)}}},
+                    "content": {"base": {"kind": "empty"}, "delta": {"records": records,
+                        "removed": [], "names": [], "owners": {}, "members": {},
+                        "instance_bodies": [], "poses": []}}}]);
+            }
+            let mut model = model.clone();
+            model.ir = crate::ir_wire::from_str(&wire.to_string()).unwrap().into();
+            let assembly = local_assembly(&model).unwrap().unwrap();
+            let block = assembly
+                .parts
+                .iter()
+                .find(|part| part.name == "Block")
+                .unwrap();
+            let why = refusal(block, &design::feature_id(1));
+            assert_eq!(why.as_deref(), (!stored).then_some(revolve_axis::UNCERTAIN));
+            assert!(near_mm(&sketch_plane(&block.ir, 2)["origin"]["x"], 30.0));
+        }
+    }
+
+    #[test]
+    fn a_revolve_stops_whose_axis_lies_in_a_sketch_the_part_lacks() {
+        use crate::design_history::tests as design;
+        // Block turns its own square about a line known only to lie in Layout's sketch.
+        let mut operation = design::revolve(1, design::blind(std::f64::consts::TAU));
+        operation["value"]["axis"]["inputs"] = json!([{
+            "role": {"subject": "whole", "relation": {"kind": "coincident"}},
+            "reference": {"kind": "picks", "value": {"at": {"kind": "input"},
+                "picks": {"kind": "named", "value": [{"target": {"kind": "native", "value":
+                    {"within": {"kind": "sketch", "value": design::sketch_id(2)}}}}]}}}}]);
+        let model = component_histories(
+            design::two_scopes(
+                vec![
+                    design::feature(1, "Turn", operation),
+                    design::feature(
+                        2,
+                        "Layout",
+                        design::extrude(2, Some(design::blind(1.0)), design::new_body()),
+                    ),
+                ],
+                vec![design::square_sketch(1, 1), design::square_sketch(2, 2)],
+                &[2],
+            ),
+            "layout",
+            false,
+            0,
+        );
+        let apart = json!([
+            [1.0, 0.0, 0.0, 30.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0]
+        ]);
+        for (there, why) in [
+            (apart, Some(revolve_axis::UNCERTAIN)),
+            (json!(IDENTITY), None),
+        ] {
+            let model = placed_at(model.clone(), &[json!(IDENTITY), there]);
+            let assembly = local_assembly(&model).unwrap().unwrap();
+            let block = assembly
+                .parts
+                .iter()
+                .find(|part| part.name == "Block")
+                .unwrap();
+            assert_eq!(refusal(block, &design::feature_id(1)).as_deref(), why);
+        }
     }
 
     #[test]

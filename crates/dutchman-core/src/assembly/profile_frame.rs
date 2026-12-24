@@ -245,7 +245,7 @@ fn square(a: Vector, b: Vector) -> bool {
 }
 
 /// Whether a revolve turns by a full circle from its sketch.
-pub(super) fn turns_fully(operation: &Value, design: &Design) -> bool {
+fn turns_fully(operation: &Value, design: &Design) -> bool {
     let end = operation.pointer("/span/end");
     let amount = end
         .filter(|end| end.get("kind").and_then(Value::as_str) == Some("amount"))
@@ -287,7 +287,7 @@ pub(super) fn turned(direction: Vector, by: &Placement3x4) -> Vector {
 }
 
 /// Every sketch curve a region names.
-fn named(value: &Value, out: &mut BTreeSet<String>) {
+pub(super) fn named(value: &Value, out: &mut BTreeSet<String>) {
     match value {
         Value::Object(fields) => {
             out.extend(
