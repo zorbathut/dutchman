@@ -6,8 +6,11 @@
 //! differently from the part, the plane moves as the sketches and planes the part takes over do.
 //!
 //! Which coordinates a step's plane is in is not assumed: it moves only while it is the plane its
-//! component states. A plane that is already where the movement takes that one stays. So does one
-//! the faces of the step's result show in place, as the components can have moved since.
+//! component states. A plane that is already where the movement takes that one stays.
+//!
+//! The components can have moved since, and one can be placed more than once. Then the faces of
+//! the step's result can show where the plane was. When they don't, the plane stays as stated and
+//! the report says that its place isn't certain: nothing shows that it is wrong.
 //!
 //! A sketch or a construction plane made from another component's plane states its own place, in
 //! its own component's coordinates, and has nothing to move.
@@ -17,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use cadmpeg_ir::document::{Design, Topology};
 use serde_json::{json, Value};
 
-use super::poses::close;
+use super::foreign::Places;
 use super::primitive_frame::{cross, dot, field, length, minus, parallel, unit, vector, Vector};
 use super::profile_frame::{moved, turned};
 use crate::placement::{Placement3x4, IDENTITY};
@@ -32,9 +35,13 @@ const MAX_FACES: usize = 20_000;
 /// angle between their normals.
 const NEAR: f64 = 1e-6;
 
-/// Why a step stops whose plane is neither where its component states it nor in the part.
+/// Why it isn't certain in whose coordinates a plane is.
 pub(super) const ELSEWHERE: &str =
     "the step states it at another place than the component it belongs to does";
+pub(super) const UNREAD: &str = "the design doesn't state where the component it belongs to has it";
+
+/// Why a step stops whose plane no placement of the components puts where the step states it.
+pub(super) const REPEATED: &str = "one of the components is placed more than once, and nothing shows which of its places the step was made at";
 
 /// A plane, or the direction square to it when a step takes no more of it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -51,6 +58,13 @@ impl Plane {
         })
     }
 
+    /// The plane of the design's `sketch`, moved by `by`.
+    pub fn of_sketch(sketch: &Value, by: &Placement3x4) -> Option<Self> {
+        let frame = sketch.pointer("/plane/resolved")?;
+        let normal = cross(field(frame, "x_axis")?, field(frame, "y_axis")?);
+        Self::new(field(frame, "origin")?, normal)?.by(by)
+    }
+
     fn by(&self, by: &Placement3x4) -> Option<Self> {
         Some(Self {
             origin: self.origin.map(|origin| moved(origin, by)),
@@ -60,11 +74,15 @@ impl Plane {
 
     /// Whether both lie at one place, whichever way they face.
     fn on(&self, other: &Self) -> bool {
-        length(cross(self.normal, other.normal)) <= NEAR
+        self.along(other)
             && self
                 .origin
                 .zip(other.origin)
                 .is_none_or(|(a, b)| dot(minus(a, b), self.normal).abs() <= NEAR)
+    }
+
+    fn along(&self, other: &Self) -> bool {
+        length(cross(self.normal, other.normal)) <= NEAR
     }
 
     fn same(&self, other: &Self) -> bool {
@@ -75,11 +93,23 @@ impl Plane {
 /// What a step does with a plane, as far as the faces of its result can show it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Role {
-    /// It starts or ends there, and can leave a face on it.
-    Limit,
+    /// It starts or ends there, and can leave a cap on it. An end is told from a start cap by the
+    /// sketch's plane when the step starts on its sketch (`from_sketch`). An extrude's side faces
+    /// are square to the sketch (`straight`).
+    Limit {
+        from_sketch: bool,
+        straight: bool,
+    },
     /// It mirrors across it.
     Mirror,
     Other,
+}
+
+/// How far from the picked plane a step's plane lies, along the plane's normal.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Offset {
+    By(f64),
+    Unread,
 }
 
 /// One solved plane of a step that picks one construction plane.
@@ -90,25 +120,104 @@ pub(super) struct Use {
     /// The construction plane.
     pub datum: String,
     plane: Plane,
+    offset: Offset,
     role: Role,
 }
 
-/// The planes of other features that the step `definition` states solved. A sketch and a datum
-/// have none: what they state is their own place.
-pub(super) fn uses(definition: &Value) -> Vec<Use> {
-    let mut found = Vec::new();
+impl Use {
+    /// Whether the step's plane is what it takes from `base`, the picked plane at some place.
+    fn takes(&self, base: &Plane) -> bool {
+        let Some((at, from)) = self.plane.origin.zip(base.origin) else {
+            // A direction can be stated turned round.
+            return self.plane.along(base);
+        };
+        let apart = minus(at, from);
+        self.plane.along(base)
+            && dot(self.plane.normal, base.normal) > 0.0
+            && match self.offset {
+                Offset::By(distance) => (dot(apart, base.normal) - distance).abs() <= NEAR,
+                // The step keeps the plane's origin and moves it along the normal.
+                Offset::Unread => length(cross(apart, base.normal)) <= NEAR,
+            }
+    }
+}
+
+/// The planes of other features that the step `definition` of `design` states solved. A sketch and
+/// a datum have none: what they state is their own place.
+pub(super) fn uses(definition: &Value, design: &Design) -> Vec<Use> {
     let kind = definition
         .pointer("/operation/kind")
         .and_then(Value::as_str);
-    if !matches!(kind, None | Some("sketch" | "spatial_sketch" | "datum")) {
-        if let Some(operation) = definition.pointer("/operation/value") {
-            walk(operation, "/operation/value".to_owned(), 0, &mut found);
-        }
-    }
+    let Some(operation) = definition
+        .pointer("/operation/value")
+        .filter(|_| !matches!(kind, None | Some("sketch" | "spatial_sketch" | "datum")))
+    else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    walk(operation, "/operation/value".to_owned(), 0, &mut found);
+    let text = |path: &str| operation.pointer(path).and_then(Value::as_str);
+    let on_sketch = matches!(text("/origin/kind"), None | Some("profile_plane"))
+        && text("/span/start/kind") == Some("at_origin");
+    let straight = kind == Some("extrude");
     found
+        .into_iter()
+        .map(|(at, solved)| {
+            let role = if at.contains("/span/") {
+                Role::Limit {
+                    from_sketch: on_sketch,
+                    straight,
+                }
+            } else if at.ends_with("/origin/value") {
+                Role::Limit {
+                    from_sketch: false,
+                    straight,
+                }
+            } else if at.ends_with("/layout/value/plane") {
+                Role::Mirror
+            } else {
+                Role::Other
+            };
+            let offset = solved.offset.map_or(Offset::By(0.0), |value| {
+                measure(value, design).map_or(Offset::Unread, Offset::By)
+            });
+            Use {
+                at,
+                datum: solved.datum,
+                plane: solved.plane,
+                offset,
+                role,
+            }
+        })
+        .collect()
 }
 
-fn walk(value: &Value, at: String, depth: usize, found: &mut Vec<Use>) {
+/// The number a length states, as itself or by a parameter.
+fn measure(value: &Value, design: &Design) -> Option<f64> {
+    let stated = value.pointer("/value/value")?;
+    match value.pointer("/value/kind")?.as_str()? {
+        "literal" => stated.as_f64(),
+        "parameter" => {
+            let id = stated.as_str()?;
+            let row = design.parameters.iter().find(|row| row.id.as_str() == id)?;
+            serde_json::to_value(&row.value)
+                .ok()?
+                .get("value")?
+                .as_f64()
+        }
+        _ => None,
+    }
+}
+
+/// A construction that lies on one construction plane and states its own.
+struct Solved<'a> {
+    datum: String,
+    plane: Plane,
+    /// The stated distance between them, when there is one.
+    offset: Option<&'a Value>,
+}
+
+fn walk<'a>(value: &'a Value, at: String, depth: usize, found: &mut Vec<(String, Solved<'a>)>) {
     if depth > MAX_DEPTH {
         return;
     }
@@ -119,20 +228,8 @@ fn walk(value: &Value, at: String, depth: usize, found: &mut Vec<Use>) {
             }
         }
         Value::Object(fields) => {
-            if let Some((datum, plane)) = solved(value) {
-                let role = if at.contains("/span/") || at.ends_with("/origin/value") {
-                    Role::Limit
-                } else if at.ends_with("/layout/value/plane") {
-                    Role::Mirror
-                } else {
-                    Role::Other
-                };
-                found.push(Use {
-                    at,
-                    datum,
-                    plane,
-                    role,
-                });
+            if let Some(solved) = solved(value) {
+                found.push((at, solved));
                 return;
             }
             for (key, value) in fields {
@@ -154,9 +251,7 @@ fn walk(value: &Value, at: String, depth: usize, found: &mut Vec<Use>) {
     }
 }
 
-/// The construction plane and the solved plane of a construction that lies on the one and states
-/// the other.
-fn solved(construction: &Value) -> Option<(String, Plane)> {
+fn solved(construction: &Value) -> Option<Solved<'_>> {
     let [input] = construction.get("inputs")?.as_array()?.as_slice() else {
         return None;
     };
@@ -172,12 +267,13 @@ fn solved(construction: &Value) -> Option<(String, Plane)> {
         return None;
     }
     let datum = target.pointer("/value/feature")?.as_str()?.to_owned();
+    let relation = input.pointer("/role/relation/kind").and_then(Value::as_str);
     let resolved = construction.get("resolved")?;
     let plane = if let Some(normal) = field(resolved, "normal") {
         Plane::new(field(resolved, "origin")?, normal)?
     } else {
         // The direction square to a plane, such as the pull of a draft.
-        if input.pointer("/role/relation/kind")?.as_str()? != "perpendicular" {
+        if relation != Some("perpendicular") {
             return None;
         }
         Plane {
@@ -185,40 +281,101 @@ fn solved(construction: &Value) -> Option<(String, Plane)> {
             normal: unit(vector(resolved)?)?,
         }
     };
-    Some((datum, plane))
+    let offset = (relation == Some("offset")).then(|| input.get("value").unwrap_or(&Value::Null));
+    Some(Solved {
+        datum,
+        plane,
+        offset,
+    })
 }
 
-/// The movement of the plane `used`, which its component `stated`, by where the components are
-/// (`by`). `None` where it stays as it is, or why the step has to stop. `faces` are those of the
-/// step's result, when stored.
+/// What becomes of a step's plane.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Verdict {
+    /// It is right as it is.
+    Stays,
+    Moves(Placement3x4),
+    /// It stays, but its place isn't certain, and why.
+    Unsure(String),
+    /// Something shows that it isn't right as it is, and nothing where it belongs.
+    Stops(String),
+}
+
+/// What becomes of the plane `used`, which its component `stated`, by the ways the two components
+/// lie to each other. `drawn` is the plane of the sketch the step takes its profile from, in the
+/// part, and `faces` are those of the step's result, when stored.
 pub(super) fn place(
     used: &Use,
     stated: Option<Plane>,
-    by: Result<Placement3x4, String>,
+    places: &Places,
+    drawn: Option<Plane>,
     faces: Option<&Faces>,
-) -> Result<Option<Placement3x4>, String> {
-    let shown = |plane: &Plane| faces.is_some_and(|faces| faces.show(used.role, plane));
-    let by = match by {
-        Ok(by) if close(&by, &IDENTITY) => return Ok(None),
-        Ok(by) => by,
-        Err(_) if shown(&used.plane) => return Ok(None),
-        Err(why) => return Err(why),
-    };
-    let there = used.plane.by(&by).ok_or("its normal has no length")?;
-    if there.same(&used.plane) {
-        return Ok(None);
+) -> Verdict {
+    let shown =
+        |plane: &Plane| faces.is_some_and(|faces| faces.show(used.role, plane, drawn.as_ref()));
+    // Where each way takes the plane, each place once. A way that takes it onto itself is one of
+    // them.
+    let mut ways: Vec<(Placement3x4, Plane)> = Vec::new();
+    for by in &places.now {
+        if let Some(there) = used.plane.by(by) {
+            if !ways.iter().any(|(_, held)| held.same(&there)) {
+                ways.push((*by, there));
+            }
+        }
     }
-    if shown(&used.plane) && !shown(&there) {
-        return Ok(None);
+    let here = |plane: &Plane| plane.same(&used.plane);
+    if places.settled && !ways.is_empty() && ways.iter().all(|(_, plane)| here(plane)) {
+        return Verdict::Stays;
     }
-    let stated = stated.ok_or(ELSEWHERE)?;
-    if used.plane.on(&stated) {
-        return Ok(Some(by));
+    let from_component = stated.is_some_and(|stated| used.takes(&stated));
+    if !from_component {
+        let already = |by: &Placement3x4| {
+            stated.is_some_and(|stated| stated.by(by).is_some_and(|at| used.takes(&at)))
+        };
+        if places.now.iter().any(already) || shown(&used.plane) {
+            return Verdict::Stays;
+        }
+        return Verdict::Unsure(if stated.is_some() { ELSEWHERE } else { UNREAD }.to_owned());
     }
-    if stated.by(&by).is_some_and(|at| used.plane.on(&at)) {
-        return Ok(None);
+    let mut there = ways
+        .iter()
+        .filter(|(_, plane)| !here(plane) && shown(plane));
+    let (first, second) = (there.next(), there.next());
+    if shown(&used.plane) && first.is_none() {
+        return Verdict::Stays;
     }
-    Err(ELSEWHERE.to_owned())
+    match (ways.as_slice(), first, second) {
+        ([(by, _)], _, _) if places.settled => return Verdict::Moves(*by),
+        (_, Some((by, _)), None) if !shown(&used.plane) => return Verdict::Moves(*by),
+        _ => {}
+    }
+    if places.settled && !ways.iter().any(|(_, plane)| here(plane)) {
+        return Verdict::Stops(REPEATED.to_owned());
+    }
+    Verdict::Unsure(places.why.clone().unwrap_or_else(|| REPEATED.to_owned()))
+}
+
+/// [`place`] for the planes of one step. A direction goes with the plane of the same construction
+/// plane that the step states beside it: turned round, it doesn't show by itself whether it has
+/// been moved already.
+pub(super) fn place_all(
+    uses: Vec<Use>,
+    mut place: impl FnMut(&Use) -> Option<Verdict>,
+) -> Vec<(Use, Verdict)> {
+    let (planes, directions): (Vec<Use>, Vec<Use>) = uses
+        .into_iter()
+        .partition(|used| used.plane.origin.is_some());
+    let mut found: Vec<(Use, Verdict)> = Vec::new();
+    for used in planes.into_iter().chain(directions) {
+        let beside = found
+            .iter()
+            .find(|(held, _)| used.plane.origin.is_none() && held.datum == used.datum)
+            .map(|(_, verdict)| verdict.clone());
+        if let Some(verdict) = beside.or_else(|| place(&used)) {
+            found.push((used, verdict));
+        }
+    }
+    found
 }
 
 /// Moves the planes of the steps in `design` by `moves`, each step's planes with their movement.
@@ -280,7 +437,8 @@ enum Face {
 pub(super) struct Faces {
     /// Those the step made.
     made: Vec<Face>,
-    all: Vec<Face>,
+    /// Those that were there before.
+    old: Vec<Face>,
 }
 
 impl Faces {
@@ -321,13 +479,13 @@ impl Faces {
             .collect();
         let mut faces = Self {
             made: Vec::new(),
-            all: Vec::new(),
+            old: Vec::new(),
         };
         for face in &records.faces {
             if !shells.contains(face.shell.as_str()) {
                 continue;
             }
-            if faces.all.len() >= MAX_FACES {
+            if faces.made.len().saturating_add(faces.old.len()) >= MAX_FACES {
                 return None;
             }
             let Some(read) = surfaces
@@ -336,28 +494,58 @@ impl Faces {
             else {
                 continue;
             };
-            faces.all.push(read);
-            if !before.contains(face.id.as_str()) {
+            if before.contains(face.id.as_str()) {
+                faces.old.push(read);
+            } else {
                 faces.made.push(read);
             }
         }
         (!faces.made.is_empty()).then_some(faces)
     }
 
-    fn show(&self, role: Role, plane: &Plane) -> bool {
+    /// Whether the step did what its `role` says at `plane`. `drawn` is the plane of its sketch.
+    fn show(&self, role: Role, plane: &Plane, drawn: Option<&Plane>) -> bool {
         match (role, plane.origin) {
-            (Role::Limit, _) => self
-                .made
-                .iter()
-                .any(|face| matches!(face, Face::Plane(face) if face.on(plane))),
+            (
+                Role::Limit {
+                    from_sketch,
+                    straight,
+                },
+                Some(_),
+            ) => {
+                let Some(drawn) = drawn else {
+                    return false;
+                };
+                // Such a plane can hold a side face.
+                if straight && dot(plane.normal, drawn.normal).abs() <= NEAR {
+                    return false;
+                }
+                let mut caps: Vec<&Plane> = Vec::new();
+                for face in &self.made {
+                    if let Face::Plane(face) = face {
+                        if face.along(plane) && !caps.iter().any(|cap| cap.on(face)) {
+                            caps.push(face);
+                        }
+                    }
+                }
+                // One cap alone can be the other end of the step.
+                let told = if from_sketch {
+                    !plane.on(drawn)
+                } else {
+                    caps.len() > 1
+                };
+                told && caps.iter().any(|cap| cap.on(plane))
+            }
             (Role::Mirror, Some(origin)) => {
-                // A face square to the plane is its own mirror image, wherever the plane is.
+                // A face square to the plane is its own mirror image, wherever the plane is. The
+                // image of any other has to be one that was there before: what the step made can
+                // be symmetric in itself.
                 let mut apart = false;
                 self.made.iter().all(|face| {
                     let image = mirrored(face, origin, plane.normal);
                     let own = alike(face, &image);
                     apart |= !own;
-                    own || self.all.iter().any(|other| alike(other, &image))
+                    own || self.old.iter().any(|other| alike(other, &image))
                 }) && apart
             }
             _ => false,
@@ -475,9 +663,42 @@ mod tests {
     }
 
     fn sole(definition: &Value) -> Use {
-        let mut found = uses(definition);
+        let mut found = uses(definition, &Design::default());
         assert_eq!(found.len(), 1);
         found.remove(0)
+    }
+
+    fn extrude() -> Value {
+        json!({"operation": {"kind": "extrude", "value": {"origin": {"kind": "profile_plane"},
+            "span": {"kind": "between", "start": {"kind": "at_origin"},
+                "end": {"kind": "to_plane", "value": on_plane()}}}}})
+    }
+
+    fn unsure(now: &[Placement3x4]) -> Places {
+        Places {
+            now: now.to_vec(),
+            settled: false,
+            why: Some("unsure".to_owned()),
+        }
+    }
+
+    fn repeated(now: &[Placement3x4]) -> Places {
+        Places {
+            settled: true,
+            ..unsure(now)
+        }
+    }
+
+    /// Faces square to x at these places, with one square to z that the step made.
+    fn faces(made: &[f64], old: &[f64]) -> Faces {
+        let read =
+            |rows: &[f64]| -> Vec<Face> { rows.iter().map(|x| Face::Plane(at(*x))).collect() };
+        let mut made = read(made);
+        made.push(Face::Plane(Plane::new([0.0; 3], [0.0, 0.0, 1.0]).unwrap()));
+        Faces {
+            made,
+            old: read(old),
+        }
     }
 
     #[test]
@@ -486,17 +707,21 @@ mod tests {
         let mut pull = on_plane();
         pull["inputs"][0]["role"]["relation"]["kind"] = json!("perpendicular");
         pull["resolved"] = xyz([-1.0, 0.0, 0.0]);
+        let limits = |from_sketch, straight| Role::Limit {
+            from_sketch,
+            straight,
+        };
         for (kind, value, roles) in [
             (
                 "extrude",
                 json!({"origin": {"kind": "plane", "value": on_plane()},
                     "span": {"kind": "between", "start": limit, "end": limit}}),
-                vec![Role::Limit; 3],
+                vec![limits(false, true); 3],
             ),
             (
                 "revolve",
-                json!({"span": {"end": limit}}),
-                vec![Role::Limit],
+                json!({"span": {"start": {"kind": "at_origin"}, "end": limit}}),
+                vec![limits(true, false)],
             ),
             (
                 "draft",
@@ -507,94 +732,212 @@ mod tests {
             ("datum", json!({"element": {"value": on_plane()}}), vec![]),
             ("sketch", json!("own"), vec![]),
         ] {
-            let found = uses(&json!({"operation": {"kind": kind, "value": value}}));
+            let definition = json!({"operation": {"kind": kind, "value": value}});
+            let found = uses(&definition, &Design::default());
             let found: Vec<Role> = found.iter().map(|used| used.role).collect();
             assert_eq!(found, roles, "{kind}");
         }
         assert_eq!(sole(&mirror()).role, Role::Mirror);
+        assert_eq!(sole(&extrude()).role, limits(true, true));
         // Without a solved plane the step reads the construction plane itself.
         let mut open = mirror();
         open["operation"]["value"]["layout"]["value"]["plane"]
             .as_object_mut()
             .unwrap()
             .remove("resolved");
-        assert!(uses(&open).is_empty());
+        assert!(uses(&open, &Design::default()).is_empty());
     }
 
+    /// Half a turn about z through x = 5, which takes the plane x = 5 to itself, turned round.
+    const HALF: Placement3x4 = [
+        [-1.0, 0.0, 0.0, 10.0],
+        [0.0, -1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+    ];
+
     #[test]
-    fn a_mirror_plane_moves_once_from_its_component_into_the_part() {
+    fn a_plane_moves_once_from_its_component_into_the_part() {
         for (by, origin, normal) in [
             (SHIFTED, [35.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
             (TURNED, [8.0, 5.0, 0.0], [0.0, 1.0, 0.0]),
+            (HALF, [5.0, 0.0, 0.0], [-1.0, 0.0, 0.0]),
         ] {
             let mut definition = mirror();
             let used = sole(&definition);
-            let found = place(&used, Some(at(5.0)), Ok(by), None);
-            assert_eq!(found, Ok(Some(by)));
+            let places = Places::sure(by);
+            let found = place(&used, Some(at(5.0)), &places, None, None);
+            assert_eq!(found, Verdict::Moves(by));
             carry(&mut definition, &used, &by).unwrap();
             let plane = &definition["operation"]["value"]["layout"]["value"]["plane"]["resolved"];
             assert_eq!(field(plane, "origin"), Some(origin));
             assert_eq!(field(plane, "normal"), Some(normal));
             // Stated in the part already, it does not move again.
             let used = sole(&definition);
-            assert_eq!(place(&used, Some(at(5.0)), Ok(by), None), Ok(None));
+            let again = place(&used, Some(at(5.0)), &places, None, None);
+            assert_eq!(again, Verdict::Stays);
         }
     }
 
     #[test]
-    fn a_plane_without_a_certain_place_stops_the_step() {
-        let used = sole(&mirror());
-        for stated in [None, Some(at(7.0))] {
-            assert_eq!(
-                place(&used, stated, Ok(SHIFTED), None),
-                Err(ELSEWHERE.to_owned())
-            );
-            assert_eq!(place(&used, stated, Ok(IDENTITY), None), Ok(None));
+    fn a_pull_goes_with_the_neutral_plane_beside_it() {
+        // The pull runs against the plane's normal.
+        let mut pull = on_plane();
+        pull["inputs"][0]["role"]["relation"]["kind"] = json!("perpendicular");
+        pull["resolved"] = xyz([-1.0, 0.0, 0.0]);
+        let places = Places::sure(HALF);
+        let mut draft = json!({"operation": {"kind": "draft", "value":
+            {"pull": pull, "neutral": on_plane()}}});
+        for expected in [Verdict::Moves(HALF), Verdict::Stays] {
+            let found = place_all(uses(&draft, &Design::default()), |used| {
+                Some(place(used, Some(at(5.0)), &places, None, None))
+            });
+            assert_eq!(found.len(), 2);
+            for (used, verdict) in &found {
+                assert_eq!(*verdict, expected, "{}", used.at);
+                if let Verdict::Moves(by) = verdict {
+                    carry(&mut draft, used, by).unwrap();
+                }
+            }
+            let pull = &draft["operation"]["value"]["pull"]["resolved"];
+            assert_eq!(vector(pull), Some([1.0, 0.0, 0.0]));
         }
-        let moved = || Err("the components can have moved".to_owned());
-        assert_eq!(place(&used, Some(at(5.0)), moved(), None), moved());
+    }
+
+    #[test]
+    fn an_offset_from_the_plane_moves_with_it() {
+        for (value, offset) in [
+            (json!({"kind": "literal", "value": 2.0}), Offset::By(2.0)),
+            (
+                json!({"kind": "parameter", "value": "lost"}),
+                Offset::Unread,
+            ),
+        ] {
+            let mut definition = extrude();
+            let end = &mut definition["operation"]["value"]["span"]["end"]["value"];
+            end["inputs"][0]["role"]["relation"]["kind"] = json!("offset");
+            end["inputs"][0]["value"] = json!({"kind": "length", "value": value});
+            end["resolved"]["origin"]["x"] = json!(7.0);
+            let used = sole(&definition);
+            assert_eq!(used.offset, offset);
+            let places = Places::sure(TURNED);
+            let found = place(&used, Some(at(5.0)), &places, None, None);
+            assert_eq!(found, Verdict::Moves(TURNED));
+            carry(&mut definition, &used, &TURNED).unwrap();
+            let used = sole(&definition);
+            let again = place(&used, Some(at(5.0)), &places, None, None);
+            assert_eq!(again, Verdict::Stays);
+        }
+    }
+
+    #[test]
+    fn a_plane_without_a_certain_place_stays_and_is_named() {
+        let used = sole(&mirror());
+        let stays = |stated, places: &Places| place(&used, stated, places, None, None);
+        let sure = Places::sure(SHIFTED);
+        assert_eq!(stays(None, &sure), Verdict::Unsure(UNREAD.to_owned()));
+        assert_eq!(
+            stays(Some(at(7.0)), &sure),
+            Verdict::Unsure(ELSEWHERE.to_owned())
+        );
+        // The components can have moved since, though they are at one place now.
+        for now in [&[][..], &[IDENTITY], &[SHIFTED]] {
+            assert_eq!(
+                stays(Some(at(5.0)), &unsure(now)),
+                Verdict::Unsure("unsure".to_owned())
+            );
+        }
         // Moved along itself, the plane stays the same one.
         let mut along = IDENTITY;
         along[1][3] = 12.0;
-        assert_eq!(place(&used, Some(at(5.0)), Ok(along), None), Ok(None));
+        for by in [IDENTITY, along] {
+            assert_eq!(stays(Some(at(5.0)), &Places::sure(by)), Verdict::Stays);
+        }
     }
 
     #[test]
-    fn a_plane_the_result_shows_in_place_stays() {
-        let faces = |made: &[f64], old: &[f64]| {
-            let read =
-                |rows: &[f64]| -> Vec<Face> { rows.iter().map(|x| Face::Plane(at(*x))).collect() };
-            let mut made = read(made);
-            made.push(Face::Plane(Plane::new([0.0; 3], [0.0, 0.0, 1.0]).unwrap()));
-            let all = made.iter().copied().chain(read(old)).collect();
-            Faces { made, all }
-        };
-        let unknown = || Err("unknown".to_owned());
-        // A boss from 0 to 2, mirrored across x = 5 to 8 to 10.
-        let mirrored = faces(&[8.0, 10.0], &[0.0, 2.0]);
+    fn a_repeated_part_stops_only_when_no_place_has_the_plane_as_stated() {
         let used = sole(&mirror());
-        for by in [Ok(SHIFTED), unknown()] {
-            assert_eq!(place(&used, Some(at(5.0)), by, Some(&mirrored)), Ok(None));
-        }
-        // Mirrored across the moved plane instead, and one that shows no mirror image.
+        let placed = |now: &[Placement3x4], faces: Option<&Faces>| {
+            place(&used, Some(at(5.0)), &repeated(now), None, faces)
+        };
+        assert_eq!(
+            placed(&[IDENTITY, SHIFTED], None),
+            Verdict::Unsure("unsure".to_owned())
+        );
+        assert_eq!(
+            placed(&[TURNED, SHIFTED], None),
+            Verdict::Stops(REPEATED.to_owned())
+        );
+        // Every place has it at the same spot.
+        let mut along = SHIFTED;
+        along[1][3] = 12.0;
+        assert_eq!(placed(&[SHIFTED, along], None), Verdict::Moves(SHIFTED));
         let away = faces(&[68.0, 70.0], &[0.0, 2.0]);
         assert_eq!(
-            place(&used, Some(at(5.0)), Ok(SHIFTED), Some(&away)),
-            Ok(Some(SHIFTED))
+            placed(&[IDENTITY, SHIFTED], Some(&away)),
+            Verdict::Moves(SHIFTED)
+        );
+    }
+
+    #[test]
+    fn a_mirror_is_shown_by_the_faces_that_were_there_before() {
+        let used = sole(&mirror());
+        let placed =
+            |places: &Places, faces: &Faces| place(&used, Some(at(5.0)), places, None, Some(faces));
+        // A boss from 0 to 2, mirrored across x = 5 to 8 to 10.
+        let mirrored = faces(&[8.0, 10.0], &[0.0, 2.0]);
+        for places in [Places::sure(SHIFTED), unsure(&[SHIFTED]), unsure(&[])] {
+            assert_eq!(placed(&places, &mirrored), Verdict::Stays);
+        }
+        // Mirrored across the moved plane instead.
+        let away = faces(&[68.0, 70.0], &[0.0, 2.0]);
+        for places in [Places::sure(SHIFTED), unsure(&[SHIFTED])] {
+            assert_eq!(placed(&places, &away), Verdict::Moves(SHIFTED));
+        }
+        // A copy that is symmetric about the stated plane shows nothing by itself.
+        let symmetric = faces(&[4.0, 6.0], &[64.0, 66.0]);
+        assert_eq!(
+            placed(&Places::sure(SHIFTED), &symmetric),
+            Verdict::Moves(SHIFTED)
         );
         let nothing = faces(&[], &[0.0, 2.0]);
-        assert!(place(&used, Some(at(5.0)), unknown(), Some(&nothing)).is_err());
-
-        let ends = json!({"operation": {"kind": "extrude", "value": {"span": {
-            "end": {"kind": "to_plane", "value": on_plane()}}}}});
-        let used = sole(&ends);
-        let ended = faces(&[5.0], &[]);
         assert_eq!(
-            place(&used, Some(at(5.0)), unknown(), Some(&ended)),
-            Ok(None)
+            placed(&unsure(&[SHIFTED]), &nothing),
+            Verdict::Unsure("unsure".to_owned())
         );
+    }
+
+    #[test]
+    fn an_end_is_shown_by_a_cap_that_is_not_the_start() {
+        let end = sole(&extrude());
+        let mut from_plane = extrude();
+        from_plane["operation"]["value"]["origin"] = json!({"kind": "plane", "value": on_plane()});
+        from_plane["operation"]["value"]["span"]["end"] = json!({"kind": "through_all"});
+        let start = sole(&from_plane);
+        let sure = Places::sure(SHIFTED);
+        let moves = Verdict::Moves(SHIFTED);
+        for (used, drawn, made, expected) in [
+            (&end, Some(at(0.0)), &[0.0, 5.0][..], Verdict::Stays),
+            (&end, Some(at(0.0)), &[0.0, 35.0], moves.clone()),
+            // The sketch lies on the stated plane, so that cap is the start.
+            (&end, Some(at(5.0)), &[5.0], moves.clone()),
+            (&end, None, &[0.0, 5.0], moves.clone()),
+            // One cap can be either end of a step that starts away from its sketch.
+            (&start, Some(at(0.0)), &[5.0], moves.clone()),
+            (&start, Some(at(0.0)), &[5.0, 9.0], Verdict::Stays),
+        ] {
+            let result = faces(made, &[]);
+            let found = place(used, Some(at(5.0)), &sure, drawn, Some(&result));
+            assert_eq!(found, expected, "{made:?} {drawn:?}");
+        }
+        // The plane is square to the sketch, so a side face can lie on it.
+        let upright = Plane::new([0.0; 3], [0.0, 1.0, 0.0]);
+        let sides = faces(&[0.0, 5.0], &[]);
+        let found = place(&end, Some(at(5.0)), &sure, upright, Some(&sides));
+        assert_eq!(found, moves);
         // A face that was there before says nothing about where the step ends.
-        let before = faces(&[35.0], &[5.0]);
-        assert!(place(&used, Some(at(5.0)), unknown(), Some(&before)).is_err());
+        let before = faces(&[], &[5.0]);
+        let found = place(&end, Some(at(5.0)), &sure, Some(at(0.0)), Some(&before));
+        assert_eq!(found, moves);
     }
 }

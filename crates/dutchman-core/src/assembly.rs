@@ -1712,6 +1712,14 @@ fn local_components_in_document(
             note,
         );
     }
+    for note in slices.unsure.lock().map(|n| n.clone()).unwrap_or_default() {
+        report.push_coded(
+            Severity::Degraded,
+            "components",
+            "history/foreign-plane-unsure",
+            note,
+        );
+    }
     // A design's root component is held by what holds the design: the document, or the
     // occurrence that inserts it. cadmpeg names its occurrence `root-…`. A Fusion component
     // grounded to the one it is in is held there too.
@@ -5865,9 +5873,11 @@ fn slice(
                 }
             }
         }
-        // How the datum of another component moves into the part for `step`. `None` for one of the
-        // part's own, and for one without a stated owner: there is nothing to move it from.
-        let datum_movement = |datum: &str, step: &str| -> Option<Result<Placement3x4, String>> {
+        // Where the datum of another component is for `step`: how it is known to move into the
+        // part, or the two components to compare, each with its place. `None` for one of the part's
+        // own, and for one without a stated owner: there is nothing to move it from.
+        type Side = (Option<String>, Option<Placement3x4>);
+        let sides = |datum: &str, step: &str| -> Option<Result<Placement3x4, [Side; 2]>> {
             let value = rows.get(datum)?.row;
             if owned(value) {
                 return None;
@@ -5893,14 +5903,15 @@ fn slice(
                     Some(within) => (Some(within), Some(IDENTITY)),
                     None => (here, there.and_then(world)),
                 };
-                lookup.movement(
-                    &histories,
-                    occurrences,
-                    (step, datum),
-                    (here_id, to),
-                    (there, from),
-                )
+                Err([(here_id.map(str::to_owned), to), (Some(owner), from)])
             })
+        };
+        let shown_name = |step: &str| {
+            stated
+                .get(step)
+                .and_then(|feature| feature.name.as_deref())
+                .unwrap_or("a step")
+                .to_owned()
         };
         // The planes, axes and points of other components, moved the same way. Nothing of how
         // they were made comes along.
@@ -5908,8 +5919,35 @@ fn slice(
             let Some((id, _)) = rows.get_key_value(datum.as_str()) else {
                 continue;
             };
-            let Some(by) = datum_movement(datum, step) else {
-                continue;
+            let by = match sides(datum, step) {
+                None => continue,
+                Some(Ok(by)) => Ok(by),
+                Some(Err([to, from])) => {
+                    let by = lookup.movement(
+                        &histories,
+                        occurrences,
+                        (step, datum),
+                        (to.0.as_deref(), to.1),
+                        (from.0.as_deref(), from.1),
+                    );
+                    // They are at one place now, and nothing states that they were then.
+                    if by == Ok(IDENTITY)
+                        && lookup.met_since(
+                            &histories,
+                            occurrences,
+                            (step, datum),
+                            [to.0.as_deref(), from.0.as_deref()],
+                        )
+                    {
+                        if let Ok(mut unsure) = slices.unsure.lock() {
+                            unsure.insert(format!(
+                                "{name}: {} uses a plane, axis, or point of another component at the place it has now; a later step can have moved the components, so check where the step is",
+                                shown_name(step)
+                            ));
+                        }
+                    }
+                    by
+                }
             };
             // One already here, at the same place, is right as it is.
             if keep.contains_key(id.as_str()) && by == Ok(IDENTITY) {
@@ -5939,36 +5977,132 @@ fn slice(
         }
         // The planes of other components that a step states solved, so that it doesn't need the
         // plane itself.
-        for id in keep.keys() {
-            let Some(feature) = stated.get(id).filter(|_| {
-                rows.get(*id)
-                    .is_some_and(|entry| owned(entry.row) || adopted(entry.row))
-            }) else {
+        // Steps of other components that change only this part are looked at too: they can join it
+        // later.
+        let steps: BTreeSet<&str> = keep
+            .keys()
+            .copied()
+            .filter(|id| {
+                rows.get(*id).is_some_and(|entry| {
+                    entry.arena == "features" && (owned(entry.row) || adopted(entry.row))
+                })
+            })
+            .chain(
+                state_index
+                    .into_iter()
+                    .flat_map(|index| &index.feature_bodies)
+                    .filter(|(_, changed)| {
+                        !changed.is_empty()
+                            && changed.iter().all(|body| bodies.contains(&body.as_str()))
+                    })
+                    .map(|(id, _)| id.as_str()),
+            )
+            .collect();
+        for id in steps {
+            let Some(feature) = stated.get(id) else {
                 continue;
             };
             let definition =
                 serde_json::to_value(&feature.definition).map_err(|err| err.to_string())?;
-            for used in solved_plane::uses(&definition) {
-                let Some(by) = datum_movement(&used.datum, id) else {
-                    continue;
+            let uses = solved_plane::uses(&definition, &model.ir.design);
+            if uses.is_empty() {
+                continue;
+            }
+            let needs = lookup.needs(&model.ir, feature)?;
+            // Where the part holds a sketch the step uses, by the component that builds it.
+            let held = |sketch: &str| -> Option<(BTreeSet<Option<String>>, Placement3x4)> {
+                if taken.left_out.contains_key(sketch) {
+                    return None;
+                }
+                let builders = binders.get(sketch)?;
+                let owners = builders
+                    .iter()
+                    .filter_map(|id| rows.get(*id))
+                    .map(|entry| feature_owner(entry.row))
+                    .collect();
+                let by = carried.get(sketch).copied().or_else(|| {
+                    builders
+                        .iter()
+                        .any(|id| keep.contains_key(id))
+                        .then_some(IDENTITY)
+                })?;
+                Some((owners, by))
+            };
+            // The plane its profile is drawn on, in the part, when it is one sketch.
+            let drawn = definition
+                .pointer("/operation/value/profile/picks/value")
+                .and_then(Value::as_array)
+                .and_then(|picks| {
+                    let mut named = BTreeSet::new();
+                    for pick in picks {
+                        let value = pick.pointer("/target/value")?;
+                        named.insert(value.get("sketch").unwrap_or(value).as_str()?);
+                    }
+                    let sketch = named.pop_first().filter(|_| named.is_empty())?;
+                    let (_, by) = held(sketch)?;
+                    let row = model
+                        .ir
+                        .design
+                        .sketches
+                        .iter()
+                        .find(|row| row.id.as_str() == sketch)?;
+                    solved_plane::Plane::of_sketch(&serde_json::to_value(row).ok()?, &by)
+                });
+            let faces = state_index.and_then(|index| index.faces.get(id));
+            let found = solved_plane::place_all(uses, |used| {
+                let places = match sides(&used.datum, id)? {
+                    Ok(by) => foreign::Places::sure(by),
+                    Err([to, from]) => {
+                        // A sketch of the same component that the step uses says where the part
+                        // takes that component to be.
+                        let along = needs.sketches.iter().find_map(|sketch| {
+                            let (owners, by) = held(sketch)?;
+                            (owners.len() == 1 && owners.contains(&from.0)).then_some(by)
+                        });
+                        along.map_or_else(
+                            || {
+                                lookup.places(
+                                    &histories,
+                                    occurrences,
+                                    (id, &used.datum),
+                                    (to.0.as_deref(), to.1),
+                                    (from.0.as_deref(), from.1),
+                                )
+                            },
+                            foreign::Places::sure,
+                        )
+                    }
                 };
                 let plane = stated
                     .get(used.datum.as_str())
                     .and_then(|datum| serde_json::to_value(datum).ok())
                     .and_then(|datum| crate::design_history::datum::plane_of(&datum))
                     .and_then(|(origin, normal)| solved_plane::Plane::new(origin, normal));
-                let faces = state_index.and_then(|index| index.faces.get(*id));
-                match solved_plane::place(&used, plane, by, faces) {
-                    Ok(None) => {}
-                    Ok(Some(by)) => taken
+                Some(solved_plane::place(used, plane, &places, drawn, faces))
+            });
+            for (used, verdict) in found {
+                match verdict {
+                    solved_plane::Verdict::Stays => {}
+                    solved_plane::Verdict::Moves(by) => taken
                         .planes
-                        .entry((*id).to_owned())
+                        .entry(id.to_owned())
                         .or_default()
                         .push((used, by)),
-                    Err(why) => {
+                    solved_plane::Verdict::Unsure(why) => {
+                        if !keep.contains_key(id) {
+                            continue;
+                        }
+                        if let Ok(mut unsure) = slices.unsure.lock() {
+                            unsure.insert(format!(
+                                "{name}: {} uses a plane of another component where the step states it, which isn't certain to be its place in this part: {why}; check where the step is",
+                                shown_name(id)
+                            ));
+                        }
+                    }
+                    solved_plane::Verdict::Stops(why) => {
                         taken.unplaced.insert(
-                            (*id).to_owned(),
-                            format!("it uses a plane of another component, whose place in this part isn't certain: {why}"),
+                            id.to_owned(),
+                            format!("it uses a plane of another component, whose place in this part isn't known: {why}"),
                         );
                     }
                 }
@@ -6264,8 +6398,8 @@ fn typed_part(
     // The design records of the rows kept: every other record of the design stays with the
     // design it came from, rather than being copied into each of its components.
     ir.design = crate::ir_retain::design(&source.design, &kept);
-    history_slice::refuse(&mut ir.design, refused)?;
     solved_plane::settle(&mut ir.design, &taken.planes)?;
+    history_slice::refuse(&mut ir.design, refused)?;
     history_slice::refuse(&mut ir.design, &taken.unplaced)?;
     for feature in &mut ir.design.features {
         if let Some(row) = taken.datums.get(feature.id.as_str()) {
@@ -9141,6 +9275,24 @@ mod tests {
     /// Block stands at the origin, Layout at `there`. With `later`, Block's history captures a
     /// position after the step.
     fn up_to_a_plane(own: bool, there: &Value, later: bool, on_face: bool) -> (Model, Value) {
+        at_a_plane(own, there, later, on_face, |limit| {
+            crate::design_history::tests::extrude(
+                1,
+                Some(json!({"kind": "between", "start": {"kind": "at_origin"},
+                    "end": {"kind": "to_plane", "value": limit}})),
+                crate::design_history::tests::new_body(),
+            )
+        })
+    }
+
+    /// [`up_to_a_plane`] with the step `operation` makes of the solved plane.
+    fn at_a_plane(
+        own: bool,
+        there: &Value,
+        later: bool,
+        on_face: bool,
+        operation: impl FnOnce(Value) -> Value,
+    ) -> (Model, Value) {
         use crate::design_history::tests as design;
         let plane = |origin: Value, normal: Value, x_axis: Value| json!({"origin": origin, "normal": normal, "x_axis": x_axis});
         let axis = design::xyz;
@@ -9175,15 +9327,19 @@ mod tests {
             "reference": {"kind": "picks", "value": {"at": {"kind": "input"},
                 "picks": {"kind": "named", "value": [{"target":
                     {"kind": "datum", "value": {"feature": design::feature_id(2)}}}]}}}}]);
-        let span = json!({"kind": "between", "start": {"kind": "at_origin"},
-            "end": {"kind": "to_plane", "value": limit}});
+        // The sketch is square to x, 3 mm before the cube.
+        let mut sketch = design::square_sketch(1, 1);
+        for (key, value) in [
+            ("origin", [-3.0, 0.0, 0.0]),
+            ("x_axis", [0.0, 1.0, 0.0]),
+            ("y_axis", [0.0, 0.0, 1.0]),
+            ("z_axis", [1.0, 0.0, 0.0]),
+        ] {
+            sketch.0["plane"]["resolved"][key] = axis(value);
+        }
         let mut features = vec![
             design::datum(2, "Plane", "plane", design::construction(resolved.clone())),
-            design::feature(
-                1,
-                "Block",
-                design::extrude(1, Some(span), design::new_body()),
-            ),
+            design::feature(1, "Block", operation(limit)),
         ];
         if later {
             features.push(design::feature(
@@ -9200,7 +9356,7 @@ mod tests {
         ));
         let others: &[u32] = if own { &[4] } else { &[2, 4] };
         let model = component_histories(
-            design::two_scopes(features, vec![design::square_sketch(1, 1)], others),
+            design::two_scopes(features, vec![sketch], others),
             "layout",
             false,
             0,
@@ -9231,8 +9387,17 @@ mod tests {
         let (wire, _) = block_of(model);
         let step = row_of(&wire["design"]["features"], &design::feature_id(1)).unwrap();
         let operation = &step["definition"]["operation"];
-        if operation["kind"] == "extrude" {
-            return Ok(operation["value"]["span"]["end"]["value"]["resolved"].clone());
+        for at in [
+            "/value/span/end/value",
+            "/value/origin/value",
+            "/value/layout/value/plane",
+        ] {
+            if let Some(plane) = operation
+                .pointer(at)
+                .and_then(|limit| limit.get("resolved"))
+            {
+                return Ok(plane.clone());
+            }
         }
         Err(
             operation["value"]["source_settings"]["dutchman:validation_reason"]["value"]["value"]
@@ -9274,21 +9439,97 @@ mod tests {
         assert_eq!(limit_of(&model), Ok(resolved));
     }
 
+    /// Whether the conversion of `model` says that the place of a plane isn't certain.
+    fn unsure_of_a_plane(model: &Model) -> bool {
+        let (_, report) = block_of(model);
+        let mut losses = report.losses().iter();
+        losses.any(|loss| loss.code.as_deref() == Some("history/foreign-plane-unsure"))
+    }
+
     #[test]
-    fn a_solved_plane_stays_where_the_result_shows_it_and_stops_without_a_place() {
+    fn a_start_plane_and_a_mirror_plane_of_another_component_move_into_the_part() {
+        use crate::design_history::tests as design;
+        let start = |plane: Value| {
+            let mut extrude = design::extrude(1, Some(design::blind(2.0)), design::new_body());
+            extrude["value"]["origin"] = json!({"kind": "plane", "value": plane});
+            extrude
+        };
+        let mirror = |plane: Value| {
+            json!({"kind": "pattern", "value": {
+                "seeds": {"kind": "features", "features": {"at": {"kind": "input"},
+                    "picks": {"kind": "named", "value": [
+                        {"target": {"kind": "feature", "value": design::feature_id(4)}}]}}},
+                "layout": {"kind": "mirror", "value": {"plane": plane}},
+                "instances": {"kind": "implicit", "value": []},
+                "native_options": {}, "source_settings": {}}})
+        };
         let there = json!(TURNED);
-        let (model, _) = up_to_a_plane(false, &there, true, false);
-        let why = limit_of(&model).unwrap_err();
-        assert!(why.contains("can have moved after this step"), "{why}");
-        // The step left a face on the plane and none on the moved one, so the plane was there when
+        for (model, resolved) in [
+            at_a_plane(false, &there, false, false, start),
+            at_a_plane(false, &there, false, false, mirror),
+        ] {
+            let plane = limit_of(&model).unwrap();
+            assert_ne!(plane, resolved);
+            assert!(near_mm(&plane["origin"]["x"], 8.0), "{plane}");
+            assert!(near_mm(&plane["origin"]["y"], 5.0), "{plane}");
+            assert!(near_mm(&plane["normal"]["y"], 1.0), "{plane}");
+        }
+    }
+
+    #[test]
+    fn a_solved_plane_whose_place_is_not_certain_stays_and_is_named() {
+        // A position captured after the step can have moved the components, wherever they are now.
+        for (there, later, unsure) in [
+            (json!(TURNED), true, true),
+            (json!(IDENTITY), true, true),
+            (json!(IDENTITY), false, false),
+        ] {
+            let (model, resolved) = up_to_a_plane(false, &there, later, false);
+            assert_eq!(limit_of(&model), Ok(resolved), "{there} {later}");
+            assert_eq!(unsure_of_a_plane(&model), unsure, "{there} {later}");
+        }
+        // The step left a cap on the plane and none on the moved one, so the plane was there when
         // the step was made.
         let mut there = IDENTITY;
         there[0][3] = 30.0;
-        let there = json!(there);
         for later in [false, true] {
-            let (model, resolved) = up_to_a_plane(false, &there, later, true);
+            let (model, resolved) = up_to_a_plane(false, &json!(there), later, true);
             assert_eq!(limit_of(&model), Ok(resolved), "{later}");
+            assert!(!unsure_of_a_plane(&model), "{later}");
         }
+    }
+
+    #[test]
+    fn a_repeated_part_keeps_a_plane_that_one_of_its_places_has_as_stated() {
+        let repeated = |there: &Value| {
+            let (model, resolved) = up_to_a_plane(false, there, false, false);
+            let mut wire = crate::ir_wire::to_value(&model.ir).unwrap();
+            let rows = wire["model"]["occurrences"].as_array_mut().unwrap();
+            let mut second = rows
+                .iter()
+                .find(|row| row["id"] == "f3d:model:occurrence#0")
+                .unwrap()
+                .clone();
+            second["id"] = json!("f3d:model:occurrence#8");
+            second["transform"][0][3] = json!(70.0);
+            rows.push(second);
+            for definition in wire["model"]["product_definitions"].as_array_mut().unwrap() {
+                if let Some(children) = definition["occurrences"].as_array_mut() {
+                    if children.contains(&json!("f3d:model:occurrence#0")) {
+                        children.push(json!("f3d:model:occurrence#8"));
+                    }
+                }
+            }
+            let ir = crate::ir_wire::from_str(&wire.to_string()).unwrap().into();
+            (Model { ir, ..model }, resolved)
+        };
+        let (model, resolved) = repeated(&json!(IDENTITY));
+        assert_eq!(limit_of(&model), Ok(resolved));
+        assert!(unsure_of_a_plane(&model));
+        // Neither place of the part puts the plane where the step states it.
+        let (model, _) = repeated(&json!(TURNED));
+        let why = limit_of(&model).unwrap_err();
+        assert!(why.contains(solved_plane::REPEATED), "{why}");
     }
 
     #[test]

@@ -633,7 +633,7 @@ impl Index {
                 continue;
             };
             let away = serde_json::to_value(&feature.definition).is_ok_and(|definition| {
-                super::solved_plane::uses(&definition)
+                super::solved_plane::uses(&definition, &ir.design)
                     .iter()
                     .any(|used| holders.get(used.datum.as_str()) != holders.get(id))
             });

@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
-use super::{sketch_instance, slicing, solved_plane, stored_states, strings};
+use super::{sketch_instance, slicing, stored_states, strings};
 use super::{HistoryOwner, NOT_GEOMETRY};
 use crate::design_history::ScopeHistory;
 use crate::placement::{compose, inverse, Placement3x4, IDENTITY};
@@ -299,26 +299,6 @@ fn add<'s>(
         .any(|feature| !keep.contains_key(*feature) && !builders_of_used.contains(*feature))
     {
         return Ok(Err("it reads another step that is not in this part"));
-    }
-    // A solved plane is in the coordinates of its own component.
-    for used in solved_plane::uses(&design) {
-        let owner = slices
-            .rows
-            .get(&used.datum)
-            .and_then(|entry| (part.feature_owner)(entry.row));
-        let there = owner
-            .as_deref()
-            .map_or(Some(IDENTITY), |owner| (part.world)(owner));
-        let in_place = owner.as_deref() == Some(part.frame)
-            || part
-                .here
-                .zip(there)
-                .is_some_and(|(here, there)| super::poses::close(&here, &there));
-        if !in_place {
-            return Ok(Err(
-                "it uses a plane of a component that sits differently from the part or has no one place",
-            ));
-        }
     }
     // What the step and its sketches hold.
     keep.insert(id.as_str(), ());
