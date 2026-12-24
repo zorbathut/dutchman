@@ -1212,6 +1212,25 @@ impl<'a> StateIndex<'a> {
         )
     }
 
+    /// Those of the faces `among` that the model holds right before `feature`, or `None` when no
+    /// stored state says. A model has many more faces than the body of one step.
+    pub fn faces_kept(&self, feature: &str, among: &BTreeSet<&str>) -> Option<BTreeSet<String>> {
+        let place = self.outputs.places.get(feature)?;
+        let Some(position) = self.input_position(place)? else {
+            return Some(BTreeSet::new());
+        };
+        let state = self.resolve(self.evaluations.at(place.scope, &position)?)?;
+        let faces = &state.state.records().faces;
+        Some(
+            faces
+                .iter()
+                .map(|face| face.id.as_str())
+                .filter(|id| among.contains(id))
+                .map(str::to_owned)
+                .collect(),
+        )
+    }
+
     /// Where the state right before the step at `place` stands: `Some(None)` when the model holds
     /// nothing there, and `None` when no stored state says.
     fn input_position(&self, place: &Place<'_>) -> Option<Option<Position>> {

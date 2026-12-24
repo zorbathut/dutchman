@@ -363,15 +363,23 @@ impl Lookup {
                 .members
                 .iter()
                 .skip_while(|id| *id != step)
-                .any(|id| self.can_move(id, chain))
+                .any(|id| self.moves_in(history, id, chain))
         });
         let other = histories
             .iter()
             .filter(|history| own.is_none_or(|own| own.definition != history.definition))
             .find(|history| holds(history, datum));
         after
-            || other
-                .is_some_and(|history| history.members.iter().any(|id| self.can_move(id, chain)))
+            || other.is_some_and(|history| {
+                let mut members = history.members.iter();
+                members.any(|id| self.moves_in(history, id, chain))
+            })
+    }
+
+    /// [`Self::can_move`] for a step of `history`. The positions the design has now are those
+    /// before the steps it is rolled back by.
+    fn moves_in(&self, history: &ScopeHistory, id: &str, chain: &BTreeSet<&str>) -> bool {
+        !history.rolled_back.contains(id) && self.can_move(id, chain)
     }
 
     /// How a datum of the component `there` moves into the coordinates of `here`, for `step`.
@@ -432,14 +440,17 @@ impl Lookup {
         let elsewhere = histories.iter().any(|other| {
             other.definition != history.definition
                 && other.members.iter().any(|id| id == datum)
-                && other.members.iter().any(|id| self.can_move(id, &chain))
+                && other
+                    .members
+                    .iter()
+                    .any(|id| self.moves_in(other, id, &chain))
         });
         let reaches = |ids: &mut dyn Iterator<Item = &String>| {
             for id in ids {
                 if shown.contains(id.as_str()) {
                     return true;
                 }
-                if self.can_move(id, &chain) {
+                if self.moves_in(history, id, &chain) {
                     return false;
                 }
             }
@@ -506,6 +517,9 @@ pub(super) const UNMOVED: &str =
 /// Why a sketch isn't certain that the part holds where another step used it.
 pub(super) const KEPT: &str =
     "another step shows the sketch there, and the components moved between the two steps";
+/// Why a sketch isn't certain that some faces of the stored result fit, but not all it needs.
+pub(super) const FITTED: &str =
+    "the stored result of the step fits it, but doesn't rule out another place";
 /// Why a sketch isn't certain that the step's own result shows at another place.
 pub(super) const OTHERWISE: &str = "the stored result of the step shows another place";
 const OWNER: &str = "the component it belongs to";

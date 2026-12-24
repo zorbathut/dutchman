@@ -78,6 +78,28 @@ fn frame(operation: &Value) -> Option<Frame> {
     })
 }
 
+/// The faces of `body`.
+pub(super) fn face_ids<'a>(body: &str, records: &'a Topology) -> BTreeSet<&'a str> {
+    let regions: BTreeSet<&str> = records
+        .regions
+        .iter()
+        .filter(|region| region.body.as_str() == body)
+        .map(|region| region.id.as_str())
+        .collect();
+    let shells: BTreeSet<&str> = records
+        .shells
+        .iter()
+        .filter(|shell| regions.contains(shell.region.as_str()))
+        .map(|shell| shell.id.as_str())
+        .collect();
+    records
+        .faces
+        .iter()
+        .filter(|face| shells.contains(face.shell.as_str()))
+        .map(|face| face.id.as_str())
+        .collect()
+}
+
 /// The solved surface of each face of `body`, as `(kind, value)`. `None` when the body is placed
 /// away from its own records, has more than `most` faces, or has a face without one.
 pub(super) fn surfaces(

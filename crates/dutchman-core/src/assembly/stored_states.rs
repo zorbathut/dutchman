@@ -23,6 +23,9 @@ use super::strings;
 use crate::design_history::states::Doubts;
 use crate::ir_retain;
 
+/// The most faces and corners kept for all the steps that share a sketch of another component.
+const MAX_SHARED: usize = 500_000;
+
 /// The records of a whole document by the bodies they belong to, in every state that holds them.
 /// Built once and shared by all component slices.
 pub(super) struct Index {
@@ -699,6 +702,11 @@ impl Index {
         let mut evidence = BTreeMap::new();
         // The steps whose evidence only says where the sketch of another component lay.
         let mut sharing = BTreeSet::new();
+        let mut weight = 0_usize;
+        // Nobody asks where a sketch was in a design whose components never move.
+        let moves = features
+            .iter()
+            .any(|feature| super::foreign::moves_components(&feature.definition));
         for feature in features {
             let id = feature.id.as_str();
             if !matches!(
@@ -750,8 +758,9 @@ impl Index {
                 continue;
             };
             // Bodies the reader only assumed around the step don't show which faces it made.
-            let before = if (shared || !at_home) && !stored.rests_on_assumed(id) {
-                stored.faces_before(id)
+            let before = if (shared || moves) && !stored.rests_on_assumed(id) {
+                let among = super::primitive_frame::face_ids(body.id.as_str(), records);
+                stored.faces_kept(id, &among)
             } else {
                 None
             };
@@ -763,20 +772,18 @@ impl Index {
                 before.as_ref(),
             ) {
                 if at_home {
+                    // Without its faces, a step has no certain place, and the report names it.
+                    weight = weight.saturating_add(found.weight());
+                    if weight > MAX_SHARED {
+                        continue;
+                    }
                     sharing.insert(id.to_owned());
                 }
                 evidence.insert(id.to_owned(), found);
             }
         }
         // A sketch only stays unmoved when a step shows it. Without one, the faces that the steps
-        // sharing it hold only say whether it was already where it is now, which nobody asks of a
-        // design whose components never move.
-        let moves = !sharing.is_empty()
-            && ir
-                .design
-                .features
-                .iter()
-                .any(|feature| super::foreign::moves_components(&feature.definition));
+        // sharing it hold only say whether it was already where it is now.
         let unmoved: BTreeSet<String> = evidence
             .values()
             .filter(|found| found.unmoved)

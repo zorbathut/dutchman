@@ -290,17 +290,28 @@ fn add<'s>(
         let now = movement;
         // The faces of the step can show that a component moved after it was made. A plane or
         // direction the step states was placed by the current positions, so its sketch stays with
-        // it, and a sketch the part holds already has its place.
-        let stays = !keep.contains_key(sketch.as_str())
-            && !has_coordinates(&design)
-            && !super::poses::close(&now, &IDENTITY)
-            && evidence.is_some_and(|found| found.drawn(&now) == profile_frame::Drawn::Unmoved);
-        let movement = if stays { IDENTITY } else { now };
+        // it. A sketch the part holds already has its place, and the step may show the same one.
+        let held = keep
+            .contains_key(sketch.as_str())
+            .then(|| carried.get(sketch.as_str()).copied().unwrap_or(IDENTITY));
+        let places: Vec<Placement3x4> = [IDENTITY, now].into_iter().chain(held).collect();
+        let shown = evidence.and_then(|found| found.shown(&places));
+        let movement = match held {
+            Some(held) if shown.is_some_and(|at| super::poses::close(&at, &held)) => held,
+            None if !has_coordinates(&design)
+                && !super::poses::close(&now, &IDENTITY)
+                && evidence
+                    .is_some_and(|found| found.drawn(&now) == profile_frame::Drawn::Unmoved) =>
+            {
+                IDENTITY
+            }
+            _ => now,
+        };
         if elsewhere && doubt.is_none() {
             let builder = part.sketch_builders.get(sketch.as_str()).copied();
             let step = (id.as_str(), builder.unwrap_or(sketch.as_str()));
             let components = [Some(part.frame), sketch_owner.as_deref()];
-            doubt = match evidence.and_then(|found| found.shown(&[IDENTITY, now])) {
+            doubt = match shown {
                 Some(at) if super::poses::close(&at, &movement) => None,
                 Some(_) => Some(foreign::OTHERWISE),
                 None => part

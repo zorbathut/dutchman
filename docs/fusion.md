@@ -848,20 +848,32 @@ component that only a motion link moves gets no note. When the position isn't ce
   component is placed more than once, see
   [the rules for each component's history](#components).
 
+A part can also hold a sketch of the design's root at the sketch's own coordinates. When the part
+isn't at the root's origin, the report names the steps that use it, unless the stored result shows
+that the sketch was there.
+
 A component can also have been moved after an extrude or revolve took its profile from another
 component's sketch. When the stored result shows that the sketch lay at its own coordinates in
 the part, and not where the components' current positions put it, the sketch stays there. The
-result shows this by side faces that the step made along the profile and a face on the sketch's
-plane (for a revolve, by a cylinder and flat faces about its axis). When the side faces also fit
-the current positions, as after a move straight along the sketch's normal, or when nothing fits
-or no result is stored, the current positions count.
+result shows this when a face lies on the sketch's plane and the step made a side face along every
+line, circle, and arc of the profile and a face where it ends (for a revolve, a face about the
+axis for every line, and for a part turn its first and last face). Faces that were there before
+don't count, nor do pieces of them. A profile with another kind of curve, a side that merges with
+an older face, or an extrude that doesn't state how far it goes shows nothing. When the side faces
+also fit the current positions, as after a move straight along the sketch's normal, or when
+nothing fits or no result is stored, the current positions count.
 
 The first step of the part that uses the sketch decides for all of them. A later step that shows
 nothing follows it, and one that shows the sketch at the current positions overrules it. An
-extrude that starts away from its sketch's plane or goes to both sides of it shows nothing. A step
-that shows nothing is named in the report when a joint or captured position can have moved the
-components between it and every step that does show the sketch. Only the profiles of extrudes and revolves are checked this way. Planes, axes, and points are not: they
+extrude that starts away from its sketch's plane or goes to both sides of it shows nothing. Only
+the profiles of extrudes and revolves are checked this way. Planes, axes, and points are not: they
 follow the components' positions.
+
+A result shows where the profile lay, not always how its component was turned: a circle, a
+rectangle, or a whole turn looks the same after some turns. So it counts for the step's own
+profile. For the step's planes and other sketches, and for other steps, it counts only when the
+profile has no such symmetry and no joint or captured position can have moved the components
+between the steps. Otherwise the report names those steps.
 
 ## Sketch text
 
