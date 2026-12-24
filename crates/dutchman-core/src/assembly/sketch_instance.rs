@@ -245,7 +245,7 @@ fn points<'a>(
 }
 
 /// Follow the stored occurrence path, including a root occurrence when one is present.
-pub(super) fn world<'a>(occurrences: &'a [Value], mut row: &'a Value) -> Option<Placement3x4> {
+fn world<'a>(occurrences: &'a [Value], mut row: &'a Value) -> Option<Placement3x4> {
     let mut world = transform(row).ok()?;
     for _ in 0..MAX_DEPTH {
         let Some(parent) = row.pointer("/parent/occurrence").and_then(Value::as_str) else {

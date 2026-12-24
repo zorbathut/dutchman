@@ -40,6 +40,8 @@ pub(super) const ELSEWHERE: &str =
     "the step states it at another place than the component it belongs to does";
 pub(super) const UNREAD: &str = "the design doesn't state where the component it belongs to has it";
 
+pub(super) const OFFSET: &str = "the distance the step keeps from it was not read";
+
 /// Why a step stops whose plane no placement of the components puts where the step states it.
 pub(super) const REPEATED: &str = "one of the components is placed more than once, and nothing shows which of its places the step was made at";
 
@@ -295,6 +297,9 @@ pub(super) enum Verdict {
     /// It is right as it is.
     Stays,
     Moves(Placement3x4),
+    /// It moves with a sketch of its component that the step uses too, though that place isn't
+    /// certain, and why.
+    Follows(Placement3x4, String),
     /// It stays, but its place isn't certain, and why.
     Unsure(String),
     /// Something shows that it isn't right as it is, and nothing where it belongs.
@@ -337,12 +342,22 @@ pub(super) fn place(
         }
         return Verdict::Unsure(if stated.is_some() { ELSEWHERE } else { UNREAD }.to_owned());
     }
+    // An offset that wasn't read can also be the way the plane has been moved already.
+    let moved_already = used.offset == Offset::Unread
+        && places
+            .now
+            .iter()
+            .filter_map(|by| stated?.by(by))
+            .any(|at| used.takes(&at));
     let mut there = ways
         .iter()
         .filter(|(_, plane)| !here(plane) && shown(plane));
     let (first, second) = (there.next(), there.next());
     if shown(&used.plane) && first.is_none() {
         return Verdict::Stays;
+    }
+    if moved_already {
+        return Verdict::Unsure(OFFSET.to_owned());
     }
     match (ways.as_slice(), first, second) {
         ([(by, _)], _, _) if places.settled => return Verdict::Moves(*by),
@@ -352,7 +367,11 @@ pub(super) fn place(
     if places.settled && !ways.iter().any(|(_, plane)| here(plane)) {
         return Verdict::Stops(REPEATED.to_owned());
     }
-    Verdict::Unsure(places.why.clone().unwrap_or_else(|| REPEATED.to_owned()))
+    let why = places.why.clone().unwrap_or_else(|| REPEATED.to_owned());
+    match ways.as_slice() {
+        [(by, plane)] if places.follows && !here(plane) => Verdict::Follows(*by, why),
+        _ => Verdict::Unsure(why),
+    }
 }
 
 /// [`place`] for the planes of one step. A direction goes with the plane of the same construction
@@ -523,7 +542,12 @@ impl Faces {
                 let mut caps: Vec<&Plane> = Vec::new();
                 for face in &self.made {
                     if let Face::Plane(face) = face {
-                        if face.along(plane) && !caps.iter().any(|cap| cap.on(face)) {
+                        // A cut can split an old face and give a piece a new identity.
+                        let left = self
+                            .old
+                            .iter()
+                            .any(|old| matches!(old, Face::Plane(old) if old.on(face)));
+                        if !left && face.along(plane) && !caps.iter().any(|cap| cap.on(face)) {
                             caps.push(face);
                         }
                     }
@@ -679,6 +703,7 @@ mod tests {
             now: now.to_vec(),
             settled: false,
             why: Some("unsure".to_owned()),
+            follows: false,
         }
     }
 
@@ -830,6 +855,34 @@ mod tests {
     }
 
     #[test]
+    fn an_unread_offset_along_the_movement_is_not_certain() {
+        let mut definition = extrude();
+        let end = &mut definition["operation"]["value"]["span"]["end"]["value"];
+        end["inputs"][0]["role"]["relation"]["kind"] = json!("offset");
+        end["resolved"]["origin"]["x"] = json!(37.0);
+        let used = sole(&definition);
+        assert_eq!(used.offset, Offset::Unread);
+        // Either 32 mm from the plane at 5, or 2 mm from it where the movement takes it.
+        assert_eq!(
+            place(&used, Some(at(5.0)), &Places::sure(SHIFTED), None, None),
+            Verdict::Unsure(OFFSET.to_owned())
+        );
+    }
+
+    #[test]
+    fn a_plane_goes_with_a_sketch_of_its_component() {
+        let used = sole(&mirror());
+        let placed = |by, moved| {
+            let places = Places::with_sketch(by, moved);
+            place(&used, Some(at(5.0)), &places, None, None)
+        };
+        assert_eq!(placed(SHIFTED, false), Verdict::Moves(SHIFTED));
+        assert_eq!(placed(IDENTITY, false), Verdict::Stays);
+        assert!(matches!(placed(SHIFTED, true), Verdict::Follows(by, _) if by == SHIFTED));
+        assert!(matches!(placed(IDENTITY, true), Verdict::Unsure(_)));
+    }
+
+    #[test]
     fn a_plane_without_a_certain_place_stays_and_is_named() {
         let used = sole(&mirror());
         let stays = |stated, places: &Places| place(&used, stated, places, None, None);
@@ -935,9 +988,12 @@ mod tests {
         let sides = faces(&[0.0, 5.0], &[]);
         let found = place(&end, Some(at(5.0)), &sure, upright, Some(&sides));
         assert_eq!(found, moves);
-        // A face that was there before says nothing about where the step ends.
-        let before = faces(&[], &[5.0]);
-        let found = place(&end, Some(at(5.0)), &sure, Some(at(0.0)), Some(&before));
-        assert_eq!(found, moves);
+        // A face that was there before says nothing about where the step ends, nor does a piece
+        // of it.
+        for made in [&[][..], &[5.0]] {
+            let before = faces(made, &[5.0]);
+            let found = place(&end, Some(at(5.0)), &sure, Some(at(0.0)), Some(&before));
+            assert_eq!(found, moves);
+        }
     }
 }

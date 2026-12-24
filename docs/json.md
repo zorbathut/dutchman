@@ -367,7 +367,8 @@ over from another component with fixed curves, because the sketch's dimensions d
 geometry of that component.
 `history/foreign-plane-unsure` (Degraded, subject `components`) names a part and a step that uses a
 plane, axis, or point of another component where the step states it or where the components are
-now, and says why that isn't certain to be its place. The step is converted.
+now, and says why that isn't certain to be its place. The step doesn't stop for this, but it can
+for another reason: a revolve that ends at a plane isn't supported yet.
 `design-history/text-left-out` (Degraded, subject the sketch's name) says a sketch was converted
 without the letters of one of its texts, and names what the source doesn't state. Its other curves
 are kept, and a step that takes those letters is not converted.
