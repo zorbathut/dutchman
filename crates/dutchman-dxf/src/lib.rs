@@ -573,6 +573,7 @@ mod tests {
                         text: "Synthetic box".into(),
                         position: FiniteVector::new([5.0, 5.0]).unwrap(),
                         height: PositiveLength::new(3.5),
+                        field: None,
                     }],
                 }),
                 ..Template::default()
