@@ -183,6 +183,60 @@ fn limits_keep_their_signed_literal_values() {
         json!({"kind":"range","minimum":-0.5,"maximum":1.25})
     );
 }
+/// The design counts limits from where the frames coincide, and both writers from the angle
+/// offset, which they put into a frame.
+#[test]
+fn limits_of_a_turn_are_counted_from_the_angle_offset() {
+    for (motion, angle, [min, max], counted) in [
+        ("revolute", -0.25, [-1.25, 0.25], [-1.0, 0.5]),
+        ("revolute", 0.25, [-0.25, 1.25], [-0.5, 1.0]),
+        ("cylindrical", 0.25, [-0.25, 1.25], [-0.5, 1.0]),
+    ] {
+        for sense in ["aligned", "opposed"] {
+            let mut value = joint(json!({"kind":motion,"value":{"axis":"z"}}));
+            value["alignment"] = json!({"kind":sense});
+            value["kind"]["value"]["offset"] = json!({"angle":{"kind":"literal","value":angle}});
+            value["kind"]["value"]["limits"] = json!([{"kind":"rotation","axis":"z","limits":{
+                "min":{"kind":"literal","value":min},"max":{"kind":"literal","value":max}}}]);
+            let wire = document(vec![feature("f", value)]);
+            let exported = read_for_export(&ReadView::from_test_document(wire.clone()), "assembly");
+            let mut rows = vec![exported.rows[0].clone()];
+            if motion == "revolute" {
+                rows.push(read_document(wire).rows[0].clone());
+            }
+            for row in rows {
+                let kind = &row["operands"]["value"]["kind"];
+                assert_eq!(kind["angle"], angle);
+                assert_eq!(
+                    kind["angular_limits"]["minimum"], counted[0],
+                    "{motion} {sense}"
+                );
+                assert_eq!(
+                    kind["angular_limits"]["maximum"], counted[1],
+                    "{motion} {sense}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_slide_keeps_its_limits_from_where_the_frames_coincide() {
+    let mut value = joint(json!({"kind":"cylindrical","value":{"axis":"z"}}));
+    value["kind"]["value"]["offset"] = json!({"z":{"kind":"literal","value":-5.0},
+        "angle":{"kind":"literal","value":0.25}});
+    value["kind"]["value"]["limits"] = json!([{"kind":"translation","axis":"z","limits":{
+        "min":{"kind":"literal","value":-20.0},"max":{"kind":"literal","value":0.0}}}]);
+    let view = ReadView::from_test_document(document(vec![feature("f", value)]));
+    let result = read_for_export(&view, "assembly");
+    let kind = &result.rows[0]["operands"]["value"]["kind"];
+    assert_eq!(kind["distance"], -5.0);
+    assert_eq!(
+        kind["linear_limits"],
+        json!({"minimum":-20.0,"maximum":0.0})
+    );
+}
+
 #[test]
 fn missing_design_does_not_claim_that_no_joints_existed() {
     let result = read_document(json!({"model":{"assembly_joints":[{"id":"old"}]}}));

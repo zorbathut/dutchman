@@ -864,8 +864,11 @@ fn project(
             return Err("joint limits are not supported yet".to_owned());
         }
         let bounds = field(limit, "limits")?;
-        let minimum = bounds.get("min").map(literal).transpose()?;
-        let maximum = bounds.get("max").map(literal).transpose()?;
+        // The design counts a turn from where the frames coincide. The angle offset becomes
+        // part of a frame here, so the joint turns from that offset.
+        let turned = |bound: &Value| literal(bound).map(|bound| bound - angle);
+        let minimum = bounds.get("min").map(turned).transpose()?;
+        let maximum = bounds.get("max").map(turned).transpose()?;
         if minimum.zip(maximum).is_some_and(|(min, max)| min > max) {
             return Err("joint limits are reversed".to_owned());
         }
@@ -1142,7 +1145,17 @@ fn export_joint(
                 let resting = limit.get("rest").is_some();
                 rest |= resting;
                 match limit.get("limits") {
-                    Some(range) => bounds.push((key, range)),
+                    // The design counts a turn from where the frames coincide. The angle offset
+                    // becomes part of a frame here, so the joint turns from that offset.
+                    Some(range) => bounds.push((
+                        key,
+                        range,
+                        if key == "angular_limits" {
+                            optional_number(offset, "angle")?
+                        } else {
+                            0.0
+                        },
+                    )),
                     // Only a rest position: the joint moves freely.
                     None if resting => {}
                     None => return Err("joint limits is not stated".into()),
@@ -1159,6 +1172,7 @@ fn export_joint(
                         "angular_limits"
                     },
                     range,
+                    0.0,
                 ));
             }
         }
@@ -1220,11 +1234,11 @@ fn export_joint(
             );
         }
     }
-    for (key, range) in bounds {
+    for (key, range, from) in bounds {
         let mut out = json!({});
         for (design, legacy) in [("min", "minimum"), ("max", "maximum")] {
             if let Some(number) = range.get(design) {
-                *slot(&mut out, legacy)? = json!(literal(number)?);
+                *slot(&mut out, legacy)? = json!(literal(number)? - from);
             }
         }
         *slot(&mut legacy, key)? = out;

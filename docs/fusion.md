@@ -1223,9 +1223,9 @@ transform, and each component as a product definition.
   states no frame sense, the joint takes the sense its offset is stated for: the one its placed
   parts show, or `aligned` where cadmpeg assumed it (its loss `assembly.joint-offset-assumed`).
   Without an offset or angle it stays `opposed`. Where the joint or a placement can't be read for this,
-  the joint is left out with a note. A revolute's limits are kept as Fusion stores them and count
-  from where the offset puts the joint. Whether Fusion counts them the same way for `aligned`
-  frames is not confirmed yet. With no offsets, opposed frames meet face to face: the same
+  the joint is left out with a note. cadmpeg counts a revolute's limits from where
+  the two frames coincide, in the sense of the offset's angle `a`; SolidCraft and FreeCAD count them from where the
+  offset puts the joint, so Dutchman takes `a` off both. With no offsets, opposed frames meet face to face: the same
   origin and opposite z axes; aligned frames meet with their axes pointing the same way. Fusion can store a joined
   part where it was before its joints were solved, so Dutchman places joined parts where their
   joints put them: from the design's own root, each joint places the part at its other end; a

@@ -4105,7 +4105,7 @@ fn joint(
                 },
             };
             // The source's angle aligns the frames by turning B's frame about z. The limits
-            // count from there, as the ones Fusion stores do for opposed frames.
+            // count from there: reading the joint took the angle off them.
             // Further motion is measured from the placements once the parts are placed.
             (
                 Motion::Revolute { angle: 0.0, limits },
