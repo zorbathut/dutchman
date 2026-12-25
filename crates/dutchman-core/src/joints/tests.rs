@@ -427,6 +427,10 @@ fn an_offset_without_a_stated_sense_brings_the_sense_it_is_stated_for() {
             fields.insert("alignment".to_owned(), json!({"kind":alignment}));
         }
         value["kind"]["value"]["offset"] = json!({"x":{"kind":"literal","value":x}});
+        if kind == "revolute" {
+            value["kind"]["value"]["limits"] = json!([{"kind":"rotation","axis":"z","limits":{
+                "min":{"kind":"literal","value":-1.5},"max":{"kind":"literal","value":0.0}}}]);
+        }
         let mut wire = document(vec![feature("f", value)]);
         wire["model"]["occurrences"] =
             json!([{"id":ids[0],"transform":IDENTITY},{"id":ids[1],"transform":second}]);
@@ -452,7 +456,11 @@ fn an_offset_without_a_stated_sense_brings_the_sense_it_is_stated_for() {
         row("rigid", Some("opposed"), 5.0, &json!(IDENTITY))["frame_sense"],
         "opposed"
     );
-    // Without an offset the default stays: the frames meet face to face.
+    // The limits of a joint without an offset are stated for a sense too.
+    for (second, sense) in [(&over, "opposed"), (&json!(IDENTITY), "aligned")] {
+        assert_eq!(row("revolute", None, 0.0, second)["frame_sense"], sense);
+    }
+    // Without either the default stays: the frames meet face to face.
     assert_eq!(
         row("rigid", None, 0.0, &json!(IDENTITY))["frame_sense"],
         "opposed"
@@ -467,6 +475,10 @@ fn an_offset_without_a_stated_sense_brings_the_sense_it_is_stated_for() {
             "the direction of its offset can't be read yet"
         );
     }
+    assert_eq!(
+        read_row(["a", "b"], "revolute", None, 0.0, &over)["frame_projection_error"],
+        "the direction of its limits can't be read yet"
+    );
 }
 
 /// The JSON the reader gets from a real design is cadmpeg's own form, so it reads back as the
@@ -518,7 +530,7 @@ fn a_real_joint_without_its_sense_shows_the_one_cadmpeg_reads() {
             "aligned"
         };
         assert_eq!(
-            unstated_offset_sense(&joint, &occurrences).unwrap(),
+            unstated_sense(&joint, &occurrences).unwrap(),
             sense,
             "{name}"
         );

@@ -1273,6 +1273,9 @@ fn export_joint(
     if family == "insert" {
         *slot(&mut legacy, "sense")? = json!(alignment);
     }
+    let limited = ["angular_limits", "linear_limits"]
+        .iter()
+        .any(|range| legacy.get(range).is_some());
     let mut row = json!({"id":id,"name":name,"suppressed":suppressed,"operands":{"kind":"pair",
         "value":{"connectors":connectors,"kind":legacy,"frame_sense":alignment}}});
     if family == "motion"
@@ -1280,16 +1283,20 @@ fn export_joint(
             joint.pointer("/alignment/kind").and_then(Value::as_str),
             Some("aligned" | "opposed")
         )
-        && ["x", "y", "z", "angle"].iter().any(|name| {
+    {
+        let offset = ["x", "y", "z", "angle"].iter().any(|name| {
             value
                 .get("offset")
                 .and_then(|offset| optional_number(offset, name).ok())
                 .is_some_and(|number| number != 0.0)
-        })
-    {
-        // The offset holds only for this sense, so the frames meet in it too.
-        let sense = unstated_offset_sense(joint, occurrences)?;
-        *slot(slot(slot(&mut row, "operands")?, "value")?, "frame_sense")? = json!(sense);
+        });
+        // The offset and the limits hold only for this sense, so the frames meet in it too.
+        if offset || limited {
+            let what = if offset { "offset" } else { "limits" };
+            let sense = unstated_sense(joint, occurrences)
+                .ok_or_else(|| format!("the direction of its {what} can't be read yet"))?;
+            *slot(slot(slot(&mut row, "operands")?, "value")?, "frame_sense")? = json!(sense);
+        }
     }
     if !written_notes.is_empty() {
         *slot(&mut row, "written_notes")? = json!(written_notes);
@@ -1297,19 +1304,15 @@ fn export_joint(
     Ok(row)
 }
 
-/// The frame sense for which cadmpeg states the offset of a joint that states no sense: the one
-/// its placed parts show, else `aligned` (its loss `assembly.joint-offset-assumed`).
+/// The frame sense for which cadmpeg states the offset and the limits of a joint that states no
+/// sense: the one its placed parts show, else `aligned` (its losses
+/// `assembly.joint-offset-assumed` and `assembly.joint-limits-assumed`).
 ///
-/// # Errors
-/// The joint or a placement isn't in cadmpeg's own form. A guess here could put a part on the
-/// wrong side of the joint without a word, so the joint is left out with this reason.
-fn unstated_offset_sense(
-    joint: &Value,
-    occurrences: &BTreeMap<&str, &Value>,
-) -> Result<&'static str, String> {
-    const UNREAD: &str = "the direction of its offset can't be read yet";
+/// `None` when the joint or a placement isn't in cadmpeg's own form. A guess here could put a
+/// part on the wrong side of the joint without a word, so the joint is left out with a reason.
+fn unstated_sense(joint: &Value, occurrences: &BTreeMap<&str, &Value>) -> Option<&'static str> {
     let joint: cadmpeg_ir::design::ops::shared::Joint =
-        serde_json::from_value(joint.clone()).map_err(|_| UNREAD)?;
+        serde_json::from_value(joint.clone()).ok()?;
     let unread = std::cell::Cell::new(false);
     let opposed = joint.opposed(|id| {
         // An occurrence that is absent or has no placement shows no sense, as in cadmpeg.
@@ -1318,10 +1321,7 @@ fn unstated_offset_sense(
         unread.set(unread.get() || transform.is_none());
         transform
     });
-    if unread.get() {
-        return Err(UNREAD.to_owned());
-    }
-    Ok(if opposed == Some(true) {
+    (!unread.get()).then_some(if opposed == Some(true) {
         "opposed"
     } else {
         "aligned"
