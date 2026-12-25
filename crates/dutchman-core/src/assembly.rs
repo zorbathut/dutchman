@@ -14759,8 +14759,9 @@ mod tests {
     fn a_revolute_whose_parts_turn_on_its_axis_holds_them_as_built() {
         // The parts are placed 0.3 rad apart about the axis; the source's angle of 0.5 rad
         // aligns the frames, so the joint has turned -0.2 rad from there. They stay as placed.
+        // The design counts limits from where the frames coincide, so 0.5 rad comes off them.
         let (world, joint, notes) = on_its_axis(json!({"kind": "revolute", "angle": 0.5,
-            "angular_limits": {"kind": "range", "minimum": -1.0, "maximum": 1.0}}));
+            "angular_limits": {"kind": "range", "minimum": -0.5, "maximum": 1.5}}));
         assert!(near(&world, &at([100.0, 0.0, 10.0], 0.3)), "{world:?}");
         let Motion::Revolute { angle, limits } = joint.motion else {
             panic!("{:?}", joint.motion);
@@ -14770,7 +14771,7 @@ mod tests {
         assert!(notes.is_empty(), "{notes:?}");
         // The limits hold from the aligned frames: -0.2 rad is inside these.
         let (_, joint, notes) = on_its_axis(json!({"kind": "revolute", "angle": 0.5,
-            "angular_limits": {"kind": "range", "minimum": -0.25, "maximum": 0.0}}));
+            "angular_limits": {"kind": "range", "minimum": 0.25, "maximum": 0.5}}));
         assert!(matches!(
             joint.motion,
             Motion::Revolute {
