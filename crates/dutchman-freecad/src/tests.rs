@@ -1175,6 +1175,64 @@ fn cadir_joint_families_and_independent_bounds_are_mapped() {
 }
 
 #[test]
+fn a_cylindrical_joint_closes_with_its_offset_whatever_else_joins_its_parts() {
+    use dutchman_core::placement::{compose, inverse, IDENTITY};
+    let facing = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, -1.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0, 0.0],
+    ];
+    let (sin, cos) = 0.4_f64.sin_cos();
+    let stated = [
+        [cos, -sin, 0.0, 2.0],
+        [sin, cos, 0.0, 3.0],
+        [0.0, 0.0, 1.0, 0.0],
+    ];
+    for (sense, meeting) in [("opposed", facing), ("aligned", IDENTITY)] {
+        for beside in [false, true] {
+            let mut model = raw_joint_model(
+                json!({"kind": "cylindrical", "angle": 0.4, "translation_offset": [2.0, 3.0, 0.0]}),
+            );
+            let mut wire = dutchman_core::ir_wire::to_value(&model.ir).unwrap();
+            let pair = &mut wire["model"]["assembly_joints"][0]["operands"]["value"];
+            pair["frame_sense"] = json!(sense);
+            let frame = |index: usize| -> dutchman_core::placement::Placement3x4 {
+                serde_json::from_value(pair["connectors"][index]["frame"].clone()).unwrap()
+            };
+            let (first, second) = (frame(0), frame(1));
+            *model.ir = common::legacy::from_str(&wire.to_string()).unwrap();
+            if beside {
+                // A hinge between the same two parts, whose frames meet the other way.
+                let mut hinge = joint_model().assembly.unwrap().joints.remove(0);
+                hinge.flip = sense == "opposed";
+                model.assembly.as_mut().unwrap().joints.push(hinge);
+            }
+            let (script, _) = written(&model, FreeCadWriter::new());
+            let data = assembly_data(&script);
+            let rows = data["joints"].as_array().unwrap();
+            assert_eq!(rows.len(), 1 + usize::from(beside));
+            let row = rows
+                .iter()
+                .find(|row| row["kind"] == "Cylindrical")
+                .unwrap();
+            let read = |key: &str| -> dutchman_core::placement::Placement3x4 {
+                serde_json::from_value(row[key].clone()).unwrap()
+            };
+            // With the base at the origin, C1 = C0 * T(offset) * Rz(angle) * F places the arm.
+            let arm = compose(
+                &compose(&compose(&first, &stated), &meeting),
+                &inverse(&second),
+            );
+            // FreeCAD brings the two written frames together.
+            let (base, arm) = (read("frame_a"), compose(&arm, &read("frame_b")));
+            for (a, b) in base.iter().flatten().zip(arm.iter().flatten()) {
+                assert!((a - b).abs() < 1e-9, "{sense}, {beside}: {base:?} {arm:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn joints_core_left_out_are_reported_only_when_the_macro_cannot_build_them() {
     // Core leaves out a cylindrical joint, which the macro builds from CADIR, and a revolute
     // one it could not place, which the macro builds only from core's converted joints.

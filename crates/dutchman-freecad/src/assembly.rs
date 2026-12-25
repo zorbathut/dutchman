@@ -121,7 +121,7 @@ pub(crate) fn finish(
                     );
                 }
             } else {
-                match raw_joint(row, &paths, &assembly.joints) {
+                match raw_joint(row, &paths) {
                     Ok((Some(mapped), None)) => rows.push(mapped),
                     Ok((None, Some(path))) => held.push(path),
                     Ok(_) => {}
@@ -359,11 +359,7 @@ fn bounds(value: Option<&Value>, angular: bool) -> Value {
 // The tuple distinguishes a paired joint from a grounded occurrence.
 type MappedJoint = (Option<Value>, Option<Vec<usize>>);
 
-fn raw_joint(
-    row: &Value,
-    paths: &BTreeMap<String, Vec<usize>>,
-    converted: &[dutchman_core::Joint],
-) -> Result<MappedJoint, String> {
+fn raw_joint(row: &Value, paths: &BTreeMap<String, Vec<usize>>) -> Result<MappedJoint, String> {
     let operands = row.get("operands").ok_or("the joint has no operands")?;
     let suppressed = row
         .get("suppressed")
@@ -453,11 +449,8 @@ fn raw_joint(
     let aligned = if family == "insert" {
         definition.get("sense").and_then(Value::as_str) == Some("aligned")
     } else {
-        converted
-            .iter()
-            .find(|joint| joint.a == path_a && joint.b == path_b)
-            .map(|joint| joint.flip)
-            .unwrap_or_else(|| dutchman_core::frame_aligned(row))
+        // Its own sense: another joint of the same two parts can have the other one.
+        dutchman_core::frame_aligned(row)
     };
     if !aligned {
         frame_b = compose(&frame_b, &FACING);
