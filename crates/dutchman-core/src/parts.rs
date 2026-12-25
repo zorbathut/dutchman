@@ -799,7 +799,7 @@ const READER_FEATURES: &str = "features";
 /// instead of the design layer's, so they decide where its history ends. `None` when no such
 /// reader made the model.
 fn reader_order(model: &Model) -> Option<Vec<(String, bool)>> {
-    let namespace = model.ir.native.namespace("onshape")?;
+    let namespace = model.ir.native.namespace_any("onshape")?;
     let (_, records) = namespace
         .arenas()
         .iter()
@@ -839,7 +839,7 @@ fn cut_reader_rows(model: &mut Model, order: &[(String, bool)], number: usize) {
     let namespace = model
         .ir
         .native
-        .namespace_mut(cadmpeg_ir::codec_id!("onshape"));
+        .namespace_any_mut(cadmpeg_ir::codec_id!("onshape"));
     for (name, records) in namespace.arenas_mut() {
         if name.as_str() == READER_FEATURES {
             records.retain(|record| kept.contains(record.id()));

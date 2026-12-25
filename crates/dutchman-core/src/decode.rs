@@ -5478,10 +5478,10 @@ mod tests {
             Some(ir.geometry.faces[0].id.to_string()),
             Some(format!("{}/definition/operation/profile", feature_id(3))),
         ] {
-            use cadmpeg_ir::report::check::{Check, Finding, RuleName};
+            use cadmpeg_ir::report::check::{Check, Finding};
             let finding = Finding {
                 check: Check::ParameterDomain,
-                rule: RuleName::from_static("selection.anchor"),
+                rule: cadmpeg_ir::rule_name!("selection.anchor"),
                 severity: CadmpegSeverity::Error,
                 entity,
                 related: Vec::new(),
@@ -5872,7 +5872,7 @@ mod tests {
     ) -> cadmpeg_ir::report::check::Finding {
         cadmpeg_ir::report::check::Finding {
             check,
-            rule: cadmpeg_ir::report::check::RuleName::from_static("test.synthetic"),
+            rule: cadmpeg_ir::rule_name!("test.synthetic"),
             severity: CadmpegSeverity::Error,
             entity,
             related: Vec::new(),
@@ -6211,7 +6211,7 @@ mod tests {
         );
         let findings = vec![Finding {
             check: Check::ParameterDomain,
-            rule: cadmpeg_ir::report::check::RuleName::from_static("eval.parameter-domain"),
+            rule: cadmpeg_ir::rule_name!("eval.parameter-domain"),
             severity: CadmpegSeverity::Error,
             entity: Some(model.ir.geometry.coedges[0].id.to_string()),
             related: Vec::new(),
@@ -7138,7 +7138,7 @@ mod configuration_tests {
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod parameter_expression_recovery_tests {
     use super::*;
-    use cadmpeg_ir::report::check::{Check, Finding, RuleName};
+    use cadmpeg_ir::report::check::{Check, Finding};
     use serde_json::{json, Value};
 
     const SCOPE: &str = "f3d:model:component#root";
@@ -7174,7 +7174,7 @@ mod parameter_expression_recovery_tests {
     fn error(name: &str) -> Finding {
         Finding {
             check: Check::Design,
-            rule: RuleName::from_static("design.expression-does-not-type-check"),
+            rule: cadmpeg_ir::rule_name!("design.expression-does-not-type-check"),
             severity: CadmpegSeverity::Error,
             message: "expression does not type-check: a reason".to_owned(),
             entity: Some(format!("f3d:model:parameter#{name}")),

@@ -60,7 +60,7 @@ pub(crate) fn fusion(model: Model, report: &mut Report) -> Model {
     // Fusion needs no visibility rewrite when it has no unowned hidden bodies.
     // Avoid expanding all geometry and native records just to discover that.
     // A mixed namespace still follows the existing FreeCAD container handling.
-    if model.ir.native.namespace("fcstd").is_none()
+    if model.ir.native.namespace_any("fcstd").is_none()
         && !model
             .ir
             .geometry

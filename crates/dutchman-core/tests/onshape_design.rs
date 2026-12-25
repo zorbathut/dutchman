@@ -136,7 +136,7 @@ fn design_kinds(model: &Model) -> Vec<String> {
 
 /// A bundle the codec decodes leaves no rows in the in-tree reader's `onshape` namespace.
 fn read_by_codec(model: &Model) -> bool {
-    model.ir.native.namespace("onshape").is_none()
+    model.ir.native.namespace_any("onshape").is_none()
 }
 
 fn in_tree_note(report: &Report) -> Option<String> {

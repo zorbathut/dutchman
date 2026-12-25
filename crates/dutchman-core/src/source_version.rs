@@ -12,7 +12,10 @@ use crate::Report;
 /// known, rather than quietly reporting an older database.
 /// Returns `major.minor.revision`, or `None` when the file states no such record.
 pub(crate) fn of(native: &Native) -> Option<String> {
-    let records = native.namespace("inventor")?.arenas().get("databases")?;
+    let records = native
+        .namespace_any("inventor")?
+        .arenas()
+        .get("databases")?;
     let versions = records
         .iter()
         .map(|record| {

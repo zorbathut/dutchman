@@ -3145,7 +3145,7 @@ fn map_into(
     check_version(&document)?;
     // The rows as projected, before this mapper reshapes them. The Onshape reader's own rows
     // stand in their place in the view, so they are not these.
-    let projected_order = model.ir.native.namespace("onshape").is_none().then(|| {
+    let projected_order = model.ir.native.namespace_any("onshape").is_none().then(|| {
         let rows = document
             .pointer("/model/features")
             .and_then(Value::as_array);
@@ -4474,7 +4474,7 @@ impl SketchWire {
     /// The feature rows the design layer projects for `ir`, when the wire of `ir` is already
     /// built. `None` when it is not, or when the Onshape reader's own rows stand in their place.
     pub(crate) fn projected_features(&self, ir: &cadmpeg_ir::CadIr) -> Option<&[Value]> {
-        if ir.native.namespace("onshape").is_some() {
+        if ir.native.namespace_any("onshape").is_some() {
             return None;
         }
         let wire = self.wire.get()?.as_ref()?;

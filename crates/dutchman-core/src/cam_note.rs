@@ -3,7 +3,7 @@ use crate::{Report, Severity};
 use cadmpeg_ir::document::CadIr;
 
 pub(crate) fn record(ir: &CadIr, report: &mut Report) {
-    let Some(native) = ir.native.namespace("f3d") else {
+    let Some(native) = ir.native.namespace_any("f3d") else {
         return;
     };
     let count = |name: &str| {
@@ -38,7 +38,7 @@ mod tests {
         for arena in ["cam_setups", "cam_operations", "cam_tools"] {
             let mut ir = CadIr::empty();
             ir.native
-                .namespace_mut(cadmpeg_ir::codec_id!("f3d"))
+                .namespace_any_mut(cadmpeg_ir::codec_id!("f3d"))
                 .arenas_mut()
                 .insert(
                     cadmpeg_core::text::NonBlankString::new(arena).unwrap(),
@@ -65,7 +65,7 @@ mod tests {
                 "CAM setups, toolpaths, and the design's tool library were not converted."
             ));
         }
-        ir.native.namespace_mut(cadmpeg_ir::codec_id!("f3d"));
+        ir.native.namespace_any_mut(cadmpeg_ir::codec_id!("f3d"));
         record(&ir, &mut report);
         assert!(report.losses().is_empty());
     }

@@ -22,7 +22,7 @@ pub(crate) fn record(ir: &CadIr, report: &mut Report) {
 
 /// The errored objects, at most [`MAX_OBJECTS`], and how many there were in all.
 fn find(ir: &CadIr) -> (Vec<SourceError>, u64) {
-    let Some(native) = ir.native.namespace("fcstd") else {
+    let Some(native) = ir.native.namespace_any("fcstd") else {
         return (Vec::new(), 0);
     };
     let Some(objects) = native.arenas().get("objects") else {

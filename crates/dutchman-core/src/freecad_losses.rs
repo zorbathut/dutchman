@@ -4,7 +4,7 @@ use cadmpeg_ir::CadIr;
 use serde_json::Value;
 
 pub(crate) fn record(ir: &CadIr, report: &mut Report) {
-    let Some(native) = ir.native.namespace("fcstd") else {
+    let Some(native) = ir.native.namespace_any("fcstd") else {
         return;
     };
     let Some(objects) = native.arenas().get("objects") else {

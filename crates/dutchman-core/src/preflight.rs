@@ -606,7 +606,7 @@ fn feature_count(model: &crate::Model) -> usize {
     let onshape = model
         .ir
         .native
-        .namespace("onshape")
+        .namespace_any("onshape")
         .and_then(|namespace| {
             namespace
                 .arenas()

@@ -11,7 +11,7 @@ pub(crate) fn rows(model: &Model, arena: &str) -> Vec<Value> {
     model
         .ir
         .native
-        .namespace("onshape")
+        .namespace_any("onshape")
         .and_then(|namespace| {
             namespace
                 .arenas()

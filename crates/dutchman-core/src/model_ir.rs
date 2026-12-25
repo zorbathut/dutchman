@@ -240,7 +240,7 @@ impl ModelIr {
     /// Returns an error if the document cannot be serialized.
     pub fn sketch_rows(&self) -> Result<Arc<Value>, serde_json::Error> {
         // The Onshape reader's own rows stand in the place of projected ones in that view.
-        if self.document.native.namespace("onshape").is_some() {
+        if self.document.native.namespace_any("onshape").is_some() {
             let mut view = crate::ir_wire::to_value(&self.document)?;
             let rows = view.get_mut("model").map(Value::take);
             return Ok(Arc::new(sketch_arenas(rows)));
@@ -268,7 +268,7 @@ impl ModelIr {
     /// Reduces kept rows to what [`ModelIr::sketch_rows`] reads: once a design is split into
     /// its components, nothing else of its own history is mapped.
     pub(crate) fn keep_sketch_rows(&self) {
-        if self.document.native.namespace("onshape").is_some() {
+        if self.document.native.namespace_any("onshape").is_some() {
             self.release_history();
             return;
         }
