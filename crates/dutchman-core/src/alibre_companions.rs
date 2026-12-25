@@ -79,7 +79,7 @@ impl Beside {
         let folder = anchor.parent().unwrap_or(Path::new(""));
         let joined = folder.join(name);
         joined.canonicalize().or_else(|error| {
-            same_name_other_case(folder, name).ok_or_else(|| CompanionError::from(error))
+            same_name_other_case(folder, name)?.ok_or_else(|| CompanionError::from(error))
         })
     }
 }
@@ -91,22 +91,28 @@ fn unread(reason: &str) -> CompanionError {
 }
 
 /// The one file in `folder` whose name is `name` apart from letter case: Alibre files copied from
-/// Windows keep whatever case they were saved with.
-fn same_name_other_case(folder: &Path, name: &str) -> Option<PathBuf> {
+/// Windows keep whatever case they were saved with. Of several such files none is chosen.
+fn same_name_other_case(folder: &Path, name: &str) -> Result<Option<PathBuf>, CompanionError> {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Ok(None);
+    };
     let mut found = None;
-    for entry in std::fs::read_dir(folder).ok()?.flatten() {
+    for entry in entries.flatten() {
         if entry
             .file_name()
             .to_str()
             .is_some_and(|candidate| candidate.eq_ignore_ascii_case(name))
         {
             if found.is_some() {
-                return None;
+                return Err(unread(
+                    "several files have this name apart from letter case, so it isn't clear which \
+                     one is meant",
+                ));
             }
             found = Some(entry.path());
         }
     }
-    found?.canonicalize().ok()
+    Ok(found.and_then(|path| path.canonicalize().ok()))
 }
 
 impl Companions for Beside {
@@ -198,6 +204,29 @@ mod tests {
         let dir = folder();
         let beside = Beside::new(&dir.path().join("asm.AD_ASM"));
         assert!(beside.open(None, "box.AD_PRT", 100).is_ok());
+    }
+
+    #[test]
+    fn two_files_whose_case_differs_are_unread_not_missing() {
+        let dir = folder();
+        if dir.path().join("box.AD_PRT").exists() {
+            // This file system ignores case, so it can't hold two such files.
+            return;
+        }
+        std::fs::write(dir.path().join("BOX.AD_PRT"), b"other").unwrap();
+        let beside = Beside::new(&dir.path().join("asm.AD_ASM"));
+        for error in [
+            beside.open(None, "box.AD_PRT", 100).unwrap_err(),
+            beside.locate(None, "box.AD_PRT").unwrap_err(),
+        ] {
+            assert!(
+                matches!(&error, CompanionError::Unread(reason) if reason.contains("letter case")),
+                "{error}"
+            );
+        }
+        // The exact name is still clear.
+        let exact = beside.open(None, "BOX.AD_PRT", 100).unwrap();
+        assert_eq!(exact.bytes, b"other");
     }
 
     #[test]

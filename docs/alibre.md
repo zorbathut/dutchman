@@ -25,7 +25,8 @@ Design and convert that export instead.
 Dutchman converts `.AD_ASM` assemblies. cadmpeg reads the assembly and the component
 files it places, so keep the part files (`.AD_PRT`, and sub-assemblies `.AD_ASM`) in the
 same folder as the assembly, with the names Alibre saved them under. A file name that
-differs only in letter case is found. The converted design holds each component placed
+differs only in letter case is found, unless two files in the folder differ from it that way:
+then neither is read, and the report says so. The converted design holds each component placed
 where the assembly places it, the grounded component, the assembly's constraints as joints,
 and its configurations as design configurations.
 
