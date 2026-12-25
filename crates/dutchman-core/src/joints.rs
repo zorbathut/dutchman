@@ -1273,8 +1273,9 @@ fn export_joint(
                 .is_some_and(|number| number != 0.0)
         })
     {
+        // The offset holds only for this sense, so the frames meet in it too.
         let sense = unstated_offset_sense(joint, occurrences)?;
-        *slot(slot(slot(&mut row, "operands")?, "value")?, "offset_sense")? = json!(sense);
+        *slot(slot(slot(&mut row, "operands")?, "value")?, "frame_sense")? = json!(sense);
     }
     if !written_notes.is_empty() {
         *slot(&mut row, "written_notes")? = json!(written_notes);

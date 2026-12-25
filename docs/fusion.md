@@ -1219,9 +1219,10 @@ transform, and each component as a product definition.
   offset `(x, y, z)` and angle `a`, `D` moves by `(-(x cos a + y sin a), y cos a - x sin a, z)`
   and turns by `a`; for `aligned` frames its y, z, and turn are negated. A revolute takes only
   the turn. A slider takes the moves in x and y, and its distance is the offset's z, along the
-  first snap's z in either sense. Where the file states no frame sense, the offset is read for
-  the sense its placed parts show, or for `aligned` frames where cadmpeg assumed them (its loss
-  `assembly.joint-offset-assumed`). Where the joint or a placement can't be read for this,
+  first snap's z in either sense. Where a joint has an offset or an angle and the file
+  states no frame sense, the joint takes the sense its offset is stated for: the one its placed
+  parts show, or `aligned` where cadmpeg assumed it (its loss `assembly.joint-offset-assumed`).
+  Without an offset or angle it stays `opposed`. Where the joint or a placement can't be read for this,
   the joint is left out with a note. A revolute's limits are kept as Fusion stores them and count
   from where the offset puts the joint. Whether Fusion counts them the same way for `aligned`
   frames is not confirmed yet. With no offsets, opposed frames meet face to face: the same

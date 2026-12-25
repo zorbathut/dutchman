@@ -298,20 +298,12 @@ impl Motion {
 }
 
 /// Whether a CADIR joint row's connector frames point the same way (its operands'
-/// `frame_sense: "aligned"`); absent or `opposed`, they meet face to face.
+/// `frame_sense: "aligned"`); absent or `opposed`, they meet face to face. A joint that states an
+/// offset but no sense has the one its offset is stated for.
 pub fn frame_aligned(row: &Value) -> bool {
     row.pointer("/operands/value/frame_sense")
         .and_then(Value::as_str)
         == Some("aligned")
-}
-
-/// Whether a CADIR joint row states its offset for frames that point the same way. Its operands'
-/// `offset_sense` says so where the source states no frame sense.
-pub fn offset_aligned(row: &Value) -> bool {
-    match row.pointer("/operands/value/offset_sense") {
-        Some(sense) => sense.as_str() == Some("aligned"),
-        None => frame_aligned(row),
-    }
 }
 
 /// A CADIR joint offset, `C1 = C0 * T(offset) * Rz(angle) * F`, as the translation and angle
@@ -4073,8 +4065,7 @@ fn joint(
     // CADIR places the second frame in the first: C1 = C0 * T(offset) * Rz(angle) * F.
     // SolidCraft closes A * motion * F = B, so keep A and fold the offset into B.
     // Placement and export consume these same frames.
-    let sense = offset_aligned(row);
-    let (back, back_angle) = offset_from_second(translation, number("angle"), sense);
+    let (back, back_angle) = offset_from_second(translation, number("angle"), flip);
     let offset = |angle| {
         let mut offset = turn(angle);
         for (row, value) in offset.iter_mut().zip(back) {
@@ -4121,18 +4112,14 @@ fn joint(
                 compose(&frame_b, &turn(back_angle)),
             )
         }
-        "slider" => {
-            // The distance runs along A's z, as B's motion does. Where the offset is stated for
-            // another sense than the frames meet in, it runs the other way.
-            let distance = number("distance");
-            (
-                Motion::Slider {
-                    distance: if flip == sense { distance } else { -distance },
-                    limits: None,
-                },
-                offset(0.0),
-            )
-        }
+        "slider" => (
+            Motion::Slider {
+                // Along A's z in either sense, as B's motion is.
+                distance: number("distance"),
+                limits: None,
+            },
+            offset(0.0),
+        ),
         other => return Err(format!("{other} joints are not converted yet")),
     };
     Ok((
@@ -14261,13 +14248,6 @@ mod tests {
                 assert!(value == 0.0 && value.is_sign_positive());
             }
         }
-        // The sense the offset is stated for wins over the default frame sense.
-        let row = |value: Value| json!({"operands": {"kind": "pair", "value": value}});
-        assert!(offset_aligned(&row(
-            json!({"frame_sense": "opposed", "offset_sense": "aligned"})
-        )));
-        assert!(!offset_aligned(&row(json!({"frame_sense": "opposed"}))));
-        assert!(offset_aligned(&row(json!({"frame_sense": "aligned"}))));
     }
 
     /// The joints of three real designs, against the placements Fusion itself reported for them.
@@ -14394,6 +14374,126 @@ mod tests {
             assert!(
                 near(&world_at(&assembly, &joint.b).unwrap(), &IDENTITY),
                 "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_offset_joint_without_a_sense_closes_in_the_one_its_parts_show() {
+        for (turned, over) in [(false, IDENTITY), (true, FACING)] {
+            for (kind, stated) in [
+                (
+                    json!({"kind": "fixed", "angle": 0.7, "translation_offset": [1.0, 2.0, -5.0]}),
+                    at([1.0, 2.0, -5.0], 0.7),
+                ),
+                (
+                    json!({"kind": "slider", "distance": -5.0, "translation_offset": [1.0, 2.0, 0.0]}),
+                    at([1.0, 2.0, -5.0], 0.0),
+                ),
+            ] {
+                // The first part stands away from the joint, so the joint has to move it.
+                let mut away = placed(2, "block", inside(0), 30.0);
+                away["transform"] = json!(compose(&at([30.0, 0.0, 0.0], 0.0), &over));
+                let mut model = with_joints(
+                    nested(
+                        false,
+                        Some(json!([
+                            placed(0, "frame", root(), 100.0),
+                            placed(1, "block", inside(0), 0.0),
+                            away
+                        ])),
+                    ),
+                    json!([joint(
+                        1,
+                        kind.clone(),
+                        connector_at(2, &[], IDENTITY),
+                        connector_at(1, &[], IDENTITY)
+                    )]),
+                );
+                let mut unstated = 0;
+                for feature in &mut model.ir.design.features {
+                    if let cadmpeg_ir::design::feature::FeatureOperation::Joint(source) =
+                        &mut feature.definition.operation
+                    {
+                        source.alignment = None;
+                        unstated += 1;
+                    }
+                }
+                assert_eq!(unstated, 1);
+                let (assembly, notes) = local_components(&model).unwrap().unwrap();
+                assert!(notes.is_empty(), "{kind}, {turned}: {notes:?}");
+                let joint = &assembly.joints[0];
+                assert_eq!(joint.flip, !turned, "{kind}");
+                let first = world_at(&assembly, &joint.a).unwrap();
+                let second = world_at(&assembly, &joint.b).unwrap();
+                assert!(near(&second, &at([100.0, 0.0, 0.0], 0.0)), "{second:?}");
+                // C1 = C0 * T(offset) * Rz(angle) * F, with both frames at their part's origin.
+                let met = compose(&compose(&first, &stated), &over);
+                assert!(near(&met, &second), "{kind}, {turned}: {first:?}");
+                // What is written closes there too: A * motion * F = B.
+                assert!(
+                    near(
+                        &compose(&compose(&first, &joint.frame_a), &joint.meeting()),
+                        &compose(&second, &joint.frame_b)
+                    ),
+                    "{kind}, {turned}: {joint:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn two_joints_between_the_same_parts_each_keep_their_own_sense_and_offset() {
+        // A slide of 5 mm along z with opposed frames, and a rigid joint of the same two parts
+        // with aligned frames, stated so that both close in one place.
+        let slide = at([2.0, 3.0, 5.0], 0.0);
+        let rigid = at([4.0, 6.0, 8.0], 0.7);
+        let slide_second = at([10.0, 0.0, 0.0], 0.3);
+        // C1 = C0 * offset * F, with C0 at the first part's origin.
+        let second_from_first = compose(&compose(&slide, &FACING), &inverse(&slide_second));
+        let rigid_second = compose(&inverse(&second_from_first), &rigid);
+        let row = |id: u32, kind: Value, sense: &str, second: Placement3x4| {
+            let mut row = joint(
+                id,
+                kind,
+                connector_at(2, &[], IDENTITY),
+                connector_at(1, &[], second),
+            );
+            row["operands"]["value"]["frame_sense"] = json!(sense);
+            row
+        };
+        let model = with_joints(
+            nested(false, None),
+            json!([
+                row(
+                    1,
+                    json!({"kind": "slider", "distance": 5.0, "translation_offset": [2.0, 3.0, 0.0]}),
+                    "opposed",
+                    slide_second
+                ),
+                row(
+                    2,
+                    json!({"kind": "fixed", "angle": 0.7, "translation_offset": [4.0, 6.0, 8.0]}),
+                    "aligned",
+                    rigid_second
+                ),
+            ]),
+        );
+        let (assembly, notes) = local_components(&model).unwrap().unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        let flips: Vec<_> = assembly.joints.iter().map(|joint| joint.flip).collect();
+        assert_eq!(flips, [false, true]);
+        for joint in &assembly.joints {
+            assert!(!joint.suppressed, "{joint:?}");
+            let a = world_at(&assembly, &joint.a).unwrap();
+            let b = world_at(&assembly, &joint.b).unwrap();
+            assert!(near(&compose(&a, &second_from_first), &b), "{a:?} {b:?}");
+            assert!(
+                near(
+                    &compose(&compose(&a, &joint.frame_a), &joint.meeting()),
+                    &compose(&b, &joint.frame_b)
+                ),
+                "{joint:?}"
             );
         }
     }

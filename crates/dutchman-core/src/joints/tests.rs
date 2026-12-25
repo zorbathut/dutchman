@@ -343,7 +343,7 @@ fn export_keeps_independent_bounds_and_relation_values() {
 }
 
 #[test]
-fn an_offset_without_a_stated_sense_names_the_sense_it_is_stated_for() {
+fn an_offset_without_a_stated_sense_brings_the_sense_it_is_stated_for() {
     let over = json!([
         [1.0, 0.0, 0.0, 0.0],
         [0.0, -1.0, 0.0, 0.0],
@@ -386,21 +386,21 @@ fn an_offset_without_a_stated_sense_names_the_sense_it_is_stated_for() {
         row["operands"]["value"].clone()
     };
     // The placed parts show the sense, as cadmpeg reads it.
-    assert_eq!(row("rigid", None, 5.0, &over)["offset_sense"], "opposed");
+    assert_eq!(row("rigid", None, 5.0, &over)["frame_sense"], "opposed");
     assert_eq!(
-        row("slider", None, 5.0, &json!(IDENTITY))["offset_sense"],
+        row("slider", None, 5.0, &json!(IDENTITY))["frame_sense"],
         "aligned"
     );
     // A ball joint turns the axes that would show it: cadmpeg assumes aligned frames.
-    assert_eq!(row("ball", None, 5.0, &over)["offset_sense"], "aligned");
-    // A stated sense, or no offset, needs no second one.
-    assert!(row("rigid", Some("opposed"), 5.0, &over)
-        .get("offset_sense")
-        .is_none());
-    assert!(row("rigid", None, 0.0, &over).get("offset_sense").is_none());
-    // How the frames meet stays the default either way.
+    assert_eq!(row("ball", None, 5.0, &over)["frame_sense"], "aligned");
+    // A stated sense stays, whatever the placed parts show.
     assert_eq!(
-        row("slider", None, 5.0, &json!(IDENTITY))["frame_sense"],
+        row("rigid", Some("opposed"), 5.0, &json!(IDENTITY))["frame_sense"],
+        "opposed"
+    );
+    // Without an offset the default stays: the frames meet face to face.
+    assert_eq!(
+        row("rigid", None, 0.0, &json!(IDENTITY))["frame_sense"],
         "opposed"
     );
     // A joint or a placement that isn't in cadmpeg's form is left out with a reason, not guessed.
