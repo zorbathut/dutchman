@@ -1168,7 +1168,11 @@ fn cadir_joint_families_and_independent_bounds_are_mapped() {
     let (script, _) = written(&model, FreeCadWriter::new());
     let data = assembly_data(&script);
     let row = &data["joints"][0];
-    assert_eq!(row["angular"], json!({"minimum": (-0.5_f64).to_degrees()}));
+    // The angle offset is in the frame, so the turn is counted from there.
+    assert_eq!(
+        row["angular"],
+        json!({"minimum": (-0.5_f64 - 0.4).to_degrees()})
+    );
     assert_eq!(row["linear"], json!({"maximum": 8.0}));
     assert_eq!(row["distance"], 2.0);
     assert!((row["frame_a"][0][0].as_f64().unwrap() - 0.4_f64.cos()).abs() < 1e-12);
