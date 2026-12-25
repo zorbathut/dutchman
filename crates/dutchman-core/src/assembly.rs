@@ -14270,6 +14270,134 @@ mod tests {
         assert!(offset_aligned(&row(json!({"frame_sense": "aligned"}))));
     }
 
+    /// The joints of three real designs, against the placements Fusion itself reported for them.
+    #[test]
+    fn a_real_joints_offset_and_angle_close_on_fusions_own_placements() {
+        let (sin, cos) = 30_f64.to_radians().sin_cos();
+        // Each file: where Fusion reads the cube, whether the frames are aligned, and the offset
+        // along z and the angle in degrees that cadmpeg states for the second frame.
+        for (name, cube, aligned, along, degrees) in [
+            (
+                "fusion_joint_flipped_offset5_angle30.f3d",
+                [
+                    [cos, -sin, 0.0, 18.169_873],
+                    [sin, cos, 0.0, 8.169_873],
+                    [0.0, 0.0, 1.0, 15.0],
+                ],
+                false,
+                5.0,
+                30.0,
+            ),
+            (
+                "fusion_joint_offset_minus5.f3d",
+                [
+                    [1.0, 0.0, 0.0, 15.0],
+                    [0.0, -1.0, 0.0, 20.0],
+                    [0.0, 0.0, -1.0, 5.0],
+                ],
+                true,
+                5.0,
+                0.0,
+            ),
+            (
+                "fusion_joint_angle_minus30.f3d",
+                [
+                    [cos, -sin, 0.0, 18.169_873],
+                    [-sin, -cos, 0.0, 21.830_127],
+                    [0.0, 0.0, -1.0, 10.0],
+                ],
+                true,
+                0.0,
+                30.0,
+            ),
+        ] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures")
+                .join(name);
+            let mut report = crate::Report::default();
+            let model = crate::read(crate::Format::FusionArchive, &path, &mut report).unwrap();
+            let wire = crate::ir_wire::to_value(&model.ir).unwrap();
+            let rows: Vec<&Value> = wire["model"]["assembly_joints"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row.pointer("/operands/kind") == Some(&json!("pair")))
+                .collect();
+            let [row] = rows.as_slice() else {
+                panic!("{name}: {rows:?}")
+            };
+            let pair = &row["operands"]["value"];
+            let side = |index: usize| {
+                let connector = &pair["connectors"][index];
+                let id = connector["operand"]["container"]["occurrence"].as_str();
+                (id.unwrap(), matrix(&connector["frame"]).unwrap())
+            };
+            let ((cube_id, first), (box_id, second)) = (side(0), side(1));
+            // From the middle of the cube's bottom face to the middle of the box's top face.
+            assert!(
+                near(
+                    &at(crate::placement::column(&first, 3), 0.0),
+                    &at([5.0, 5.0, 0.0], 0.0)
+                ),
+                "{name}: {first:?}"
+            );
+            assert!(
+                near(&second, &at([20.0, 15.0, 10.0], 0.0)),
+                "{name}: {second:?}"
+            );
+            let kind = &pair["kind"];
+            let number = |value: &Value| value.as_f64().unwrap();
+            let offset = [0, 1, 2].map(|axis| number(&kind["translation_offset"][axis]));
+            let angle = number(&kind["angle"]);
+            assert!(
+                near(
+                    &at(offset, angle),
+                    &at([0.0, 0.0, along], f64::to_radians(degrees))
+                ),
+                "{name}: {kind}"
+            );
+
+            // The joint itself, with both parts put at the origin: where the file stores them
+            // cannot make it close.
+            let located = |index: usize| Located {
+                path: vec![index],
+                own: vec![index],
+                shared: None,
+            };
+            let paths = BTreeMap::from([(cube_id, located(1)), (box_id, located(0))]);
+            let worlds = BTreeMap::from([(cube_id, IDENTITY), (box_id, IDENTITY)]);
+            let (joint, note, _) = super::joint(row, &paths, &worlds, &BTreeMap::new()).unwrap();
+            assert_eq!(note, None, "{name}");
+            assert_eq!((&joint.a, &joint.b), (&vec![1], &vec![0]), "{name}");
+            assert_eq!(joint.flip, aligned, "{name}");
+            // The box stands at the origin, so the second frame is already in the world.
+            let met = compose(&compose(&cube, &joint.frame_a), &joint.meeting());
+            assert!(near(&met, &joint.frame_b), "{name}: {met:?} {joint:?}");
+
+            // Until cadmpeg #4814 the numbers were read as the first frame seen from the second.
+            // For aligned frames that reverses the offset and the angle. For opposed frames an
+            // offset along z alone reads the same either way.
+            let old = compose(&second, &at(offset, angle));
+            assert_eq!(near(&met, &old), !aligned, "{name}: {old:?}");
+
+            // The whole design keeps the joint on, with its parts where Fusion has them.
+            let (assembly, notes) = local_components(&model).unwrap().unwrap();
+            assert!(notes.is_empty(), "{name}: {notes:?}");
+            let [joint] = assembly.joints.as_slice() else {
+                panic!("{name}: {:?}", assembly.joints)
+            };
+            assert!(!joint.suppressed, "{name}");
+            assert!(
+                near(&world_at(&assembly, &joint.a).unwrap(), &cube),
+                "{name}"
+            );
+            assert!(
+                near(&world_at(&assembly, &joint.b).unwrap(), &IDENTITY),
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn an_offset_joint_is_rechecked_after_outer_joints_place_its_parts() {
         // The internal joint closes at the stored poses: B is 5 mm back along A's x.
