@@ -1261,10 +1261,43 @@ fn export_joint(
     }
     let mut row = json!({"id":id,"name":name,"suppressed":suppressed,"operands":{"kind":"pair",
         "value":{"connectors":connectors,"kind":legacy,"frame_sense":alignment}}});
+    if family == "motion"
+        && !matches!(
+            joint.pointer("/alignment/kind").and_then(Value::as_str),
+            Some("aligned" | "opposed")
+        )
+        && ["x", "y", "z", "angle"].iter().any(|name| {
+            value
+                .get("offset")
+                .and_then(|offset| optional_number(offset, name).ok())
+                .is_some_and(|number| number != 0.0)
+        })
+    {
+        let sense = unstated_offset_sense(joint, occurrences);
+        *slot(slot(slot(&mut row, "operands")?, "value")?, "offset_sense")? = json!(sense);
+    }
     if !written_notes.is_empty() {
         *slot(&mut row, "written_notes")? = json!(written_notes);
     }
     Ok(row)
+}
+
+/// The frame sense for which cadmpeg states the offset of a joint that states no sense: the one
+/// its placed parts show, else `aligned` (its loss `assembly.joint-offset-assumed`).
+fn unstated_offset_sense(joint: &Value, occurrences: &BTreeMap<&str, &Value>) -> &'static str {
+    let opposed = serde_json::from_value::<cadmpeg_ir::design::ops::shared::Joint>(joint.clone())
+        .ok()
+        .and_then(|joint| {
+            joint.opposed(|id| {
+                let transform = occurrences.get(id.as_str())?.get("transform")?;
+                serde_json::from_value(transform.clone()).ok()
+            })
+        });
+    if opposed == Some(true) {
+        "opposed"
+    } else {
+        "aligned"
+    }
 }
 
 /// The name of a Fusion joint option, and whether it is about one freedom of several: cadmpeg

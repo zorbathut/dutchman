@@ -457,12 +457,13 @@ fn raw_joint(
             .iter()
             .find(|joint| joint.a == path_a && joint.b == path_b)
             .map(|joint| joint.flip)
-            .unwrap_or_else(|| dutchman_core::frame_aligned(row))
+            .unwrap_or_else(|| dutchman_core::offset_aligned(row))
     };
     if !aligned {
         frame_b = compose(&frame_b, &FACING);
     }
     let number = |key: &str| definition.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+    // CADIR states the second frame as seen from the first, so the offset moves the first.
     let mut offset = IDENTITY;
     if matches!(family, "fixed" | "revolute" | "cylindrical") {
         let (sin, cos) = number("angle").sin_cos();

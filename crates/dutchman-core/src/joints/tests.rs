@@ -343,6 +343,56 @@ fn export_keeps_independent_bounds_and_relation_values() {
 }
 
 #[test]
+fn an_offset_without_a_stated_sense_names_the_sense_it_is_stated_for() {
+    let over = json!([
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, -1.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0, 0.0]
+    ]);
+    let row = |kind: &str, alignment: Option<&str>, x: f64, second: &Value| {
+        let motion = match kind {
+            "rigid" | "ball" => json!({"kind":kind}),
+            _ => json!({"kind":kind,"value":{"axis":"z"}}),
+        };
+        let mut value = joint(motion);
+        for connector in value["connectors"].as_array_mut().unwrap() {
+            connector["inputs"][0]["reference"]["value"]["picks"]["value"][0]["target"] =
+                json!({"kind":"component"});
+        }
+        let fields = value.as_object_mut().unwrap();
+        fields.remove("alignment");
+        if let Some(alignment) = alignment {
+            fields.insert("alignment".to_owned(), json!({"kind":alignment}));
+        }
+        value["kind"]["value"]["offset"] = json!({"x":{"kind":"literal","value":x}});
+        let mut wire = document(vec![feature("f", value)]);
+        wire["model"]["occurrences"][0]["transform"] = json!(IDENTITY);
+        wire["model"]["occurrences"][1]["transform"] = second.clone();
+        let result = read_for_export(&ReadView::from_test_document(wire), "assembly");
+        assert_eq!(result.source, Source::Design);
+        result.rows[0]["operands"]["value"].clone()
+    };
+    // The placed parts show the sense, as cadmpeg reads it.
+    assert_eq!(row("rigid", None, 5.0, &over)["offset_sense"], "opposed");
+    assert_eq!(
+        row("slider", None, 5.0, &json!(IDENTITY))["offset_sense"],
+        "aligned"
+    );
+    // A ball joint turns the axes that would show it: cadmpeg assumes aligned frames.
+    assert_eq!(row("ball", None, 5.0, &over)["offset_sense"], "aligned");
+    // A stated sense, or no offset, needs no second one.
+    assert!(row("rigid", Some("opposed"), 5.0, &over)
+        .get("offset_sense")
+        .is_none());
+    assert!(row("rigid", None, 0.0, &over).get("offset_sense").is_none());
+    // How the frames meet stays the default either way.
+    assert_eq!(
+        row("slider", None, 5.0, &json!(IDENTITY))["frame_sense"],
+        "opposed"
+    );
+}
+
+#[test]
 fn export_reads_joints_in_a_mixed_body_timeline_and_holds_rigid_group_members() {
     let mut body = feature("body", joint(json!({"kind":"rigid"})));
     body["definition"]["operation"] = json!({"kind":"stored","value":{}});

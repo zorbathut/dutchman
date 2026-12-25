@@ -1210,16 +1210,21 @@ transform, and each component as a product definition.
   A joint's rest position isn't carried over. A joint whose limits can't be read is written
   without them. The report says both. A joint whose position an expression sets is written
   without the expression, so it can move.
-  Each connector frame is in its own part. Offsets apply to the second connector:
-  `C0 = C1 * T(offset) * Rz(angle) * F`, where `C0` and `C1` are the stored connector
-  world frames. `F` is a half turn about x for `opposed` frame sense (also the default),
-  or identity for `aligned`. Fixed offsets translate in the second connector's axes before
-  turning about its z axis; a revolute's angular offset turns that same connector.
-  Dutchman folds these offsets into SolidCraft's second snap, so placement and the written
-  joint use the same relation. Slider translation offsets also apply to the second snap;
-  their distance is expressed along the first snap's z, with its sign reversed for aligned
-  frames. With no offsets, opposed frames meet face to face: the same origin and opposite
-  z axes; aligned frames meet with their axes pointing the same way. Fusion can store a joined
+  Each connector frame is in its own part. CADIR states a joint's offset and angle as the
+  second connector frame seen from the first: `C1 = C0 * T(offset) * Rz(angle) * F`, where `C0`
+  and `C1` are the stored connector world frames. `F` is a half turn about x for `opposed`
+  frame sense (also the default), or identity for `aligned`. Dutchman keeps the first frame and
+  folds the offset into SolidCraft's second snap, so placement and the written joint use the
+  same relation: `C0 * F = C1 * D`, where `D` is `F * (T(offset) * Rz(angle))^-1 * F`. For an
+  offset `(x, y, z)` and angle `a`, `D` moves by `(-(x cos a + y sin a), y cos a - x sin a, z)`
+  and turns by `a`; for `aligned` frames its y, z, and turn are negated. A revolute takes only
+  the turn. A slider takes the moves in x and y, and its distance is the offset's z, along the
+  first snap's z in either sense. Where the file states no frame sense, the offset is read for
+  the sense its placed parts show, or for `aligned` frames where cadmpeg assumed them (its loss
+  `assembly.joint-offset-assumed`). A revolute's limits are kept as Fusion stores them and count
+  from where the offset puts the joint. Whether Fusion counts them the same way for `aligned`
+  frames is not confirmed yet. With no offsets, opposed frames meet face to face: the same
+  origin and opposite z axes; aligned frames meet with their axes pointing the same way. Fusion can store a joined
   part where it was before its joints were solved, so Dutchman places joined parts where their
   joints put them: from the design's own root, each joint places the part at its other end; a
   joint neither of whose parts is placed yet normally moves its first part to its second,

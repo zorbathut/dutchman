@@ -268,8 +268,8 @@ pub enum Motion {
     /// Not at all: the frames meet.
     Rigid,
     /// Turning about the first frame's z axis, now `angle` radians from where the frames meet,
-    /// within `limits` (radians), when it has them. The source's angular offset is in the
-    /// second frame; the angle is where the placements put the joint.
+    /// within `limits` (radians), when it has them. The source's angular offset is folded into
+    /// the second frame; the angle is where the placements put the joint.
     Revolute {
         angle: f64,
         limits: Option<(f64, f64)>,
@@ -303,6 +303,33 @@ pub fn frame_aligned(row: &Value) -> bool {
     row.pointer("/operands/value/frame_sense")
         .and_then(Value::as_str)
         == Some("aligned")
+}
+
+/// Whether a CADIR joint row states its offset for frames that point the same way. Its operands'
+/// `offset_sense` says so where the source states no frame sense.
+pub fn offset_aligned(row: &Value) -> bool {
+    match row.pointer("/operands/value/offset_sense") {
+        Some(sense) => sense.as_str() == Some("aligned"),
+        None => frame_aligned(row),
+    }
+}
+
+/// A CADIR joint offset, `C1 = C0 * T(offset) * Rz(angle) * F`, as the translation and angle
+/// that turn the second frame to where the first one meets it, `C0 * F = C1 * T(back) *
+/// Rz(back_angle)`. So `T(back) * Rz(back_angle)` is `F * (T(offset) * Rz(angle))^-1 * F`, where
+/// `F` is the identity for `aligned` frames and otherwise the half turn about x.
+fn offset_from_second([x, y, z]: [f64; 3], angle: f64, aligned: bool) -> ([f64; 3], f64) {
+    let (sin, cos) = angle.sin_cos();
+    // Subtracted from zero, so that no offset stays 0.0 and does not become -0.0.
+    let turned = |value: f64| if aligned { 0.0 - value } else { value };
+    (
+        [
+            0.0 - (x * cos + y * sin),
+            turned(y * cos - x * sin),
+            turned(z),
+        ],
+        turned(angle),
+    )
 }
 
 /// Half a turn about x: how the second frame of a joint meets the first.
@@ -4043,22 +4070,24 @@ fn joint(
         .and_then(Value::as_array)
         .map(|t| [0, 1, 2].map(|i| t.get(i).and_then(Value::as_f64).unwrap_or(0.0)))
         .unwrap_or([0.0; 3]);
+    // CADIR places the second frame in the first: C1 = C0 * T(offset) * Rz(angle) * F.
+    // SolidCraft closes A * motion * F = B, so keep A and fold the offset into B.
+    // Placement and export consume these same frames.
+    let sense = offset_aligned(row);
+    let (back, back_angle) = offset_from_second(translation, number("angle"), sense);
     let offset = |angle| {
         let mut offset = turn(angle);
-        for (row, value) in offset.iter_mut().zip(translation) {
+        for (row, value) in offset.iter_mut().zip(back) {
             row[3] = value;
         }
         compose(&frame_b, &offset)
     };
-    // CADIR closes C0 = C1 * T(offset) * Rz(angle) * facing. SolidCraft
-    // closes A * motion * facing = B, so keep A and fold the source offset into B.
-    // Placement and export consume these same frames.
     let (motion, frame_b) = match kind
         .get("kind")
         .and_then(Value::as_str)
         .unwrap_or("unknown")
     {
-        "fixed" => (Motion::Rigid, offset(number("angle"))),
+        "fixed" => (Motion::Rigid, offset(back_angle)),
         "revolute" => {
             let limits = match kind.get("angular_limits") {
                 None | Some(Value::Null) => None,
@@ -4084,26 +4113,26 @@ fn joint(
                     }
                 },
             };
-            // The source's angle aligns the frames by turning B's frame about z.
+            // The source's angle aligns the frames by turning B's frame about z. The limits
+            // count from there, as the ones Fusion stores do for opposed frames.
             // Further motion is measured from the placements once the parts are placed.
             (
                 Motion::Revolute { angle: 0.0, limits },
-                compose(&frame_b, &turn(number("angle"))),
+                compose(&frame_b, &turn(back_angle)),
             )
         }
-        "slider" => (
-            Motion::Slider {
-                // C0 = C1 * Tz(d) * facing. Express B's motion along A's z:
-                // the half turn reverses z for opposed frames, but aligned frames do not.
-                distance: if flip {
-                    -number("distance")
-                } else {
-                    number("distance")
+        "slider" => {
+            // The distance runs along A's z, as B's motion does. Where the offset is stated for
+            // another sense than the frames meet in, it runs the other way.
+            let distance = number("distance");
+            (
+                Motion::Slider {
+                    distance: if flip == sense { distance } else { -distance },
+                    limits: None,
                 },
-                limits: None,
-            },
-            offset(0.0),
-        ),
+                offset(0.0),
+            )
+        }
         other => return Err(format!("{other} joints are not converted yet")),
     };
     Ok((
@@ -14101,12 +14130,12 @@ mod tests {
         let (a, b) = hinge();
         let (world, _, _) = joined(json!({"kind": "slider", "distance": 7.0}), a, b);
         assert!(near(&world, &at([110.0, 0.0, -7.0], 0.0)), "{world:?}");
-        // C0 = C1 * T(5, 0, 0) * Rz(pi/2) * F: the second frame's x points
-        // along world x, so the first part sits at x = 115, turned -pi/2.
+        // C1 = C0 * T(0, -5, 0) * Rz(pi/2) * F: the first frame's y points along world x, so
+        // the first part sits 5 mm past the second frame, at x = 115, turned -pi/2.
         let (a, b) = hinge();
         let (world, _, _) = joined(
             json!({"kind": "fixed", "angle": std::f64::consts::FRAC_PI_2,
-                   "translation_offset": [5.0, 0.0, 0.0]}),
+                   "translation_offset": [0.0, -5.0, 0.0]}),
             a,
             b,
         );
@@ -14120,23 +14149,23 @@ mod tests {
     fn joint_offsets_close_on_the_second_connector_for_each_frame_sense() {
         let first = at([1.0, 2.0, 3.0], 0.2);
         let second = at([10.0, 20.0, 30.0], -0.3);
-        for (kind, source_offset) in [
+        for (kind, stated) in [
             (
                 json!({"kind": "fixed", "angle": 0.7, "translation_offset": [4.0, 6.0, 8.0]}),
                 at([4.0, 6.0, 8.0], 0.7),
             ),
             (json!({"kind": "revolute", "angle": 0.7}), turn(0.7)),
             (
-                json!({"kind": "slider", "distance": 7.0, "translation_offset": [4.0, 6.0, 8.0]}),
-                at([4.0, 6.0, 15.0], 0.0),
+                json!({"kind": "slider", "distance": 7.0, "translation_offset": [4.0, 6.0, 0.0]}),
+                at([4.0, 6.0, 7.0], 0.0),
             ),
         ] {
             for (sense, facing) in [("opposed", FACING), ("aligned", IDENTITY)] {
                 for anchor_a in [false, true] {
                     for already_closed in [false, true] {
                         let (mut a, mut b) = (at([30.0, 40.0, 50.0], 0.4), IDENTITY);
-                        // Derive the missing pose directly from C0 = C1 * offset * facing.
-                        let b_to_a = compose(&compose(&second, &source_offset), &facing);
+                        // Derive the missing pose directly from C1 = C0 * offset * facing.
+                        let b_to_a = compose(&second, &inverse(&compose(&stated, &facing)));
                         let (expected_a, expected_b) = if anchor_a {
                             (a, compose(&compose(&a, &first), &inverse(&b_to_a)))
                         } else {
@@ -14204,8 +14233,8 @@ mod tests {
                             &compose(&wb, &joint.frame_b),
                         ));
                         assert!(near(
-                            &compose(&wa, &first),
-                            &compose(&compose(&compose(&wb, &second), &source_offset), &facing),
+                            &compose(&compose(&compose(&wa, &first), &stated), &facing),
+                            &compose(&wb, &second),
                         ));
                     }
                 }
@@ -14214,8 +14243,36 @@ mod tests {
     }
 
     #[test]
+    fn an_offset_is_taken_back_through_the_sense_it_is_stated_for() {
+        // Written out from the two forms of one mate, without the function under test:
+        // C0 = C1 * T(raw) * Rz(angle) * F and C1 = C0 * T(offset) * Rz(turn) * F.
+        let raw = at([4.0, 6.0, 8.0], 0.7);
+        for (aligned, facing) in [(false, FACING), (true, IDENTITY)] {
+            let stated = compose(&inverse(&compose(&raw, &facing)), &facing);
+            let turned = stated[1][0].atan2(stated[0][0]);
+            let (back, angle) =
+                offset_from_second([0, 1, 2].map(|row| stated[row][3]), turned, aligned);
+            assert!(near(&at(back, angle), &raw), "{aligned}: {back:?}, {angle}");
+        }
+        // No offset stays a plain zero, so nothing changes in what is written.
+        for aligned in [false, true] {
+            let (back, angle) = offset_from_second([0.0; 3], 0.0, aligned);
+            for value in back.into_iter().chain([angle]) {
+                assert!(value == 0.0 && value.is_sign_positive());
+            }
+        }
+        // The sense the offset is stated for wins over the default frame sense.
+        let row = |value: Value| json!({"operands": {"kind": "pair", "value": value}});
+        assert!(offset_aligned(&row(
+            json!({"frame_sense": "opposed", "offset_sense": "aligned"})
+        )));
+        assert!(!offset_aligned(&row(json!({"frame_sense": "opposed"}))));
+        assert!(offset_aligned(&row(json!({"frame_sense": "aligned"}))));
+    }
+
+    #[test]
     fn an_offset_joint_is_rechecked_after_outer_joints_place_its_parts() {
-        // The internal joint closes at the stored poses: A is 5 mm along B's x.
+        // The internal joint closes at the stored poses: B is 5 mm back along A's x.
         // Outer joints then hold A at x = 10 and its holder at x = 20. B travels
         // with the holder, while A stays held. The internal joint must be suppressed.
         let aligned = |mut row: Value| {
@@ -14239,7 +14296,7 @@ mod tests {
             json!([
                 aligned(joint(
                     1,
-                    json!({"kind": "fixed", "translation_offset": [5.0, 0.0, 0.0]}),
+                    json!({"kind": "fixed", "translation_offset": [-5.0, 0.0, 0.0]}),
                     connector_at(1, &[], IDENTITY),
                     connector_at(2, &[], IDENTITY)
                 )),
@@ -14281,7 +14338,7 @@ mod tests {
     #[test]
     fn a_carriage_offset_keeps_its_three_mm_stored_pose() {
         // Synthetic carriage and rail: C0 at (0, 5, 0), z down Y; C1 at
-        // (-40, 8, 0), z up Y. C1 * T(40, 0, 0) * F meets C0 at y = 8
+        // (-40, 8, 0), z up Y. C0 * T(-40, 0, 0) * F meets C1 at y = 8
         // when the carriage is at y = 3. The same rule places an unposed carriage.
         let carriage = [
             [1.0, 0.0, 0.0, 0.0],
@@ -14307,7 +14364,7 @@ mod tests {
                 ),
                 json!([joint(
                     1,
-                    json!({"kind": "fixed", "angle": 0.0, "translation_offset": [40.0, 0.0, 0.0]}),
+                    json!({"kind": "fixed", "angle": 0.0, "translation_offset": [-40.0, 0.0, 0.0]}),
                     connector_at(2, &[], carriage),
                     connector_at(1, &[], rail),
                 )]),
@@ -14671,7 +14728,7 @@ mod tests {
                 placed(5, "block", inside(3), 30.0),
             ])),
         );
-        let fixed = |x: f64| json!({"kind": "fixed", "translation_offset": [x, 0.0, 0.0]});
+        let fixed = |x: f64| json!({"kind": "fixed", "translation_offset": [-x, 0.0, 0.0]});
         let model = with_joints(
             model,
             json!([
@@ -14778,7 +14835,10 @@ mod tests {
 
     #[test]
     fn fixed_joints_join_the_placements_they_name() {
-        let fixed = json!({"kind": "fixed", "angle": 0.25, "translation_offset": [5.0, 0.0, 0.0]});
+        // The first frame, 5 mm along the second's x and turned 0.25 rad, sees the second here.
+        let (sin, cos) = 0.25_f64.sin_cos();
+        let fixed = json!({"kind": "fixed", "angle": 0.25,
+            "translation_offset": [-5.0 * cos, -5.0 * sin, 0.0]});
         let model = with_joints(
             nested(false, None),
             json!([
