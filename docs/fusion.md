@@ -1221,7 +1221,8 @@ transform, and each component as a product definition.
   the turn. A slider takes the moves in x and y, and its distance is the offset's z, along the
   first snap's z in either sense. Where the file states no frame sense, the offset is read for
   the sense its placed parts show, or for `aligned` frames where cadmpeg assumed them (its loss
-  `assembly.joint-offset-assumed`). A revolute's limits are kept as Fusion stores them and count
+  `assembly.joint-offset-assumed`). Where the joint or a placement can't be read for this,
+  the joint is left out with a note. A revolute's limits are kept as Fusion stores them and count
   from where the offset puts the joint. Whether Fusion counts them the same way for `aligned`
   frames is not confirmed yet. With no offsets, opposed frames meet face to face: the same
   origin and opposite z axes; aligned frames meet with their axes pointing the same way. Fusion can store a joined

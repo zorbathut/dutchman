@@ -349,15 +349,23 @@ fn an_offset_without_a_stated_sense_names_the_sense_it_is_stated_for() {
         [0.0, -1.0, 0.0, 0.0],
         [0.0, 0.0, -1.0, 0.0]
     ]);
-    let row = |kind: &str, alignment: Option<&str>, x: f64, second: &Value| {
+    // cadmpeg reads a joint only with identities of its own form.
+    let ids = ["f3d:model:occurrence#1", "f3d:model:occurrence#2"];
+    let read_row = |ids: [&str; 2], kind: &str, alignment: Option<&str>, x: f64, second: &Value| {
         let motion = match kind {
             "rigid" | "ball" => json!({"kind":kind}),
             _ => json!({"kind":kind,"value":{"axis":"z"}}),
         };
         let mut value = joint(motion);
-        for connector in value["connectors"].as_array_mut().unwrap() {
-            connector["inputs"][0]["reference"]["value"]["picks"]["value"][0]["target"] =
-                json!({"kind":"component"});
+        for (connector, id) in value["connectors"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .zip(ids)
+        {
+            let pick = &mut connector["inputs"][0]["reference"]["value"]["picks"]["value"][0];
+            pick["target"] = json!({"kind":"component"});
+            pick["context"]["value"][0]["occurrence"]["value"] = json!(id);
         }
         let fields = value.as_object_mut().unwrap();
         fields.remove("alignment");
@@ -366,11 +374,16 @@ fn an_offset_without_a_stated_sense_names_the_sense_it_is_stated_for() {
         }
         value["kind"]["value"]["offset"] = json!({"x":{"kind":"literal","value":x}});
         let mut wire = document(vec![feature("f", value)]);
-        wire["model"]["occurrences"][0]["transform"] = json!(IDENTITY);
-        wire["model"]["occurrences"][1]["transform"] = second.clone();
+        wire["model"]["occurrences"] =
+            json!([{"id":ids[0],"transform":IDENTITY},{"id":ids[1],"transform":second}]);
         let result = read_for_export(&ReadView::from_test_document(wire), "assembly");
         assert_eq!(result.source, Source::Design);
-        result.rows[0]["operands"]["value"].clone()
+        result.rows[0].clone()
+    };
+    let row = |kind: &str, alignment: Option<&str>, x: f64, second: &Value| {
+        let row = read_row(ids, kind, alignment, x, second);
+        assert_eq!(row.get("frame_projection_error"), None);
+        row["operands"]["value"].clone()
     };
     // The placed parts show the sense, as cadmpeg reads it.
     assert_eq!(row("rigid", None, 5.0, &over)["offset_sense"], "opposed");
@@ -390,6 +403,72 @@ fn an_offset_without_a_stated_sense_names_the_sense_it_is_stated_for() {
         row("slider", None, 5.0, &json!(IDENTITY))["frame_sense"],
         "opposed"
     );
+    // A joint or a placement that isn't in cadmpeg's form is left out with a reason, not guessed.
+    for row in [
+        read_row(["a", "b"], "rigid", None, 5.0, &over),
+        read_row(ids, "rigid", None, 5.0, &json!("nowhere")),
+    ] {
+        assert_eq!(
+            row["frame_projection_error"],
+            "the direction of its offset can't be read yet"
+        );
+    }
+}
+
+/// The JSON the reader gets from a real design is cadmpeg's own form, so it reads back as the
+/// same joint and shows the same sense.
+#[test]
+fn a_real_joint_without_its_sense_shows_the_one_cadmpeg_reads() {
+    use cadmpeg_ir::design::feature::FeatureOperation;
+    for name in [
+        "fusion_joint_flipped_offset5_angle30.f3d",
+        "fusion_joint_offset_minus5.f3d",
+        "fusion_joint_angle_minus30.f3d",
+    ] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name);
+        let mut report = crate::Report::default();
+        let model = crate::read(crate::Format::FusionArchive, &path, &mut report).unwrap();
+        let mut typed = model
+            .ir
+            .design
+            .features
+            .iter()
+            .find_map(|feature| match &feature.definition.operation {
+                FeatureOperation::Joint(joint) => Some((**joint).clone()),
+                _ => None,
+            })
+            .unwrap();
+        typed.alignment = None;
+        let expected = typed.opposed(|id| {
+            let mut occurrences = model.ir.model.occurrences.iter();
+            occurrences.find(|row| row.id == *id)?.transform
+        });
+        let wire = crate::ir_wire::to_value(&model.ir).unwrap();
+        let mut joint = wire["design"]["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["definition"]["operation"]["kind"] == "joint")
+            .unwrap()["definition"]["operation"]["value"]
+            .clone();
+        joint.as_object_mut().unwrap().remove("alignment").unwrap();
+        let read: cadmpeg_ir::design::ops::shared::Joint =
+            serde_json::from_value(joint.clone()).unwrap();
+        assert_eq!(read, typed, "{name}");
+        let occurrences = index(wire["model"]["occurrences"].as_array().unwrap()).unwrap();
+        let sense = if expected.unwrap() {
+            "opposed"
+        } else {
+            "aligned"
+        };
+        assert_eq!(
+            unstated_offset_sense(&joint, &occurrences).unwrap(),
+            sense,
+            "{name}"
+        );
+    }
 }
 
 #[test]

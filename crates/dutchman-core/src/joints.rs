@@ -1273,7 +1273,7 @@ fn export_joint(
                 .is_some_and(|number| number != 0.0)
         })
     {
-        let sense = unstated_offset_sense(joint, occurrences);
+        let sense = unstated_offset_sense(joint, occurrences)?;
         *slot(slot(slot(&mut row, "operands")?, "value")?, "offset_sense")? = json!(sense);
     }
     if !written_notes.is_empty() {
@@ -1284,20 +1284,33 @@ fn export_joint(
 
 /// The frame sense for which cadmpeg states the offset of a joint that states no sense: the one
 /// its placed parts show, else `aligned` (its loss `assembly.joint-offset-assumed`).
-fn unstated_offset_sense(joint: &Value, occurrences: &BTreeMap<&str, &Value>) -> &'static str {
-    let opposed = serde_json::from_value::<cadmpeg_ir::design::ops::shared::Joint>(joint.clone())
-        .ok()
-        .and_then(|joint| {
-            joint.opposed(|id| {
-                let transform = occurrences.get(id.as_str())?.get("transform")?;
-                serde_json::from_value(transform.clone()).ok()
-            })
-        });
-    if opposed == Some(true) {
+///
+/// # Errors
+/// The joint or a placement isn't in cadmpeg's own form. A guess here could put a part on the
+/// wrong side of the joint without a word, so the joint is left out with this reason.
+fn unstated_offset_sense(
+    joint: &Value,
+    occurrences: &BTreeMap<&str, &Value>,
+) -> Result<&'static str, String> {
+    const UNREAD: &str = "the direction of its offset can't be read yet";
+    let joint: cadmpeg_ir::design::ops::shared::Joint =
+        serde_json::from_value(joint.clone()).map_err(|_| UNREAD)?;
+    let unread = std::cell::Cell::new(false);
+    let opposed = joint.opposed(|id| {
+        // An occurrence that is absent or has no placement shows no sense, as in cadmpeg.
+        let transform = occurrences.get(id.as_str())?.get("transform")?;
+        let transform = serde_json::from_value(transform.clone()).ok();
+        unread.set(unread.get() || transform.is_none());
+        transform
+    });
+    if unread.get() {
+        return Err(UNREAD.to_owned());
+    }
+    Ok(if opposed == Some(true) {
         "opposed"
     } else {
         "aligned"
-    }
+    })
 }
 
 /// The name of a Fusion joint option, and whether it is about one freedom of several: cadmpeg
