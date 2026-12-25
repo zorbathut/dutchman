@@ -14251,6 +14251,11 @@ mod tests {
     }
 
     /// The joints of three real designs, against the placements Fusion itself reported for them.
+    ///
+    /// The two aligned files, `offset_minus5` and `angle_minus30`, guard the reading of the offset
+    /// and the angle. The flipped file does not: its frames are opposed, and for those an offset
+    /// along z with an angle reads the same as before cadmpeg #4814. It only shows that such a
+    /// joint closes. None of the files has an offset along x or y.
     #[test]
     fn a_real_joints_offset_and_angle_close_on_fusions_own_placements() {
         let (sin, cos) = 30_f64.to_radians().sin_cos();
