@@ -1698,6 +1698,38 @@ fn revolute_and_slider_joints_are_written_with_their_motion() {
     assert_eq!(kinds, [("revolute", 1), ("rigid", 1)]);
 }
 
+/// Fusion counts the limits of a joint from its angle offset, cadmpeg from where the two frames
+/// coincide (cadmpeg #5006), and SolidCraft from the offset again. So this fails with a cadmpeg
+/// that states them as Fusion stores them, and would fail without the change of the count here.
+#[test]
+fn a_real_joints_range_is_written_from_its_angle_offset() {
+    let _integration_test = crate::parallel_test();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../dutchman-core/tests/fixtures/joint_revolute_angle_offset_limits.f3d");
+    let mut report = dutchman_core::Report::default();
+    let model =
+        dutchman_core::read(dutchman_core::Format::FusionArchive, &path, &mut report).unwrap();
+    let (bytes, _) = written(&model);
+    let design = document(&bytes);
+    let joints = design["assembly"]["joints"].as_array().unwrap();
+    let turns: Vec<&Value> = joints
+        .iter()
+        .filter(|joint| joint["kind"] == "revolute")
+        .collect();
+    let [turn] = turns.as_slice() else {
+        panic!("one revolute joint: {joints:?}")
+    };
+    // The joint turns from -30 to 60 degrees and stands at 25. Its frames are aligned, so
+    // SolidCraft, which turns the second part about the first frame, counts the other way.
+    // Missing limits are no number, and no number passes below.
+    let degrees = |value: &Value| value.as_f64().unwrap_or(f64::NAN).to_degrees();
+    let [low, high] = [0, 1].map(|end| degrees(&turn["limits"][0][end]));
+    let at = degrees(&turn["values"][0]);
+    for (found, expected) in [(low, -60.0), (high, 30.0), (at, -25.0)] {
+        assert!((found - expected).abs() < 1e-6, "{turn}");
+    }
+}
+
 #[test]
 fn a_slider_is_written_with_its_limits() {
     let _integration_test = crate::parallel_test();
