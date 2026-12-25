@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
-use cadmpeg_core::decode::{Companion, Companions};
+use cadmpeg_core::decode::{Companion, CompanionError, Companions};
 
 /// The files beside `input` that the placed components of `model` name, in path order.
 pub(crate) fn component_files(input: &Path, model: &crate::Model) -> Vec<PathBuf> {
@@ -59,39 +59,35 @@ impl Beside {
     }
 
     /// The canonical path of the file that `name` names from `anchor`.
-    fn resolve(&self, anchor: Option<&str>, name: &str) -> Result<PathBuf, String> {
+    fn resolve(&self, anchor: Option<&str>, name: &str) -> Result<PathBuf, CompanionError> {
         let mut parts = Path::new(name).components();
         if !matches!(
             (parts.next(), parts.next()),
             (Some(Component::Normal(_)), None)
         ) {
-            return Err(format!("{name}: is not a plain file name"));
+            return Err(unread("is not a plain file name"));
         }
         let anchor = match (anchor, &self.input) {
             (Some(anchor), _) => PathBuf::from(anchor),
             (None, Some(input)) => input.clone(),
             (None, None) => {
-                return Err(format!(
-                    "{name}: the assembly is not a file on disk, so no file was found beside it"
+                return Err(unread(
+                    "the assembly is not a file on disk, so no file was found beside it",
                 ))
             }
         };
         let folder = anchor.parent().unwrap_or(Path::new(""));
         let joined = folder.join(name);
         joined.canonicalize().or_else(|error| {
-            same_name_other_case(folder, name)
-                .ok_or_else(|| format!("{}: {}", joined.display(), reason(&error)))
+            same_name_other_case(folder, name).ok_or_else(|| CompanionError::from(error))
         })
     }
 }
 
-/// `error` in words. Each system words a missing file differently, so that one is ours.
-fn reason(error: &std::io::Error) -> String {
-    if error.kind() == std::io::ErrorKind::NotFound {
-        "no such file".to_owned()
-    } else {
-        error.to_string()
-    }
+/// Why a file is not read. cadmpeg puts the file's name before the reason, and a reason can reach
+/// a report, so it holds no path of this computer.
+fn unread(reason: &str) -> CompanionError {
+    CompanionError::Unread(reason.to_owned())
 }
 
 /// The one file in `folder` whose name is `name` apart from letter case: Alibre files copied from
@@ -114,29 +110,28 @@ fn same_name_other_case(folder: &Path, name: &str) -> Option<PathBuf> {
 }
 
 impl Companions for Beside {
-    fn locate(&self, anchor: Option<&str>, path: &str) -> Result<String, String> {
+    fn locate(&self, anchor: Option<&str>, path: &str) -> Result<String, CompanionError> {
         Ok(self.resolve(anchor, path)?.to_string_lossy().into_owned())
     }
 
-    fn open(&self, anchor: Option<&str>, path: &str, max_bytes: u64) -> Result<Companion, String> {
+    fn open(
+        &self,
+        anchor: Option<&str>,
+        path: &str,
+        max_bytes: u64,
+    ) -> Result<Companion, CompanionError> {
         let resolved = self.resolve(anchor, path)?;
-        let shown = resolved.display();
-        let file = File::open(&resolved).map_err(|error| format!("{shown}: {}", reason(&error)))?;
-        if !file
-            .metadata()
-            .map_err(|error| format!("{shown}: {error}"))?
-            .is_file()
-        {
-            return Err(format!("{shown}: is not a file"));
+        let file = File::open(&resolved)?;
+        if !file.metadata()?.is_file() {
+            return Err(unread("is not a file"));
         }
         let mut bytes = Vec::new();
         file.take(max_bytes.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .map_err(|error| format!("{shown}: {error}"))?;
+            .read_to_end(&mut bytes)?;
         if bytes.len() as u64 > max_bytes {
-            return Err(format!(
-                "{shown} exceeds the remaining input budget of {max_bytes} bytes"
-            ));
+            return Err(CompanionError::Unread(format!(
+                "exceeds the remaining input budget of {max_bytes} bytes"
+            )));
         }
         Ok(Companion {
             id: resolved.to_string_lossy().into_owned(),
@@ -175,19 +170,27 @@ mod tests {
     fn a_missing_file_is_reported_as_not_found() {
         let dir = folder();
         let beside = Beside::new(&dir.path().join("asm.AD_ASM"));
-        let reason = beside.open(None, "Gone.AD_PRT", 100).unwrap_err();
-        assert!(reason.ends_with("Gone.AD_PRT: no such file"), "{reason}");
+        // cadmpeg tries the next extension only for this answer.
+        assert_eq!(
+            beside.open(None, "Gone.AD_PRT", 100).unwrap_err(),
+            CompanionError::NotFound
+        );
+        assert_eq!(
+            beside.locate(None, "Gone.AD_PRT").unwrap_err(),
+            CompanionError::NotFound
+        );
     }
 
     #[test]
-    fn a_missing_file_is_worded_the_same_on_every_system() {
-        let windows = std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "The system cannot find the file specified.",
-        );
-        assert_eq!(reason(&windows), "no such file");
-        let other = std::io::Error::other("the disk is busy");
-        assert_eq!(reason(&other), "the disk is busy");
+    fn a_folder_named_like_a_part_is_unread_not_missing() {
+        let dir = folder();
+        std::fs::create_dir(dir.path().join("Folder.AD_PRT")).unwrap();
+        let beside = Beside::new(&dir.path().join("asm.AD_ASM"));
+        // Some systems refuse to open a folder and others open it: neither says it is missing.
+        assert!(matches!(
+            beside.open(None, "Folder.AD_PRT", 100),
+            Err(CompanionError::Unread(_))
+        ));
     }
 
     #[test]
@@ -201,15 +204,27 @@ mod tests {
     fn refuses_paths_and_oversize_files() {
         let dir = folder();
         let beside = Beside::new(&dir.path().join("asm.AD_ASM"));
-        assert!(beside.open(None, "../Box.AD_PRT", 100).is_err());
-        assert!(beside.open(None, "sub/Box.AD_PRT", 100).is_err());
-        let reason = beside.open(None, "Box.AD_PRT", 4).unwrap_err();
-        assert!(reason.contains("exceeds"), "{reason}");
+        for (name, max_bytes, says) in [
+            ("../Box.AD_PRT", 100, "plain file name"),
+            ("sub/Box.AD_PRT", 100, "plain file name"),
+            ("Box.AD_PRT", 4, "exceeds"),
+        ] {
+            let error = beside.open(None, name, max_bytes).unwrap_err();
+            assert!(
+                matches!(&error, CompanionError::Unread(reason) if reason.contains(says)),
+                "{error}"
+            );
+            // The reason can reach a report, so it does not say where the files are.
+            assert!(!error.to_string().contains(&*dir.path().to_string_lossy()));
+        }
     }
 
     #[test]
     fn an_assembly_that_is_not_on_disk_finds_nothing() {
         let beside = Beside::new(Path::new("not-on-disk.AD_ASM"));
-        assert!(beside.open(None, "Box.AD_PRT", 100).is_err());
+        assert!(matches!(
+            beside.open(None, "Box.AD_PRT", 100),
+            Err(CompanionError::Unread(_))
+        ));
     }
 }
