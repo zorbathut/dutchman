@@ -2130,26 +2130,22 @@ fn split_bodies(source: &Value, definition: &Value, ctx: &mut Context) -> Result
     }
     // The outputs leave out a piece that a later feature changes or consumes; the bodies of the
     // split's own result state do not.
-    let pieces = if all {
-        let changed = ctx
-            .arena("feature_result_topologies")
-            .iter()
-            .filter(|state| {
-                state.get("output_of").is_some() && state.get("output_of") == source.get("id")
-            })
-            .filter_map(|state| state.get("members").and_then(Value::as_array))
-            .flatten()
-            .filter(|member| member.get("kind").and_then(Value::as_str) == Some("body"))
-            .filter_map(|member| member.get("id").and_then(Value::as_str));
-        outputs
-            .iter()
-            .map(String::as_str)
-            .chain(changed)
-            .collect::<std::collections::BTreeSet<_>>()
-            .len()
-    } else {
-        outputs.len()
-    };
+    let changed = ctx
+        .arena("feature_result_topologies")
+        .iter()
+        .filter(|state| {
+            state.get("output_of").is_some() && state.get("output_of") == source.get("id")
+        })
+        .filter_map(|state| state.get("members").and_then(Value::as_array))
+        .flatten()
+        .filter(|member| member.get("kind").and_then(Value::as_str) == Some("body"))
+        .filter_map(|member| member.get("id").and_then(Value::as_str));
+    let mut results: std::collections::BTreeSet<String> = outputs
+        .iter()
+        .cloned()
+        .chain(changed.map(str::to_owned))
+        .collect();
+    let pieces = if all { results.len() } else { outputs.len() };
     let sides: Vec<Option<bool>> = outputs
         .iter()
         .map(|body| side(ctx, body, origin, normal))
@@ -2202,13 +2198,19 @@ fn split_bodies(source: &Value, definition: &Value, ctx: &mut Context) -> Result
     if unproven {
         ctx.topological_replay_required = true;
     }
+    // The one body the selection names, in whichever form it does.
+    let picked = selected_id(selection).or_else(|| match members(selection).ok()?.as_slice() {
+        [id] => id.as_str(),
+        _ => None,
+    });
     let beyond = unproven
-        && selected_id(selection)
+        && picked
             .zip(tool.pointer("/value/value"))
             .and_then(|(body, faces)| {
                 super::face_profile::plane_cuts_beyond(source, faces, body, (origin, normal), ctx)
             })
             == Some(true);
+    results.extend(picked.map(str::to_owned));
     // Only one piece can be named, so which it is has to be sure.
     let base = cut
         .filter(|_| !all || pieces == 2)
@@ -2253,7 +2255,7 @@ fn split_bodies(source: &Value, definition: &Value, ctx: &mut Context) -> Result
         json!({"body": target, "plane": plane, "body_names": [piece]}),
     );
     if let Some(id) = out.get("id").and_then(Value::as_u64).filter(|_| beyond) {
-        ctx.splits_beyond_tool.insert(id);
+        ctx.splits_beyond_tool.insert(id, results);
     }
     if let (Some(given), Some(feature)) = (given_name, out.get("id").and_then(Value::as_u64)) {
         ctx.split_names.push(super::SplitName {
@@ -2943,11 +2945,17 @@ mod tests {
         let mut wavy = along(30.0, 10.0, 20.0);
         wavy["curve_kind"] = json!("nurbs");
         assert!(!plain(wavy));
-        // Another body's edge says nothing, nor does a state that may not be the one right
-        // before the split.
+        // Another body's edge says nothing.
         let mut beyond = input(tool(), along(30.0, 10.0, 20.0));
         assert_eq!(judged(&beyond, &["tool"], "other"), Some(false));
+        // An edge of another body that could not be sampled hides nothing here. Its face is
+        // owned but no member of the state.
         beyond["shell_complete"] = json!(false);
+        let unread = json!({"face": "unread", "body": "other"});
+        beyond["face_owners"].as_array_mut().unwrap().push(unread);
+        assert_eq!(judged(&beyond, &["tool"], "before"), Some(true));
+        // A splitting face with such an edge has no known boundary.
+        beyond["faces"] = json!(["second", "side"]);
         assert_eq!(judged(&beyond, &["tool"], "before"), None);
         // A hole of the face cuts nothing.
         let holed = |y: f64| {

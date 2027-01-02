@@ -459,16 +459,27 @@ pub(crate) fn compare(stored: &StoredStep, replayed: &[Replayed]) -> Agreement {
     }
 }
 
-/// Whether comparing a replay with `stored` can show that the step made a wrong body: the state
-/// holds the step's own changes, and [`compare`] can tell one of its bodies from another.
-pub(crate) fn can_differ(stored: &StoredStep) -> bool {
+/// Whether comparing a replay with `stored` can show that a split cut one of its pieces `made`
+/// too far: the state holds the step's own changes, and each piece is known well enough to see
+/// that the replay's is smaller. A box the body only stays inside never shows that. Where the
+/// state does not hold every piece by its id, all of its bodies have to be known that well.
+pub(crate) fn can_differ(stored: &StoredStep, made: &std::collections::BTreeSet<String>) -> bool {
+    let shows_less = |body: &MeasuredBody| {
+        let reached = body.bounds.as_ref().is_some_and(|b| b.inner.is_some());
+        reached || body.volume.is_some()
+    };
+    let bodies = &stored.bodies;
+    let is_piece = |body: &&MeasuredBody| made.contains(&body.id);
+    // One id alone is not both sides of a split.
+    let held = made.len() > 1 && bodies.iter().filter(is_piece).count() == made.len();
     !stored.may_be_short
-        && stored.bodies.len() <= MAX_BODIES
-        && stored.bodies.iter().all(|body| body.pieces <= 1)
-        && stored
-            .bodies
+        && !bodies.is_empty()
+        && bodies.len() <= MAX_BODIES
+        && bodies.iter().all(|body| body.pieces <= 1)
+        && bodies
             .iter()
-            .any(|body| body.bounds.is_some() || body.volume.is_some())
+            .filter(|body| !held || is_piece(body))
+            .all(shows_less)
 }
 
 fn compare_whole(stored: &StoredStep, replayed: &[Replayed]) -> Agreement {

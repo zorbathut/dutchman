@@ -2424,7 +2424,7 @@ impl SolidCraftWriter {
         while matches!(check, Check::Partial(_))
             && (unconfirmed_offset_stop(mapping, &compared.confirmed)
                 || unconfirmed_resize_stop(mapping, &compared.confirmed)
-                || split_beyond_tool_stop(mapping, &compared.confirmed))
+                || split_beyond_tool_stop(mapping, &compared))
         {
             compared = Compared::default();
             check = self.partial_prefix(
@@ -2568,9 +2568,6 @@ impl SolidCraftWriter {
         let mut stepped_back = false;
         // The rows kept because the bodies they leave match the original's finished ones.
         let mut finished: Option<history::Confirmed> = None;
-        // The replay makes only some of the original's bodies, so its final shape refutes no
-        // step and confirms none.
-        let mut fewer_bodies = false;
         // Whether the kept steps end at one after which the replay holds exactly what the source
         // shows, though nothing says that the source shows every body.
         let mut shown = false;
@@ -2621,7 +2618,7 @@ impl SolidCraftWriter {
                     if let Ok(history) = &mut mapping.result {
                         history.stop = Some(format!("{ALL_KEPT}{note}"));
                     }
-                    fewer_bodies = true;
+                    compared.fewer_bodies = true;
                 } else if Self::stop_after_confirmed(mapping, walked.as_ref(), &why) {
                     // The steps up to there were each compared with the source's own state.
                 } else {
@@ -2839,12 +2836,13 @@ impl SolidCraftWriter {
                     // can still show that the prefix is in another place. Steps kept for their
                     // finished bodies have nothing left to compare, and what they lack is what
                     // was left out.
-                    let conflict = if differs.is_none() && finished.is_none() && !fewer_bodies {
-                        let budget = self.timeout;
-                        self.prefix_conflict(model, history, step, &counted, budget)
-                    } else {
-                        None
-                    };
+                    let conflict =
+                        if differs.is_none() && finished.is_none() && !compared.fewer_bodies {
+                            let budget = self.timeout;
+                            self.prefix_conflict(model, history, step, &counted, budget)
+                        } else {
+                            None
+                        };
                     if let Some(why) = calls.refusal() {
                         mapping.result = Err(why.clone());
                         return Ok(Check::Flattened(format!(
@@ -2969,7 +2967,10 @@ impl SolidCraftWriter {
                         history.rest_from = rest;
                     }
                     if let Ok(history) = &mapping.result {
-                        *compared = Compared::of(history, walked.as_ref(), whole);
+                        *compared = Compared {
+                            fewer_bodies: compared.fewer_bodies,
+                            ..Compared::of(history, walked.as_ref(), whole)
+                        };
                         if let Some(rows) = finished {
                             compared.confirmed = rows;
                             compared.finished = true;
@@ -3015,7 +3016,7 @@ impl SolidCraftWriter {
                 }
                 verify::Outcome::Differs(why) => {
                     finished = None;
-                    fewer_bodies = false;
+                    compared.fewer_bodies = false;
                     let why = self.listed_only_reason(model, mapping, &why);
                     if !self.retry_listed_only(model, mapping, &why, report, &mut before_listed)
                         && !self.stop_replay(mapping, &why, report)
@@ -5373,6 +5374,9 @@ struct Compared {
     unsure: Vec<String>,
     /// Whether `confirmed` rests on the original's finished bodies, not on stored states.
     finished: bool,
+    /// Whether the whole replay makes only some of the original's finished bodies, each the same
+    /// as one of them. Its final shape then refutes no step and confirms none.
+    fewer_bodies: bool,
 }
 
 impl Compared {
@@ -5401,6 +5405,7 @@ impl Compared {
             confirmed,
             unsure: unsure.into_iter().map(|(_, why)| why.clone()).collect(),
             finished: false,
+            fewer_bodies: false,
         }
     }
 }
@@ -5673,21 +5678,18 @@ fn unconfirmed_resize_stop(
 }
 
 /// Cuts the history before its first split that cuts more than the source did and that no stored
-/// body can show. False when it has none, or when every step is kept: then the original's
-/// finished bodies follow the split.
-fn split_beyond_tool_stop(
-    mapping: &mut history::Mapping,
-    confirmed: &std::collections::BTreeSet<usize>,
-) -> bool {
+/// body can show. False when it has none, or when every step is kept because each body they make
+/// was compared with the original's finished ones.
+fn split_beyond_tool_stop(mapping: &mut history::Mapping, compared: &Compared) -> bool {
     let stop = mapping
         .result
         .as_ref()
         .ok()
         .filter(|history| {
             let stop = history.stop.as_deref();
-            !stop.is_some_and(|stop| stop.starts_with(ALL_KEPT))
+            !(compared.fewer_bodies && stop.is_some_and(|stop| stop.starts_with(ALL_KEPT)))
         })
-        .and_then(|history| history.first_split_beyond_tool(confirmed));
+        .and_then(|history| history.first_split_beyond_tool(&compared.confirmed));
     let Some((row, why)) = stop else {
         return false;
     };

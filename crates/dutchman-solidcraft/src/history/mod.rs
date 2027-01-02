@@ -195,10 +195,13 @@ pub(crate) struct History {
     /// narrowed far on the word of the stored states alone. So each stays only where a comparison
     /// confirmed the bodies ([`History::first_input_resize`]).
     pub(crate) input_resizes: BTreeSet<u64>,
-    /// Ids of the splits by flat faces whose plane also cuts the body where the faces do not
-    /// reach. SolidCraft splits by the whole plane, so a partial history keeps one only where a
-    /// stored state can show the result ([`History::first_split_beyond_tool`]).
-    pub(crate) splits_beyond_tool: BTreeSet<u64>,
+    /// The splits by flat faces whose plane also cuts the body where the faces do not reach, by
+    /// feature id, each with the source ids of the body it splits and of the pieces it makes.
+    /// SolidCraft splits by the whole plane, so a partial history keeps one only where a stored
+    /// state can show the result ([`History::first_split_beyond_tool`]). Where such a state is
+    /// stored but its comparison runs out of time, the split stays unconfirmed, so that the
+    /// result does not depend on how fast SolidCraft answers.
+    pub(crate) splits_beyond_tool: BTreeMap<u64, BTreeSet<String>>,
     /// Source features that became SolidCraft features or needed none.
     pub(crate) mapped: usize,
     /// Of those, the ones that needed no feature: a component insert, a joint, a default plane.
@@ -1178,17 +1181,16 @@ impl History {
         self.features.iter().find_map(|feature| {
             let id = feature.get("id").and_then(Value::as_u64)?;
             let row = *self.sources.get(&id)?;
-            let settled = || {
-                confirmed.range(row..).next().is_some()
-                    || steps.iter().any(|(_, later)| {
-                        *later >= row
-                            && self
-                                .stored_states
-                                .get(later)
-                                .is_some_and(crate::verify::states::can_differ)
-                    })
-            };
-            if !self.splits_beyond_tool.contains(&id) || settled() {
+            let made = self.splits_beyond_tool.get(&id)?;
+            let settled = confirmed.range(row..).next().is_some()
+                || steps.iter().any(|(_, later)| {
+                    *later >= row
+                        && self
+                            .stored_states
+                            .get(later)
+                            .is_some_and(|stored| crate::verify::states::can_differ(stored, made))
+                });
+            if settled {
                 return None;
             }
             let name = feature.get("name").and_then(Value::as_str).unwrap_or("?");
@@ -2230,7 +2232,7 @@ pub(crate) struct Context<'a> {
     /// See [`History::input_resizes`].
     input_resizes: BTreeSet<u64>,
     /// See [`History::splits_beyond_tool`].
-    splits_beyond_tool: BTreeSet<u64>,
+    splits_beyond_tool: BTreeMap<u64, BTreeSet<String>>,
     /// The source bodies the history makes under their own names: (CADIR body id, name).
     named_bodies: Vec<(String, String)>,
     /// Body identities two bodies have until a later join, with the timeline ordinal of the
@@ -2461,7 +2463,7 @@ impl<'a> Context<'a> {
             offset_cylinders: Vec::new(),
             native_loft_replay_required: false,
             input_resizes: BTreeSet::new(),
-            splits_beyond_tool: BTreeSet::new(),
+            splits_beyond_tool: BTreeMap::new(),
             named_bodies: Vec::new(),
             shared_ids: Vec::new(),
             made_alone: BTreeMap::new(),

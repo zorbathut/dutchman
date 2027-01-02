@@ -357,7 +357,12 @@ pub(super) mod tests {
                 json!({"id": 3, "type": "fillet", "name": "Fillet"}),
             ],
             sources: BTreeMap::from([(1, 0), (2, 1), (3, 2)]),
-            splits_beyond_tool: BTreeSet::from([2]),
+            splits_beyond_tool: BTreeMap::from([(
+                2,
+                ["synthetic:body#1", "synthetic:body#2"]
+                    .map(str::to_owned)
+                    .into(),
+            )]),
             stored_states: BTreeMap::from([(row, step)]),
             ..History::default()
         };
@@ -375,12 +380,48 @@ pub(super) mod tests {
         let mut cut = with(2, step.clone());
         cut.features.pop();
         assert_eq!(refused(&cut, &[]), Some(1));
+        // Where the source stores the bodies the kept steps end with, that comparison decides.
+        let mut ended = with(0, step.clone());
+        let end = StoredBody {
+            lengths: None,
+            center: [5.0; 3],
+            exact: false,
+            volume: None,
+            faces: None,
+        };
+        ended.stored_bodies.insert(3, vec![end]);
+        assert_eq!(refused(&ended, &[]), None);
+        // A body that is not known to reach anywhere can't show that the replay's is smaller,
+        // and a measured one beside the pieces says nothing about them.
+        let mut outer = step.clone();
+        outer.bodies[0].bounds.as_mut().unwrap().inner = None;
+        assert_eq!(refused(&with(1, outer.clone()), &[]), Some(1));
+        outer.bodies[0].volume = Some((1000.0, 1e-3));
+        assert_eq!(refused(&with(1, outer), &[]), None);
+        let beside = |measured: [bool; 3]| {
+            let mut state = step.clone();
+            let body = state.bodies.remove(0);
+            for (n, measured) in measured.into_iter().enumerate() {
+                let mut body = body.clone();
+                body.id = format!("synthetic:body#{}", n + 1);
+                body.bounds = body.bounds.filter(|_| measured);
+                state.bodies.push(body);
+            }
+            with(1, state)
+        };
+        assert_eq!(refused(&beside([false, true, true]), &[]), Some(1));
+        assert_eq!(refused(&beside([true, false, true]), &[]), Some(1));
+        assert_eq!(refused(&beside([true, true, false]), &[]), None);
+        // Without the ids of both pieces, every body has to be known.
+        let mut unnamed = beside([true, true, false]);
+        unnamed.splits_beyond_tool = BTreeMap::from([(2, BTreeSet::new())]);
+        assert_eq!(refused(&unnamed, &[]), Some(1));
         // States in which no difference would count, unless one was found to match.
         let mut short = step.clone();
         short.may_be_short = true;
         let mut pieces = step.clone();
         pieces.bodies[0].pieces = 2;
-        let mut unmeasured = step;
+        let mut unmeasured = step.clone();
         unmeasured.bodies[0].bounds = None;
         for state in [short, pieces, unmeasured] {
             let history = with(1, state);

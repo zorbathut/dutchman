@@ -2901,6 +2901,15 @@ impl<'a> StateIndex<'a> {
     pub fn input_topology(&self, feature: &str) -> Option<Value> {
         input_topology_in(self, feature, None)
     }
+    /// Whether the state [`Self::input_topology`] samples is the one right before `feature`.
+    /// Says nothing about faces or edges that could not be sampled.
+    pub fn input_is_right_before(&self, feature: &str) -> bool {
+        self.outputs
+            .places
+            .get(feature)
+            .zip(input_evaluation(self, feature, None))
+            .is_some_and(|(place, evaluation)| stands_right_before(place, evaluation))
+    }
     /// Sample the model immediately after a feature, without crossing a body change.
     #[cfg(test)]
     fn result_topology(&self, feature: &str) -> Option<Value> {
@@ -4090,6 +4099,19 @@ pub(super) fn blend_input(ir: &CadIr, feature: &str) -> Option<Value> {
     StateIndex::new(ir).blend_input(feature)
 }
 
+/// Whether `evaluation` is the current state right before the feature at `place`, not an earlier
+/// one that is merely the nearest.
+fn stands_right_before(place: &Place<'_>, evaluation: &Evaluation) -> bool {
+    evaluation.scope == place.scope.definition
+        && evaluation.configuration == place.scope.active_configuration
+        && evaluation.status == EvaluationStatus::Current
+        && (evaluation.of == Evaluated::State(place.before.clone())
+            || place.input_after.as_ref().is_some_and(|previous| {
+                evaluation.of
+                    == Evaluated::State(Position::After(Member::Feature(previous.clone())))
+            }))
+}
+
 fn input_topology_in(
     index: &StateIndex<'_>,
     feature: &str,
@@ -4117,14 +4139,7 @@ fn input_topology_in(
             return None;
         }
     }
-    let proven_shell_input = evaluation.scope == place.scope.definition
-        && evaluation.configuration == place.scope.active_configuration
-        && evaluation.status == cadmpeg_ir::design::evaluation::EvaluationStatus::Current
-        && (evaluation.of == Evaluated::State(place.before.clone())
-            || place.input_after.as_ref().is_some_and(|previous| {
-                evaluation.of
-                    == Evaluated::State(Position::After(Member::Feature(previous.clone())))
-            }));
+    let proven_shell_input = stands_right_before(place, evaluation);
     let complete_face_count = state.state.records().faces.len();
     let omits = index.hides(evaluation, &state);
     let mut state = index.sampled_input(&state)?;

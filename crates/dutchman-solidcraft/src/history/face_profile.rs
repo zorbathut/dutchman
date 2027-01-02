@@ -1674,7 +1674,7 @@ const CROSSINGS: usize = 1024;
 /// those faces reaches: a straight edge the body has right before the step crosses the plane
 /// outside all of them, or in a hole. An edge that lies in the plane, ends on it, or crosses it
 /// on a face's boundary shows nothing, and a curved edge is not judged. `None` when the state
-/// right before the step is not known whole.
+/// right before the step is not stored, or a splitting face could not be read whole there.
 pub(super) fn plane_cuts_beyond(
     feature: &Value,
     value: &Value,
@@ -1682,11 +1682,18 @@ pub(super) fn plane_cuts_beyond(
     plane: (V3, V3),
     ctx: &Context,
 ) -> Option<bool> {
-    let input = ctx.states()?.input_topology(feature.get("id")?.as_str()?)?;
+    let id = feature.get("id")?.as_str()?;
+    let states = ctx.states()?;
+    // An earlier state that is merely the nearest one can hold edges the body has lost since.
+    if !states.input_is_right_before(id) {
+        return None;
+    }
+    let input = states.input_topology(id)?;
     crosses_beyond(&input, feature, value, body, plane, ctx)
 }
 
-/// [`plane_cuts_beyond`], from the sampled state `input`.
+/// [`plane_cuts_beyond`], from the sampled state `input`. An edge it lacks can only hide a
+/// crossing. A splitting face with such an edge is no member of the state, so it is refused.
 pub(super) fn crosses_beyond(
     input: &Value,
     feature: &Value,
@@ -1695,10 +1702,6 @@ pub(super) fn crosses_beyond(
     (origin, normal): (V3, V3),
     ctx: &Context,
 ) -> Option<bool> {
-    // An earlier state that is merely the nearest one can hold edges the body has lost since.
-    if input.get("shell_complete")?.as_bool() != Some(true) {
-        return None;
-    }
     let rows = |key: &str| input.get(key).and_then(Value::as_array);
     let own: std::collections::BTreeSet<&str> = rows("face_owners")?
         .iter()

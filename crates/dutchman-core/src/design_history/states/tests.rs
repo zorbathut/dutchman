@@ -386,6 +386,20 @@ fn the_input_topology_of_a_feature_is_the_state_stored_before_it() {
     assert!(input_topology(&ir, &feature_id(1)).is_none());
 }
 
+#[test]
+fn an_input_state_from_before_an_earlier_step_is_not_right_before_the_feature() {
+    let ir = history(|earlier, _| vec![state(1, 1, earlier)]);
+    assert!(super::StateIndex::new(&ir).input_is_right_before(&feature_id(2)));
+    // The same state at the start of the timeline is the nearest one, but step 1 came since.
+    let mut wire = crate::ir_wire::to_value(&ir).unwrap();
+    let root = wire["design"]["scopes"][0]["roots"][0].clone();
+    wire["design"]["evaluations"][0]["of"]["value"] = json!({"kind": "start", "value": root});
+    let ir = crate::ir_wire::from_value(wire).unwrap();
+    let index = super::StateIndex::new(&ir);
+    assert!(index.input_topology(&feature_id(2)).is_some());
+    assert!(!index.input_is_right_before(&feature_id(2)));
+}
+
 /// A history reader's view differs from the whole document in the records of the states only.
 #[test]
 fn the_view_without_states_leaves_out_nothing_else() {

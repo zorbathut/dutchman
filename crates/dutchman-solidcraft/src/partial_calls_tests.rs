@@ -288,9 +288,25 @@ impl SolidCraftEvaluator for Cubes {
 
 /// What the check makes of a whole history of one extrude whose replay differs as `why` says.
 fn differing(original: &[f64], made: &[f64], why: &str) -> (Check, history::Mapping) {
-    let (model, step, mut mapping) = stopped(&["sketch", "extrude"]);
+    differing_steps(&["sketch", "extrude"], false, original, made, why)
+}
+
+/// The same for a history of `kinds`. `beyond`: the last step stands for a split whose plane
+/// cuts the body beyond the splitting face.
+fn differing_steps(
+    kinds: &[&str],
+    beyond: bool,
+    original: &[f64],
+    made: &[f64],
+    why: &str,
+) -> (Check, history::Mapping) {
+    let (model, step, mut mapping) = stopped(kinds);
     if let Ok(history) = &mut mapping.result {
         history.stop = None;
+        if beyond {
+            let last = history.features.last().unwrap()["id"].as_u64().unwrap();
+            history.splits_beyond_tool.insert(last, Default::default());
+        }
     }
     let host = Arc::new(Cubes {
         original: original.to_vec(),
@@ -370,6 +386,28 @@ fn an_original_that_opens_as_a_shell_leaves_the_steps_unchecked() {
         panic!("{check:?}");
     };
     assert!(why.contains("does not open as a closed solid"), "{why}");
+}
+
+/// Keeping every step says something of a split only where the finished bodies were compared.
+#[test]
+fn a_split_beyond_its_tool_goes_when_every_step_stays_uncompared() {
+    let steps = ["sketch", "extrude", "extrude"];
+    let left = |mapping: &history::Mapping| {
+        let features = &mapping.result.as_ref().unwrap().features;
+        let extrudes = features.iter().filter(|row| row["type"] == "extrude");
+        extrudes.count()
+    };
+    let open = "the original geometry cannot be compared with: SolidCraft gives 0 of its 1 solids \
+                a volume; the others open as empty shells; keeping the original geometry";
+    for beyond in [false, true] {
+        let (check, mapping) = differing_steps(&steps, beyond, &[0.0], &[0.0], open);
+        assert_eq!(left(&mapping), if beyond { 1 } else { 2 }, "{check:?}");
+        let said = format!("{check:?}").contains("ends before part of the body");
+        assert_eq!(said, beyond, "{check:?}");
+    }
+    let some = "1 bodies replayed, 3 expected";
+    let (check, mapping) = differing_steps(&steps, true, &[0.0, 50.0, 100.0], &[50.0], some);
+    assert_eq!(left(&mapping), 2, "{check:?}");
 }
 
 /// A whole history of `kinds` whose rows the source lists as mapped, checked against `host`
