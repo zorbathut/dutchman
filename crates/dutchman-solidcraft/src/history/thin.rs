@@ -185,11 +185,17 @@ pub(super) fn map(feature: &Value, ctx: &Context) -> Result<Option<Thin>, String
         .get(&typed.sketch)
         .ok_or("the thin extrude sketch is not mapped yet")?;
     let mut curves = Vec::new();
+    let mut links = Vec::new();
     for entity in &typed.entities {
+        let name = entity.as_str().ok_or_else(|| refusal("profile/curves"))?;
         let curve = mapped
-            .curve(entity.as_str().ok_or_else(|| refusal("profile/curves"))?)
+            .curve(name)
             .ok_or("the thin extrude curve is not mapped yet")?;
         curves.extend(curve.ids());
+        links.push(side::Link {
+            curve,
+            clockwise: curve.kind == "arc" && runs_clockwise(ctx, name),
+        });
     }
     if curves.is_empty() {
         return Err("the thin extrude selects no curves".to_owned());
@@ -213,10 +219,10 @@ pub(super) fn map(feature: &Value, ctx: &Context) -> Result<Option<Thin>, String
                 .pointer("/value/side/kind")
                 .and_then(Value::as_str)
                 .ok_or("the thin-wall side is not resolved")?;
-            // SolidCraft's two one-sided walls are side1 (inside) and side2 (outside); along
-            // an open chain they are the left and right of its direction. The rebuilt body is
-            // checked against the stored one, so a wall on the wrong side does not pass.
-            fields.insert("side".into(), json!(thin_side(side)?));
+            // The check against the stored bodies does not settle the side: a wall on the other
+            // side can have the same volume, or differ by less than the check can tell.
+            let side = side::written(side, &links, mapped)?;
+            fields.insert("side".into(), json!(side));
             fields.insert(
                 "thickness".into(),
                 json!(mm(thickness.pointer("/value/value"), true)?),
@@ -838,17 +844,19 @@ fn typed_profile(profile: Option<&Value>) -> TypedProfile {
     curves.map_or(TypedProfile::Other, TypedProfile::Curves)
 }
 
-/// SolidCraft's side for a one-sided thin wall. Its two one-sided walls are side1 (inside)
-/// and side2 (outside); along an open chain they are the left and right of its direction.
-/// The rebuilt body is checked against the stored one, so a wall on the wrong side does not
-/// pass.
-fn thin_side(side: &str) -> Result<&'static str, String> {
-    match side {
-        "inside" | "left" => Ok("inside"),
-        "outside" | "right" => Ok("outside"),
-        _ => Err(format!("the thin-wall side {side} is not supported yet")),
-    }
+/// Whether the source states an arc whose angles run clockwise from its start to its end.
+fn runs_clockwise(ctx: &Context, entity: &str) -> bool {
+    let angle = |key: &str| {
+        ctx.row("sketch_entities", entity)?
+            .pointer(&format!("/geometry/{key}"))?
+            .as_f64()
+    };
+    angle("start_angle")
+        .zip(angle("end_angle"))
+        .is_some_and(|(start, end)| end < start)
 }
+
+mod side;
 
 #[cfg(test)]
 mod region_tests;
@@ -1304,15 +1312,6 @@ mod tests {
             .err()
             .unwrap()
             .contains("operation kind is not supported yet"));
-    }
-
-    #[test]
-    fn one_sided_walls_map_left_and_right_to_solidcraft_sides() {
-        assert_eq!(thin_side("left"), Ok("inside"));
-        assert_eq!(thin_side("right"), Ok("outside"));
-        assert_eq!(thin_side("inside"), Ok("inside"));
-        assert_eq!(thin_side("outside"), Ok("outside"));
-        assert!(thin_side("middle").is_err());
     }
 
     #[test]

@@ -2,6 +2,8 @@
 //!
 //! Each loop gives a wall of its own. The inner loop is not a hole of the outer one: its
 //! outside wall grows away from its own middle, exactly as it would with no loop around it.
+//!
+//! And thin extrudes of picked curves that form an open chain.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use std::f64::consts::PI;
@@ -177,10 +179,18 @@ fn thin_model(loops: &[Loop; 2], thickness: &Value) -> Model {
         let key = curves.len() as u32 + 1;
         curves.extend(shape.curves(key));
     }
+    thin_model_along(curves, None, thickness)
+}
+
+/// A thin extrude of a sketch that holds `curves`, along `picks` or the whole sketch.
+fn thin_model_along(curves: Vec<Value>, picks: Option<Vec<Value>>, thickness: &Value) -> Model {
     let mut extrude = common::extrude(1, Some(common::blind(HEIGHT)), common::new_body());
     // A thin extrude states whether it runs against the sketch normal.
     extrude["value"]["direction"]["reversed"] = common::lit(json!(false));
     extrude["value"]["output"]["body"] = json!({"kind":"thin","thickness":thickness});
+    if let Some(picks) = picks {
+        extrude["value"]["profile"]["picks"]["value"] = json!(picks);
+    }
     let base = Model {
         ir: cadmpeg_ir::examples::unit_cube().unwrap().into(),
         fidelity: None,
@@ -329,6 +339,84 @@ fn a_thin_extrude_of_nested_loops_replays_as_one_exact_wall_per_loop() {
                     wall.typed
                 );
             }
+        }
+    }
+}
+
+/// A 1 mm wall on the left or right of an L that runs 10 mm along x and turns clockwise.
+fn clockwise_corner(side: &str) -> Model {
+    let curves = vec![
+        common::line(1, 1, [0.0, 0.0], [10.0, 0.0]),
+        common::line(1, 2, [10.0, 0.0], [10.0, -10.0]),
+    ];
+    let picks = curves
+        .iter()
+        .map(|curve| json!({"target":{"kind":"sketch_entity","value":curve["id"]}}))
+        .collect();
+    let wall = json!({"kind":"one_side","value":{
+        "side":{"kind":side},"value":common::lit(json!(1.0))}});
+    thin_model_along(curves, Some(picks), &wall)
+}
+
+#[test]
+fn a_wall_beside_a_clockwise_open_chain_is_written_for_the_side_the_chain_bends_to() {
+    let _integration_test = crate::parallel_test();
+    for (side, written) in [("left", "outside"), ("right", "inside")] {
+        let (output, report) = write(&clockwise_corner(side));
+        assert!(
+            report
+                .outcome()
+                .unwrap()
+                .features
+                .iter()
+                .all(|f| f.status == FeatureStatus::Mapped),
+            "{side}: {:?}",
+            report.outcome()
+        );
+        let document = document(&output);
+        let extrude = document["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["type"] == "extrude")
+            .unwrap();
+        assert_eq!(extrude["thin"]["side"], written, "{side}");
+    }
+}
+
+#[test]
+fn a_wall_beside_a_clockwise_open_chain_replays_on_the_stated_side() {
+    let _integration_test = crate::parallel_test();
+    let Some(cli) = solidcraft() else {
+        return;
+    };
+    if !replays_thin(&cli) {
+        return;
+    }
+    let evaluator = CliEvaluator::new(cli);
+    // Left of the chain is outside its corner, right is inside it.
+    for (side, low, high, area) in [
+        ("left", [0.0, -10.0], [11.0, 1.0], 21.0),
+        ("right", [0.0, -10.0], [10.0, 0.0], 19.0),
+    ] {
+        let (output, _) = write(&clockwise_corner(side));
+        let measured = evaluator
+            .evaluate(&output, Duration::from_secs(120), "thin-corner")
+            .unwrap();
+        let [body] = measured["bodies"].as_array().unwrap().as_slice() else {
+            panic!("{side}: {measured}");
+        };
+        let near = |value: &Value, expected: f64| (value.as_f64().unwrap() - expected).abs() < 1e-6;
+        assert!(
+            near(&body["volume_mm3"], area * HEIGHT),
+            "{side}: {measured}"
+        );
+        for axis in 0..2 {
+            assert!(
+                near(&body["bbox"]["min"][axis], low[axis])
+                    && near(&body["bbox"]["max"][axis], high[axis]),
+                "{side}: {measured}"
+            );
         }
     }
 }
