@@ -981,6 +981,10 @@ component. Where that sketch was when it was picked comes from one of two source
 The sketch goes into the part at that position, and where the design shows the components doesn't
 count. The axis of a revolve is a line of a sketch in the same component, and moves with the sketch.
 
+The sections and the path of a loft or a sweep can be sketches of several other components. cadmpeg
+names their components only when none has moved since, so each sketch gets its position from the
+named occurrences. A loft or sweep stops when the part holds one of these sketches elsewhere.
+
 - The position is one in the component that the step belongs to. When that isn't the part's own, it
   counts only if the step made a face along every line and arc of the profile there (for a revolve,
   a cylinder or flat face about its axis for every line, and the first and last face of a part

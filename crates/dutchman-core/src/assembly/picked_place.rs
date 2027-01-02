@@ -228,6 +228,7 @@ pub(super) fn read(option: &NativeOption) -> Result<Placement3x4, &'static str> 
 /// and its axis name with it. Without the frame, or with a profile that is no sketch,
 /// `definition` stays as it is.
 pub(crate) fn forget(definition: &mut Value) {
+    super::section_place::forget(definition);
     let Some(operation) = definition.pointer_mut("/operation/value") else {
         return;
     };
@@ -308,7 +309,7 @@ fn take_out(operation: &mut Value, option: &str) -> bool {
     stated
 }
 
-fn forget_component(selection: &mut Value) {
+pub(super) fn forget_component(selection: &mut Value) {
     let picks = selection
         .pointer_mut("/picks/value")
         .and_then(Value::as_array_mut);
@@ -440,7 +441,9 @@ pub(crate) fn note_unsplit(ir: &CadIr) -> Option<String> {
         .design
         .features
         .iter()
-        .filter(|feature| stated(feature).is_some())
+        .filter(|feature| {
+            stated(feature).is_some() || !super::section_place::stated(feature).is_empty()
+        })
         .map(|feature| feature.id.as_str().to_owned())
         .collect();
     note(ir, &steps)

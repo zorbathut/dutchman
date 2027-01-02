@@ -11,6 +11,8 @@
 //! before another pose can take their place. It says how the two components lay to one another,
 //! not where either was in the design.
 //!
+//! The sketches of a loft or a sweep each have a place of their own ([`section_place`]).
+//!
 //! When the reader couldn't settle the component, a loss says so, and nothing is stated here. A
 //! step that names a component all the same then stops, as it does where the named occurrences
 //! have no usable place. One that names none takes its sketch from where the components are now.
@@ -25,6 +27,7 @@ use serde_json::{json, Value};
 
 use super::foreign_face::now;
 use super::picked_place::{self, contexts, selections, takes_sketches, OPTION, TOOL_OPTION};
+use super::section_place;
 use crate::placement::{column, Placement3x4};
 
 const CODE: &str = "f3d/feature.design-operand-omitted";
@@ -59,8 +62,28 @@ pub(crate) fn record(ir: &mut CadIr, losses: &[LossNote]) {
         .map(|row| (row.id.as_str(), row))
         .collect();
     let occurrence = |id: &str| serde_json::to_value(occurrences.get(id)?).ok();
+    let sketch_of: BTreeMap<&str, &str> = ir
+        .design
+        .sketch_entities
+        .iter()
+        .map(|entity| (entity.id.as_str(), entity.sketch.as_str()))
+        .collect();
+    let place = |context: &Value| now(context, &occurrence).ok();
     for feature in &mut ir.design.features {
         let holder = match feature.definition.operation {
+            FeatureOperation::Loft(_) | FeatureOperation::Sweep(_) => {
+                let open = [PROFILE_HOLDER, HOLDER];
+                if !open
+                    .iter()
+                    .any(|holder| doubted.contains(&(feature.id.as_str(), *holder)))
+                {
+                    let stated = section_place::state(feature, &sketch_of, &place, &frame);
+                    if let Some(stated) = stated {
+                        feature.definition = stated;
+                    }
+                }
+                continue;
+            }
             FeatureOperation::Extrude(_) => PROFILE_HOLDER,
             FeatureOperation::Revolve(_) | FeatureOperation::Split(_) => HOLDER,
             _ => continue,

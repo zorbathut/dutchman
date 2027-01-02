@@ -24,6 +24,7 @@ mod position_smart;
 mod primitive_frame;
 pub(crate) mod products;
 pub(crate) mod profile_frame;
+mod section_place;
 mod sketch_instance;
 mod slicing;
 mod solidworks;
@@ -5758,6 +5759,17 @@ fn slice(
             } else {
                 proven_picks.get(id).copied()
             };
+            // Each sketch of a loft or a sweep has a place of its own, in the step's component.
+            let sections = stated.get(id).filter(|_| !idle(row) && in_part(row));
+            for (sketch, at) in sections
+                .into_iter()
+                .flat_map(|step| section_place::stated(step))
+            {
+                picked
+                    .entry(sketch.to_owned())
+                    .or_default()
+                    .insert((*id).to_owned(), at);
+            }
             if let Some((feature, at)) = stated.get(id).zip(at_pick) {
                 for sketch in lookup.profile_sketches(feature)? {
                     picked
@@ -6830,6 +6842,10 @@ fn typed_part(
         let drawn = taken.drawn.get(feature.id.as_str());
         picked_place::settle(feature, drawn)?;
         picked_place::settle_planes(feature, &kept)?;
+        section_place::settle(feature, &|sketch| {
+            let there = kept(sketch) && !taken.left_out.contains_key(sketch);
+            there.then(|| carried.get(sketch).copied().unwrap_or(IDENTITY))
+        })?;
         if let Some(row) = taken.datums.get(feature.id.as_str()) {
             *feature = serde_json::from_value(row.clone()).map_err(|err| err.to_string())?;
         }
@@ -12560,6 +12576,19 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("f3d:ProfilePlacement");
+        stand(wire, n, own, target, &[]);
+        assert!(operation(wire, n).to_string().contains("ProfilePlacement"));
+    }
+
+    /// States what the occurrences that the picks of step `n` name give, as [`pick_standing`] does,
+    /// after the reader reported `losses`.
+    fn stand(
+        wire: &mut Value,
+        n: u32,
+        own: f64,
+        target: f64,
+        losses: &[cadmpeg_ir::report::loss::LossNote],
+    ) {
         // `pick_at` names these two.
         let mut file = wire.clone();
         let rows = file["model"]["occurrences"].as_array_mut().unwrap();
@@ -12573,10 +12602,86 @@ mod tests {
             ]);
         }
         let mut ir = crate::ir_wire::from_value(file).unwrap();
-        standing_pick::record(&mut ir, &[]);
+        standing_pick::record(&mut ir, losses);
         let mut file = crate::ir_wire::to_value(&ir).unwrap();
         *operation(wire, n) = operation(&mut file, n).take();
-        assert!(operation(wire, n).to_string().contains("ProfilePlacement"));
+    }
+
+    /// Makes step 1 a loft from the shared square to a sketch of Block. The pick of the square names
+    /// the step's occurrence and that of the square, as in [`pick_at`].
+    fn loft_from_the_square(wire: &mut Value) {
+        use crate::design_history::tests as design;
+        pick_at(wire, 1, [0.0; 3], false);
+        let named = operation(wire, 1)["value"]["profile"].take();
+        let form = |mut profile: Value| {
+            profile["kind"] = json!("profile");
+            json!({"form": profile})
+        };
+        *operation(wire, 1) = json!({"kind": "loft", "value": {
+            "sections": [form(named), form(design::whole_sketch(1))], "cross": [], "guides": [],
+            "shape": {}, "output": design::output(design::new_body()),
+            "native_options": {}, "source_settings": {}}});
+        wire["design"]["evaluations"] = json!([]);
+    }
+
+    #[test]
+    fn the_occurrence_a_loft_section_names_places_its_sketch() {
+        // Of several copies, the one the pick was made in counts.
+        for (shown, own, corner) in [
+            (&[38.0][..], 38.0, -8.0),
+            (&[538.0, 938.0], 538.0, -508.0),
+            (&[538.0, 938.0], 938.0, -908.0),
+        ] {
+            let part = shared_square_part(0.0, shown, true, |wire| {
+                loft_from_the_square(wire);
+                stand(wire, 1, own, 30.0, &[]);
+                assert!(operation(wire, 1).to_string().contains("section_place"));
+            });
+            assert!(takes(&part, 1), "{shown:?}");
+            let step = serde_json::to_string(&part.ir.design.features).unwrap();
+            assert!(!step.contains("section_place"), "{step}");
+            assert_corner(&part, [corner, 0.0, 0.0]);
+        }
+    }
+
+    #[test]
+    fn a_loft_section_that_the_part_holds_elsewhere_keeps_its_component() {
+        use crate::design_history::tests as design;
+        // The square is Block's own, and the loft took it as another copy of Block shows it.
+        let part = shared_square_part(0.0, &[38.0, 58.0], true, |wire| {
+            owner(wire, 4, Some(BLOCK));
+            loft_from_the_square(wire);
+            stand(wire, 1, 38.0, 58.0, &[]);
+        });
+        assert_corner(&part, [0.0; 3]);
+        assert_eq!(
+            refusal(&part, &design::feature_id(1)).as_deref(),
+            Some(picked_place::ELSEWHERE)
+        );
+    }
+
+    #[test]
+    fn a_loft_section_in_a_component_the_reader_doubts_states_no_place() {
+        use cadmpeg_ir::report::loss::{LossNote, LossTaxonomy, NamespacedLossKind};
+        let id = crate::design_history::tests::feature_id(1);
+        shared_square_part(0.0, &[38.0], true, |wire| {
+            loft_from_the_square(wire);
+            let before = operation(wire, 1).clone();
+            let loss = LossNote::new(
+                NamespacedLossKind::new_owned(
+                    "f3d".to_owned(),
+                    "feature.design-operand-omitted".to_owned(),
+                    LossTaxonomy::GeometryNotTransferred,
+                )
+                .unwrap(),
+                format!(
+                    "feature {id}: the design operation does not state the component that holds \
+                     a selection of the feature."
+                ),
+            );
+            stand(wire, 1, 38.0, 30.0, &[loss]);
+            assert_eq!(*operation(wire, 1), before);
+        });
     }
 
     #[test]
