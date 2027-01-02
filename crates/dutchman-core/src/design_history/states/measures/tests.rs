@@ -848,10 +848,15 @@ fn more(wire: &Value, kind: &str) -> Value {
     more
 }
 
+/// The stored state after the step `n`. A document keeps its evaluations in id order.
+fn stored_after(wire: &mut Value, n: usize) -> &mut Value {
+    &mut wire["design"]["evaluations"][n - 1]
+}
+
 /// Puts a third body in the first state alone, as the other component's.
 fn early(wire: &mut Value, kind: &str) {
     let more = more(wire, kind);
-    let first = &mut wire["design"]["evaluations"][2]["content"]["delta"];
+    let first = &mut stored_after(wire, 1)["content"]["delta"];
     first["owners"][more["bodies"][0]["id"].as_str().unwrap()] = json!(OTHER);
     first["records"] = more;
 }
@@ -869,7 +874,7 @@ fn late(wire: &mut Value, kind: &str, owner: Option<&str>, in_states: bool) {
         }
     }
     if !in_states {
-        wire["design"]["evaluations"][0]["content"]["delta"]["removed"] = removed(&more);
+        stored_after(wire, 3)["content"]["delta"]["removed"] = removed(&more);
     }
 }
 
@@ -890,9 +895,9 @@ fn a_history_of_another_component_leaves_the_count_of_this_one() {
     assert!(Counts { edit, ..root() }.read());
     // The design ends as the last step leaves it, so that one needs no state.
     let edit: fn(&mut Value) = |wire| {
+        stored_after(wire, 2)["content"]["base"] = current();
         let states = wire["design"]["evaluations"].as_array_mut().unwrap();
-        states.remove(0);
-        states[0]["content"]["base"] = current();
+        states.truncate(2);
     };
     assert!(Counts { edit, ..counts() }.read());
 }
@@ -942,13 +947,13 @@ fn a_history_that_can_be_this_components_makes_its_count_no_evidence() {
         ),
         (
             "a state that is out of date",
-            edit(|wire| wire["design"]["evaluations"][2]["status"] = json!("stale")),
+            edit(|wire| stored_after(wire, 1)["status"] = json!("stale")),
         ),
         (
             "a step without a state",
             edit(|wire| {
                 let states = wire["design"]["evaluations"].as_array_mut().unwrap();
-                states.truncate(2);
+                states.remove(0);
             }),
         ),
         (
