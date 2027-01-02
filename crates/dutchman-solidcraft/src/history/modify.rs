@@ -2975,6 +2975,106 @@ mod tests {
         assert_eq!(two(15.0), Some(true));
     }
 
+    /// Right before the split, edges of the cube cross the plane of the tool's face beyond it. A
+    /// state from before an earlier step shows the same edges, but they may be gone by then.
+    #[test]
+    fn a_split_is_not_marked_from_a_state_older_than_the_step_before_it() {
+        use crate::testing::{cube, design_feature, designed, native_operation};
+        fn shift(value: &mut Value, key: &str) {
+            match value {
+                Value::Object(fields) => {
+                    for (name, child) in fields {
+                        if name == key && child.get("x").is_some() {
+                            child["x"] = json!(child["x"].as_f64().unwrap() + 5.0);
+                            child["y"] = json!(child["y"].as_f64().unwrap() + 50.0);
+                        } else {
+                            shift(child, key);
+                        }
+                    }
+                }
+                Value::Array(rows) => rows.iter_mut().for_each(|row| shift(row, key)),
+                _ => {}
+            }
+        }
+        let steps = ["Seed", "Tool", "Split"];
+        let features = (1u32..)
+            .zip(steps)
+            .map(|(n, name)| design_feature(n, name, native_operation()))
+            .collect();
+        let source = designed(cube(), features, vec![], vec![]);
+        let wire = dutchman_core::ir_wire::to_value(&source.ir).unwrap();
+        // The cube, and a second one beside it whose face on x = 5 is the tool.
+        let mut records = wire["geometry"].clone();
+        let mut tool: Value =
+            serde_json::from_str(&records.to_string().replace("f3d:brep:", "f3d:tool:")).unwrap();
+        for (arena, key) in [
+            ("points", "position"),
+            ("surfaces", "origin"),
+            ("curves", "origin"),
+        ] {
+            shift(&mut tool[arena], key);
+        }
+        for (arena, rows) in tool.as_object().unwrap() {
+            if let (Some(rows), Some(held)) = (rows.as_array(), records[arena].as_array_mut()) {
+                held.extend(rows.iter().cloned());
+            }
+        }
+        let id = "test:design:feature#3";
+        let body = "f3d:brep:entity#1";
+        for (stored_after, kind, marked) in [
+            (2, "bodies", true),
+            (2, "resolved", true),
+            (1, "bodies", false),
+        ] {
+            let mut wire = wire.clone();
+            let scope = wire["design"]["scopes"][0]["definition"].clone();
+            wire["design"]["evaluations"] = json!([{
+                "id": "test:design:evaluation#1", "scope": scope, "status": "current",
+                "of": {"kind": "state", "value": {"kind": "after", "value": {"kind": "feature",
+                    "value": format!("test:design:feature#{stored_after}")}}},
+                "content": {"base": {"kind": "empty"}, "delta": {"records": records.clone(),
+                    "removed": [], "names": [], "owners": {}, "members": {},
+                    "instance_bodies": [], "poses": []}}}]);
+            let mut source = source.clone();
+            *source.ir = dutchman_core::ir_wire::from_str(&wire.to_string()).unwrap();
+            let states = dutchman_core::design_history::states::StateIndex::new(&source.ir);
+            let input = states.input_topology(id).unwrap();
+            let edges = input["edge_geometry"].as_array().unwrap();
+            let on_plane = |face: &Value| {
+                let mut beside = edges
+                    .iter()
+                    .filter(|edge| edge["faces"].as_array().unwrap().contains(face));
+                beside.all(|edge| {
+                    let at = |end: &str| edge[end]["x"].as_f64().unwrap();
+                    (at("start") - 5.0).abs() < 1e-9 && (at("end") - 5.0).abs() < 1e-9
+                })
+            };
+            let faces = input["faces"].as_array().unwrap();
+            let face = faces.iter().find(|face| on_plane(face)).unwrap();
+
+            let model = json!({"feature_input_topologies": [input.clone()]});
+            let mut ctx = Context::testing(&model);
+            ctx.set_source(&source);
+            ctx.target_version = crate::SolidCraftVersion::V0_52_0;
+            ctx.named_bodies.push((body.into(), "Seed body".into()));
+            let picked = if kind == "resolved" {
+                json!({"bodies": [body]})
+            } else {
+                json!([body])
+            };
+            let definition = json!({"pieces": "all", "targets": {"kind": kind, "value": picked},
+                "tool": {"kind": "faces", "value": {"kind": "historical",
+                    "value": {"state": input["id"], "faces": [face]}}}});
+            let row = json!({"id": id, "name": "Split", "outputs": ["front", "behind"]});
+            split(&row, &definition, &mut ctx).unwrap();
+            assert_eq!(
+                !ctx.splits_beyond_tool.is_empty(),
+                marked,
+                "state after step {stored_after}, {kind}"
+            );
+        }
+    }
+
     #[test]
     fn an_extended_flat_face_splits_along_its_plane_whatever_the_pieces() {
         let at = |x: f64, y: f64, z: f64| json!({"x": x, "y": y, "z": z});
