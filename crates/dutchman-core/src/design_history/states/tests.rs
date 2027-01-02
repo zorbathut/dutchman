@@ -4558,7 +4558,7 @@ const SOURCE: &str = "synthetic:source:body#0";
 
 #[test]
 fn a_paste_can_name_the_occurrence_its_source_was_picked_on() {
-    let step = |id: &str| json!([{"occurrence": id, "selector": {"kind": "single"}}]);
+    let step = |id: &str| json!([{"occurrence": {"kind": "occurrence", "value": id}}]);
     let mut operation = copy_of(Some(SOURCE));
     operation["value"]["source"]["picks"]["value"][0]["context"] = json!({"kind": "in_context",
         "value": {"assembly": {"definition": SCOPE},
