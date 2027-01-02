@@ -859,6 +859,8 @@ fn runs_clockwise(ctx: &Context, entity: &str) -> bool {
 mod side;
 
 #[cfg(test)]
+mod arc_tests;
+#[cfg(test)]
 mod region_tests;
 
 #[cfg(test)]

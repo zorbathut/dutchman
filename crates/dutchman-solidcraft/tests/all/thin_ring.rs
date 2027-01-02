@@ -349,6 +349,27 @@ fn clockwise_corner(side: &str) -> Model {
         common::line(1, 1, [0.0, 0.0], [10.0, 0.0]),
         common::line(1, 2, [10.0, 0.0], [10.0, -10.0]),
     ];
+    wall_beside(curves, side)
+}
+
+/// A 1 mm wall on the left or right of a line that runs 10 mm along x and the half circle of
+/// radius 5 that leads on from it clockwise, drawn counterclockwise as every arc is.
+fn clockwise_hook(side: &str) -> Model {
+    let quarter = std::f64::consts::FRAC_PI_2;
+    let curves = vec![
+        common::line(1, 1, [0.0, 0.0], [10.0, 0.0]),
+        common::entity(
+            1,
+            2,
+            json!({"kind":"arc","value":{"center":{"u":10.0,"v":-5.0},"radius":5.0,
+                "start":-quarter,"end":quarter}}),
+        ),
+    ];
+    wall_beside(curves, side)
+}
+
+/// A 1 mm wall on the `side` of the open chain `curves`, picked in order.
+fn wall_beside(curves: Vec<Value>, side: &str) -> Model {
     let picks = curves
         .iter()
         .map(|curve| json!({"target":{"kind":"sketch_entity","value":curve["id"]}}))
@@ -361,8 +382,13 @@ fn clockwise_corner(side: &str) -> Model {
 #[test]
 fn a_wall_beside_a_clockwise_open_chain_is_written_for_the_side_the_chain_bends_to() {
     let _integration_test = crate::parallel_test();
-    for (side, written) in [("left", "outside"), ("right", "inside")] {
-        let (output, report) = write(&clockwise_corner(side));
+    for (model, side, written) in [
+        (clockwise_corner("left"), "left", "outside"),
+        (clockwise_corner("right"), "right", "inside"),
+        (clockwise_hook("left"), "left", "outside"),
+        (clockwise_hook("right"), "right", "inside"),
+    ] {
+        let (output, report) = write(&model);
         assert!(
             report
                 .outcome()
@@ -394,12 +420,16 @@ fn a_wall_beside_a_clockwise_open_chain_replays_on_the_stated_side() {
         return;
     }
     let evaluator = CliEvaluator::new(cli);
-    // Left of the chain is outside its corner, right is inside it.
-    for (side, low, high, area) in [
-        ("left", [0.0, -10.0], [11.0, 1.0], 21.0),
-        ("right", [0.0, -10.0], [10.0, 0.0], 19.0),
+    // Left of the chain is outside its corner or arc, right is inside it.
+    let (corner, hook): (fn(&str) -> Model, fn(&str) -> Model) = (clockwise_corner, clockwise_hook);
+    for (model, side, low, high, area) in [
+        (corner, "left", [0.0, -10.0], [11.0, 1.0], 21.0),
+        (corner, "right", [0.0, -10.0], [10.0, 0.0], 19.0),
+        // Half a ring from 5 to 6 mm, and from 4 to 5 mm.
+        (hook, "left", [0.0, -11.0], [16.0, 1.0], 10.0 + 5.5 * PI),
+        (hook, "right", [0.0, -10.0], [15.0, 0.0], 10.0 + 4.5 * PI),
     ] {
-        let (output, _) = write(&clockwise_corner(side));
+        let (output, _) = write(&model(side));
         let measured = evaluator
             .evaluate(&output, Duration::from_secs(120), "thin-corner")
             .unwrap();

@@ -7,12 +7,19 @@ use std::collections::BTreeMap;
 
 use super::super::sketch::{distance, Curve, Mapped, P2};
 
-/// The signed area between a chain and its chord, over the square of its length, up to which the
-/// source takes the chain as straight.
-const SOURCE_STRAIGHT: f64 = 1e-12;
+/// SolidCraft takes a chain as straight up to this signed area between the chain and its chord,
+/// over the square of its length. Its inside is then the left of the first listed curve.
+const STRAIGHT: f64 = 1e-9;
 
-/// The same for SolidCraft.
-const SOLIDCRAFT_STRAIGHT: f64 = 1e-9;
+/// How far SolidCraft's solver is taken to move a point of a chain: this many millimeters, or this
+/// share of the chain's length where that is more.
+///
+/// SolidCraft solves a sketch again whenever it evaluates it. Constraints that hold within 1e-9
+/// move nothing, and others are solved down to rounding. Dutchman writes dimensions that are off
+/// by up to 1e-6 mm or 1e-6 radians, and SolidCraft accepts a solution within 1e-6 mm. Relations
+/// such as collinear are written as the source states them, which trusts the source to meet them
+/// as closely.
+const SOLVED: f64 = 1e-6;
 
 const NOT_ONE_CHAIN: &str = "the thin extrude states its wall on the left or right of curves that \
     are not one open chain, so its side is not known; this thin extrude is not supported yet";
@@ -39,23 +46,40 @@ pub(super) fn written(
         _ => return Err(format!("the thin-wall side {side} is not supported yet")),
     };
     // Closed loops have no first curve to run along: left is the area they enclose.
-    let bend = if closed(links) {
-        0.0
-    } else {
-        bend(links, mapped)?
-    };
-    if bend.abs() > SOURCE_STRAIGHT && bend.abs() <= SOLIDCRAFT_STRAIGHT {
-        return Err(
-            "the curves of the thin extrude are so nearly straight that the side they bend to, \
-             which its wall follows, is not certain; this thin extrude is not supported yet"
-                .to_owned(),
-        );
-    }
-    Ok(if left == (bend >= -SOURCE_STRAIGHT) {
-        "inside"
-    } else {
+    let bends_right = !closed(links) && bends_right(&bend(links, mapped)?)?;
+    Ok(if left == bends_right {
         "outside"
+    } else {
+        "inside"
     })
+}
+
+/// Whether SolidCraft finds the chain bent to the right. A straight chain and one that bends left
+/// both have their inside on the left, so no bend to that side is too small.
+fn bends_right(chain: &Bend) -> Result<bool, String> {
+    // A chain and its chord are at most twice as long as the chain, so points that move this far
+    // change the area between them by no more than twice the move times the length.
+    let straightened = 2.0 * SOLVED * chain.length.recip().max(1.0);
+    if chain.area >= -STRAIGHT {
+        Ok(false)
+    } else if chain.area < -STRAIGHT - straightened {
+        Ok(true)
+    } else {
+        Err(
+            "the curves of the thin extrude bend to the right so little that SolidCraft could take \
+             them as straight, which would turn the side of its wall; this thin extrude is not \
+             supported yet"
+                .to_owned(),
+        )
+    }
+}
+
+/// How one open chain bends, run along its first curve.
+struct Bend {
+    /// The signed area between the chain and its chord, over the square of its length: positive
+    /// where the chain bends left.
+    area: f64,
+    length: f64,
 }
 
 /// Whether the curves are closed in themselves or close with each other, with no free end.
@@ -72,9 +96,7 @@ fn closed(links: &[Link<'_>]) -> bool {
     uses.values().all(|count| *count != 1)
 }
 
-/// The signed area between one open chain and its chord, over the square of its length. It is
-/// positive where the chain, run along its first curve, bends left.
-fn bend(links: &[Link<'_>], mapped: &Mapped) -> Result<f64, String> {
+fn bend(links: &[Link<'_>], mapped: &Mapped) -> Result<Bend, String> {
     let (first, rest) = links.split_first().ok_or(NOT_ONE_CHAIN)?;
     let (start, end) = ends(first)?;
     let at = |index: usize| -> Result<P2, String> {
@@ -120,10 +142,11 @@ fn bend(links: &[Link<'_>], mapped: &Mapped) -> Result<f64, String> {
     if !rest.is_empty() || head == tail {
         return Err(NOT_ONE_CHAIN.to_owned());
     }
-    let bend = (area + 0.5 * cross(near(tail)?, near(head)?)) / (length * length);
-    bend.is_finite()
-        .then_some(bend)
-        .ok_or_else(|| NOT_ONE_CHAIN.to_owned())
+    let area = (area + 0.5 * cross(near(tail)?, near(head)?)) / (length * length);
+    if !area.is_finite() {
+        return Err(NOT_ONE_CHAIN.to_owned());
+    }
+    Ok(Bend { area, length })
 }
 
 fn ends(link: &Link<'_>) -> Result<(usize, usize), String> {
@@ -281,13 +304,40 @@ mod tests {
         );
     }
 
+    /// The sides of a wall along two equal lines, `leg` long, of which the second ends `rise`
+    /// above the first. The bend is rise / (8 leg).
+    fn nearly_straight(leg: f64, rise: f64) -> [Result<&'static str, String>; 2] {
+        sides(
+            &[[0.0, 0.0], [leg, 0.0], [2.0 * leg, rise]],
+            &[(0, 1, None), (1, 2, None)],
+        )
+    }
+
     #[test]
-    fn a_side_that_is_not_certain_is_refused() {
-        let almost = [[0.0, 0.0], [10.0, 0.0], [20.0, 1e-8]];
-        let chain = [(0, 1, None), (1, 2, None)];
-        for side in sides(&almost, &chain) {
-            assert!(side.unwrap_err().contains("nearly straight"));
+    fn a_nearly_straight_chain_is_refused_only_where_solidcraft_could_turn_its_side() {
+        // Every bend to the left, and to the right as far as SolidCraft takes it as straight:
+        // 1e-9, here a rise of 8e-8 mm.
+        for rise in [1e-4, 1e-6, 1e-8, 0.0, -1e-8, -7.9e-8] {
+            assert_eq!(nearly_straight(10.0, rise), BENDS_LEFT, "{rise}");
         }
+        // From there on to 2e-6, a rise of 1.6e-4 mm, SolidCraft's solver could straighten it.
+        for rise in [-8.1e-8, -1e-6, -1.59e-4] {
+            for side in nearly_straight(10.0, rise) {
+                assert!(side.unwrap_err().contains("as straight"), "{rise}");
+            }
+        }
+        for rise in [-1.61e-4, -1e-2] {
+            assert_eq!(nearly_straight(10.0, rise), BENDS_RIGHT, "{rise}");
+        }
+        // The same move bends a chain shorter than 1 mm more: one of 0.2 mm up to 1e-5.
+        for side in nearly_straight(0.1, -7.9e-6) {
+            assert!(side.unwrap_err().contains("as straight"));
+        }
+        assert_eq!(nearly_straight(0.1, -8.1e-6), BENDS_RIGHT);
+    }
+
+    #[test]
+    fn a_side_along_more_than_one_chain_is_refused() {
         let points = [[0.0, 0.0], [10.0, 0.0], [20.0, 9.0], [30.0, 0.0]];
         let apart: &[Drawn] = &[(0, 1, None), (2, 3, None)];
         let star: &[Drawn] = &[(0, 1, None), (1, 2, None), (1, 3, None)];
