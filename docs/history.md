@@ -318,10 +318,14 @@ file stores none, where cadmpeg reports that it inferred the state, or where a b
 measured. None is used where cadmpeg could not read part of the stored history or tell where the
 timeline marker stands. Bodies cadmpeg placed in a state on an assumption are left out, and then
 the number of bodies isn't compared either. After a step whose own state could not be read, only
-bodies the finished design still has are compared. A Base Feature's step is compared once a state
-holds every body it brought in. A body the history holds from the start as the design ends with
-it is compared from its last change on. In a very large design, the later steps are measured first,
-and some may be left out.
+bodies the finished design still has are compared. A stored history can hold changes after its last
+known step. From that step on, the number of bodies isn't compared, except in a component that has
+no body of that history in any stored state or at the end. For that, every step that may change
+bodies, other than the last, needs a state that can be read, no later step may have moved a body to
+another component, and nothing else may be uncertain about the number. A Base Feature's step is
+compared once a state holds every body it brought in. A body the history holds from the start as the
+design ends with it is compared from its last change on. In a very large design, the later steps are
+measured first, and some may be left out.
 
 A component's bodies are measured in the component itself, so moving, joining, or copying
 components later in the timeline doesn't matter. A body that may have been moved into the

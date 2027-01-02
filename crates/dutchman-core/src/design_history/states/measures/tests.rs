@@ -764,48 +764,220 @@ fn a_loss_about_one_history_leaves_the_bodies_of_the_others() {
     assert_eq!(short("c.smbh"), None);
 }
 
-#[test]
-fn a_history_of_another_component_leaves_the_count_of_this_one() {
-    let (own, other) = ("f3d:brep/a.smbh/part:", "f3d:brep/b.smbh/cube:");
-    let named = |model: &Model, cube: &str| {
-        let mut named = model.clone();
-        let wire = crate::ir_wire::to_value(&model.ir).unwrap().to_string();
-        let wire = wire
-            .replace("synthetic:other:", own)
-            .replace("synthetic:cube:", cube);
-        *named.ir = crate::ir_wire::from_str(&wire).unwrap();
-        named
-    };
-    let counted = |last: Value, file: &str, cube: &str, code: &str| {
-        let (whole, part) = component(last, &[2, 3]);
-        let (whole, part) = (named(&whole, cube), named(&part, cube));
-        let text = tail(&feature_id(1)).replace("x.smbh", &format!("x/BREP.{file}"));
-        let more = format!("state 3 of x/BREP.{file} holds a body");
-        let unread = format!("the state before feature {} is not stated: {more}, and no earlier timeline item has a state of that history.", feature_id(3));
-        let losses = [
-            ("history.state-tail-assumed", text.as_str()),
-            (code, &unread),
-        ];
-        let losses = if code.is_empty() {
-            &losses[..1]
-        } else {
-            &losses[..]
+/// Whether the state after the second step counts for one component of [`component`]: the one of
+/// its own, or the one at the root. The first step is the last of `short`'s history.
+struct Counts {
+    root: bool,
+    /// What the ids of the cube at the root and of the other component's begin with.
+    spaces: [&'static str; 2],
+    short: Vec<&'static str>,
+    last: Value,
+    /// More losses, as [`states`] takes them.
+    losses: Vec<(&'static str, String)>,
+    edit: fn(&mut Value),
+}
+
+/// What the ids begin with of the cube at the root, of the other component's, and of a third one,
+/// which gets the history that is short.
+const ROOTS: &str = "f3d:brep/b.smbh/cube:";
+const OWN: &str = "f3d:brep/a.smbh/part:";
+const MORE: &str = "synthetic:more:";
+
+impl Default for Counts {
+    fn default() -> Self {
+        Self {
+            root: false,
+            spaces: [ROOTS, OWN],
+            short: vec!["b.smbh"],
+            last: extrude(3, Some(blind(2.0)), cut()),
+            losses: Vec::new(),
+            edit: |_| {},
+        }
+    }
+}
+
+impl Counts {
+    fn read(&self) -> bool {
+        let (whole, mut part) = component(self.last.clone(), &[2, 3]);
+        if self.root {
+            let cube = |id: &str| id.starts_with("synthetic:cube:");
+            part.ir.geometry = whole.ir.geometry.clone();
+            part.ir
+                .geometry
+                .bodies
+                .retain(|body| cube(body.id.as_str()));
+        }
+        let more = format!("f3d:brep/{}/more:", self.short[0]);
+        let named = |model: &Model, edit: fn(&mut Value)| {
+            let mut wire = crate::ir_wire::to_value(&model.ir).unwrap();
+            edit(&mut wire);
+            let wire = wire
+                .to_string()
+                .replace("synthetic:cube:", self.spaces[0])
+                .replace("synthetic:other:", self.spaces[1])
+                .replace(MORE, &more);
+            let mut named = model.clone();
+            *named.ir = crate::ir_wire::from_str(&wire).unwrap();
+            named
         };
-        let step = states(&whole, losses).after(&part, &feature_id(2)).unwrap();
+        let (whole, part) = (named(&whole, self.edit), named(&part, |_| {}));
+        let tails = self.short.iter().map(|file| {
+            let text = tail(&feature_id(1)).replace("x.smbh", &format!("x/BREP.{file}"));
+            ("history.state-tail-assumed", text)
+        });
+        let losses: Vec<_> = tails.chain(self.losses.clone()).collect();
+        let losses: Vec<_> = losses.iter().map(|(code, text)| (*code, &**text)).collect();
+        let step = states(&whole, &losses)
+            .after(&part, &feature_id(2))
+            .unwrap();
+        assert!(!step.counted || step.bodies.len() == 1);
         assert_eq!(step.counted, step.complete);
         step.counted
-    };
-    let cut = || extrude(3, Some(blind(2.0)), cut());
+    }
+}
+
+/// A third cube, with the body `kind`.
+fn more(wire: &Value, kind: &str) -> Value {
+    let mut more = wire["geometry"].clone();
+    for rows in more.as_object_mut().unwrap().values_mut() {
+        let of_cube = |row: &Value| row["id"].as_str().unwrap().starts_with("synthetic:cube:");
+        rows.as_array_mut().unwrap().retain(of_cube);
+    }
+    let mut more = moved(&more, MORE, 70.0);
+    more["bodies"][0]["kind"] = json!(kind);
+    more
+}
+
+/// Puts a third body in the first state alone, as the other component's.
+fn early(wire: &mut Value, kind: &str) {
+    let more = more(wire, kind);
+    let first = &mut wire["design"]["evaluations"][2]["content"]["delta"];
+    first["owners"][more["bodies"][0]["id"].as_str().unwrap()] = json!(OTHER);
+    first["records"] = more;
+}
+
+/// Lets the design end with a third body of `owner`, which every state has, or none.
+fn late(wire: &mut Value, kind: &str, owner: Option<&str>, in_states: bool) {
+    let more = more(wire, kind);
+    wire["geometry"] = both(&wire["geometry"], &more);
+    let id = more["bodies"][0]["id"].clone();
+    let add = |bodies: &mut Value| bodies.as_array_mut().unwrap().push(id.clone());
+    add(&mut wire["design"]["scopes"][0]["current"][0]["bodies"]);
+    for definition in wire["model"]["product_definitions"].as_array_mut().unwrap() {
+        if definition["id"].as_str() == owner {
+            add(&mut definition["bodies"]);
+        }
+    }
+    if !in_states {
+        wire["design"]["evaluations"][0]["content"]["delta"]["removed"] = removed(&more);
+    }
+}
+
+#[test]
+fn a_history_of_another_component_leaves_the_count_of_this_one() {
+    let counts = Counts::default;
     // The changes that are missing are those of a history only the other component has.
-    assert!(counted(cut(), "b.smbh", other, ""));
-    // Of this one's own history, of one no body is of, and where the other id names none.
-    assert!(!counted(cut(), "a.smbh", other, ""));
-    assert!(!counted(cut(), "c.smbh", other, ""));
-    assert!(!counted(cut(), "b.smbh", "synthetic:cube:", ""));
-    // A body can have come from the other component.
-    assert!(!counted(native("f3d:Paste"), "b.smbh", other, ""));
-    // Another doubt about the same states stays.
-    assert!(!counted(cut(), "b.smbh", other, "history.state-unread"));
+    assert!(counts().read());
+    let root = || Counts {
+        root: true,
+        short: vec!["a.smbh"],
+        ..counts()
+    };
+    assert!(root().read());
+    // A saved wire that no component owns is no body of one, at the root either.
+    let edit: fn(&mut Value) = |wire| late(wire, "wire", None, true);
+    assert!(Counts { edit, ..counts() }.read());
+    assert!(Counts { edit, ..root() }.read());
+    // The design ends as the last step leaves it, so that one needs no state.
+    let edit: fn(&mut Value) = |wire| {
+        let states = wire["design"]["evaluations"].as_array_mut().unwrap();
+        states.remove(0);
+        states[0]["content"]["base"] = current();
+    };
+    assert!(Counts { edit, ..counts() }.read());
+}
+
+#[test]
+fn a_history_that_can_be_this_components_makes_its_count_no_evidence() {
+    let counts = Counts::default;
+    let short = |short: &[&'static str]| Counts {
+        short: short.to_vec(),
+        ..counts()
+    };
+    let spaces = |spaces| Counts { spaces, ..counts() };
+    let edit = |edit| Counts { edit, ..counts() };
+    let loss = |code, text: String| Counts {
+        losses: vec![(code, text)],
+        ..counts()
+    };
+    let (two, three) = (feature_id(2), feature_id(3));
+    let cases = [
+        ("its own history", short(&["a.smbh"])),
+        ("a history of no body", short(&["c.smbh"])),
+        ("one of the two is of no body", short(&["b.smbh", "c.smbh"])),
+        ("one of the two is its own", short(&["b.smbh", "a.smbh"])),
+        ("its body names no history", spaces([ROOTS, "synthetic:other:"])),
+        ("a solid it once had", edit(|wire| early(wire, "solid"))),
+        ("a wire it once had", edit(|wire| early(wire, "wire"))),
+        (
+            "a solid it ends with",
+            edit(|wire| late(wire, "solid", Some(OTHER), false)),
+        ),
+        (
+            "a wire it ends with",
+            edit(|wire| late(wire, "wire", Some(OTHER), false)),
+        ),
+        (
+            "a solid without an owner",
+            edit(|wire| late(wire, "solid", None, false)),
+        ),
+        (
+            "the root's wire",
+            Counts {
+                root: true,
+                short: vec!["a.smbh"],
+                edit: |wire| late(wire, "wire", Some(SCOPE), true),
+                ..counts()
+            },
+        ),
+        (
+            "a state that is out of date",
+            edit(|wire| wire["design"]["evaluations"][2]["status"] = json!("stale")),
+        ),
+        (
+            "a step without a state",
+            edit(|wire| {
+                let states = wire["design"]["evaluations"].as_array_mut().unwrap();
+                states.truncate(2);
+            }),
+        ),
+        (
+            "a body that can have come from the other component",
+            Counts {
+                last: native("f3d:Paste"),
+                ..counts()
+            },
+        ),
+        (
+            "a body no step accounts for",
+            loss("history.state-unread", format!("the state before feature {three} is not stated: state 3 of x/BREP.b.smbh holds a body, and no earlier timeline item has a state of that history.")),
+        ),
+        (
+            "an inferred state",
+            loss("history.state-inferred", format!("the states after features {two} are inferred: the states of x/BREP.b.smbh after state 3 do not meet.")),
+        ),
+        (
+            "bodies left out",
+            loss("history.state-body-omitted", "the states after its timeline items omit the bodies f3d:x:body#8 of the head of x.smbh: the owner of their body-map pairs is not known.".to_owned()),
+        ),
+        (
+            "a body held on an assumption",
+            loss("history.state-body-inherited", format!("the states after its timeline items hold the current bodies {ROOTS}body#0 as the current geometry does, also before the item that makes them: x.")),
+        ),
+    ];
+    for (why, case) in cases {
+        assert!(!case.read(), "{why}");
+    }
 }
 
 #[test]

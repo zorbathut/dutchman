@@ -704,6 +704,11 @@ impl Qualifiers {
         self.scopes.entry(scope.to_owned()).or_default()
     }
 
+    /// Whether a history of some scope may lack its last changes.
+    pub(super) fn short(&self) -> bool {
+        self.scopes.values().any(|scope| !scope.short.is_empty())
+    }
+
     /// What is assumed about the states of `scope`. `None` when none of them is evidence.
     /// `held` says whether a body is one the document holds, now or in a state: a loss naming
     /// any other body was not understood.
