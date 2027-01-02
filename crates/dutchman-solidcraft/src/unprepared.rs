@@ -137,8 +137,8 @@ mod tests {
                 "cannot wait for a file: gone",
             ),
             (
-                "no scratch folder: denied at path \"/tmp/.tmpAbC\"",
-                "no scratch folder: denied at path a file",
+                "no working folder: denied at path \"/tmp/.tmpAbC\"",
+                "no working folder: denied at path a file",
             ),
             ("one\n  two 1/2\r\nthree", "one two 1/2 three"),
         ] {
