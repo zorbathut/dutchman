@@ -765,6 +765,50 @@ fn a_loss_about_one_history_leaves_the_bodies_of_the_others() {
 }
 
 #[test]
+fn a_history_of_another_component_leaves_the_count_of_this_one() {
+    let (own, other) = ("f3d:brep/a.smbh/part:", "f3d:brep/b.smbh/cube:");
+    let named = |model: &Model, cube: &str| {
+        let mut named = model.clone();
+        let wire = crate::ir_wire::to_value(&model.ir).unwrap().to_string();
+        let wire = wire
+            .replace("synthetic:other:", own)
+            .replace("synthetic:cube:", cube);
+        *named.ir = crate::ir_wire::from_str(&wire).unwrap();
+        named
+    };
+    let counted = |last: Value, file: &str, cube: &str, code: &str| {
+        let (whole, part) = component(last, &[2, 3]);
+        let (whole, part) = (named(&whole, cube), named(&part, cube));
+        let text = tail(&feature_id(1)).replace("x.smbh", &format!("x/BREP.{file}"));
+        let more = format!("state 3 of x/BREP.{file} holds a body");
+        let unread = format!("the state before feature {} is not stated: {more}, and no earlier timeline item has a state of that history.", feature_id(3));
+        let losses = [
+            ("history.state-tail-assumed", text.as_str()),
+            (code, &unread),
+        ];
+        let losses = if code.is_empty() {
+            &losses[..1]
+        } else {
+            &losses[..]
+        };
+        let step = states(&whole, losses).after(&part, &feature_id(2)).unwrap();
+        assert_eq!(step.counted, step.complete);
+        step.counted
+    };
+    let cut = || extrude(3, Some(blind(2.0)), cut());
+    // The changes that are missing are those of a history only the other component has.
+    assert!(counted(cut(), "b.smbh", other, ""));
+    // Of this one's own history, of one no body is of, and where the other id names none.
+    assert!(!counted(cut(), "a.smbh", other, ""));
+    assert!(!counted(cut(), "c.smbh", other, ""));
+    assert!(!counted(cut(), "b.smbh", "synthetic:cube:", ""));
+    // A body can have come from the other component.
+    assert!(!counted(native("f3d:Paste"), "b.smbh", other, ""));
+    // Another doubt about the same states stays.
+    assert!(!counted(cut(), "b.smbh", other, "history.state-unread"));
+}
+
+#[test]
 fn stored_geometry_is_awaited_until_one_state_holds_all_of_it() {
     // cadmpeg shows one of the two bodies a Base Feature brought in one state too late.
     let second = "synthetic:second:body#0";

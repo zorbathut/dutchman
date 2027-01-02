@@ -117,6 +117,42 @@ pub struct DesignStates<'a> {
 struct Measured {
     /// By the feature the state comes after.
     steps: BTreeMap<String, Step>,
+    owned: Owned,
+}
+
+/// The stored histories of the solids each definition owns in any state and at the end. `None`
+/// stands for a body whose id names no history.
+#[derive(Debug, Default)]
+struct Owned {
+    histories: BTreeMap<String, BTreeSet<Option<String>>>,
+    /// A state could not be read, or a body has no owner: a definition can own more than this.
+    unsure: bool,
+}
+
+impl Owned {
+    /// Whether `owner` owns solids, and none of them can be of one of `histories`.
+    fn outside(&self, owner: &str, histories: &BTreeSet<String>) -> bool {
+        let of = |history: &Option<String>| {
+            history
+                .as_ref()
+                .is_none_or(|history| histories.contains(history))
+        };
+        !self.unsure
+            && self
+                .histories
+                .get(owner)
+                .is_some_and(|own| !own.iter().any(of))
+    }
+
+    fn add(&mut self, body: &str, owner: Option<&str>) {
+        match owner {
+            Some(owner) => {
+                let own = self.histories.entry(owner.to_owned()).or_default();
+                own.insert(history_of(body).map(str::to_owned));
+            }
+            None => self.unsure = true,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -124,6 +160,9 @@ struct Step {
     rank: usize,
     scope: String,
     counted: bool,
+    /// The histories whose last changes the state may lack, when nothing else makes the number of
+    /// bodies uncertain. A component without a body of them lacks none.
+    short_of: BTreeSet<String>,
     /// The state is the design as it ends, standing for the step.
     as_current: bool,
     /// Which component a body belonged to here may not be its owner now.
@@ -200,7 +239,14 @@ impl<'a> DesignStates<'a> {
                 }
             })
         };
-        let complete = step.counted && !(step.owners_unsure && step.bodies.iter().any(doubtful));
+        // Each component has its own histories. What one of another component lacks is no doubt
+        // about this one, as long as no body can have changed hands.
+        let counted = step.counted
+            || !step.short_of.is_empty()
+                && !step.owners_unsure
+                && wanted
+                    .is_some_and(|wanted| self.measured().owned.outside(wanted, &step.short_of));
+        let complete = counted && !(step.owners_unsure && step.bodies.iter().any(doubtful));
         Some(StoredStep {
             bodies: step
                 .bodies
@@ -212,7 +258,7 @@ impl<'a> DesignStates<'a> {
                 })
                 .map(|held| held.body.clone())
                 .collect(),
-            counted: step.counted,
+            counted,
             complete,
             may_be_short: step.may_be_short,
         })
@@ -316,10 +362,12 @@ fn measure_all(ir: &CadIr, qualifiers: &Qualifiers, limits: Limits) -> Measured 
         let fits = size <= limits.state_records && size <= records_left;
         records_left = records_left.saturating_sub(size.max(1));
         if !fits {
+            out.owned.unsure = true;
             at = None;
             continue;
         }
         if !is_current(&index, evaluation, &mut current) {
+            out.owned.unsure = true;
             at = None;
             continue;
         }
@@ -333,6 +381,7 @@ fn measure_all(ir: &CadIr, qualifiers: &Qualifiers, limits: Limits) -> Measured 
             None => resolver.resolve(&evaluation.id, &chain_limits),
         };
         let Ok(state) = resolved else {
+            out.owned.unsure = true;
             at = None;
             continue;
         };
@@ -357,13 +406,18 @@ fn measure_all(ir: &CadIr, qualifiers: &Qualifiers, limits: Limits) -> Measured 
                 .get(body.id.as_str())
                 .is_some_and(|(scope, birth)| scope == evaluation.scope.as_str() && *birth > rank)
         });
+        let left_out: BTreeSet<&str> = state
+            .instance_bodies()
+            .values()
+            .flatten()
+            .map(|body| body.as_str())
+            .collect();
+        let owners = state.owners();
+        for body in solids(&state, &left_out) {
+            let owner = owners.get(&body.id).map(|owner| owner.as_str());
+            out.owned.add(body.id.as_str(), owner);
+        }
         if !early {
-            let left_out: BTreeSet<&str> = state
-                .instance_bodies()
-                .values()
-                .flatten()
-                .map(|body| body.as_str())
-                .collect();
             if let Some(bodies) = step(ir, &state, &left_out, &ends, &mut known, &mut faces_left) {
                 out.steps.insert(
                     feature.to_owned(),
@@ -371,6 +425,7 @@ fn measure_all(ir: &CadIr, qualifiers: &Qualifiers, limits: Limits) -> Measured 
                         rank,
                         scope: evaluation.scope.as_str().to_owned(),
                         counted: true,
+                        short_of: BTreeSet::new(),
                         as_current: evaluation.content.as_ref().is_some_and(|content| {
                             matches!(content.base, StateBase::Current(_))
                                 && content.delta == StateDelta::default()
@@ -388,6 +443,14 @@ fn measure_all(ir: &CadIr, qualifiers: &Qualifiers, limits: Limits) -> Measured 
             known,
             ends,
         });
+    }
+    for body in &ir.geometry.bodies {
+        if body.kind != BodyKind::Wire {
+            let mut definitions = ir.model.product_definitions.iter();
+            let owner = definitions.find(|definition| definition.bodies.contains(&body.id));
+            let owner = owner.map(|definition| definition.id.as_str());
+            out.owned.add(body.id.as_str(), owner);
+        }
     }
     // Last, because a loss may name any body some state holds.
     let mut timelines = BTreeMap::new();
@@ -544,13 +607,23 @@ impl Timeline {
         // A feature without a state may have deleted a body that the later states still hold.
         // One the design ends with was not.
         let after_gap = assumed.missing && self.first_gap.is_none_or(|gap| step.rank > gap);
-        step.counted = !assumed.too_few
+        let counted = !assumed.too_few
             && assumed.bodies.is_empty()
             && !after_gap
             && inferred.is_empty()
-            && unborn.is_empty()
-            && short.is_empty()
-            && after_short.is_empty();
+            && unborn.is_empty();
+        step.counted = counted && short.is_empty() && after_short.is_empty();
+        if counted {
+            // One that no body names was not understood: it can be any.
+            let lacking = short.iter().chain(&after_short);
+            let histories: Option<BTreeSet<String>> = lacking
+                .map(|(_, history)| {
+                    let known = |history: &&String| self.histories.contains(*history);
+                    history.as_ref().filter(known).cloned()
+                })
+                .collect();
+            step.short_of = histories.unwrap_or_default();
+        }
         step.may_be_short = self.several.contains(feature);
         step.owners_unsure |= self.last_giver.is_some_and(|giver| step.rank < giver);
         step.bodies.retain_mut(|held| {
@@ -748,6 +821,15 @@ fn carried(
     }
 }
 
+/// The bodies of `state` that are no wires and not `left_out`.
+fn solids<'s>(
+    state: &'s ResolvedState,
+    left_out: &'s BTreeSet<&'s str>,
+) -> impl Iterator<Item = &'s cadmpeg_ir::topology::Body> {
+    let bodies = state.records().bodies.iter();
+    bodies.filter(|body| body.kind != BodyKind::Wire && !left_out.contains(body.id.as_str()))
+}
+
 /// The measured bodies of `state` with their owners, measuring those not `known` yet. `None`
 /// when that would pass the limit on faces.
 fn step(
@@ -759,11 +841,7 @@ fn step(
     faces_left: &mut usize,
 ) -> Option<Vec<Held>> {
     let records = state.records();
-    let kept: Vec<&cadmpeg_ir::topology::Body> = records
-        .bodies
-        .iter()
-        .filter(|body| body.kind != BodyKind::Wire && !left_out.contains(body.id.as_str()))
-        .collect();
+    let kept: Vec<&cadmpeg_ir::topology::Body> = solids(state, left_out).collect();
     if kept
         .iter()
         .any(|body| !known.contains_key(body.id.as_str()))
