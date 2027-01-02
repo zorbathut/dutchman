@@ -177,7 +177,9 @@ jobs:
       - shell: bash
         if: needs.probe.outputs.mode == 'main'
         run: scripts/use-cadmpeg-main.sh "${{ needs.changes.outputs.cadmpeg }}"
-      - run: cargo test --workspace
+      # As in ci.yml: the window tests fix what the app finds on the machine (SolidCraft's checker)
+      # through this feature. Without it their layout depends on the runner.
+      - run: cargo test --workspace --features dutchman-gui/test-support
 
   plugin-size:
     needs: [changes, probe]
