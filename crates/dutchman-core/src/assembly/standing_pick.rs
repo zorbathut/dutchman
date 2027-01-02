@@ -77,7 +77,7 @@ pub(crate) fn record(ir: &mut CadIr, losses: &[LossNote]) {
                     .iter()
                     .any(|holder| doubted.contains(&(feature.id.as_str(), *holder)))
                 {
-                    let stated = section_place::state(feature, &sketch_of, &place, &frame);
+                    let stated = section_place::state(feature, &sketch_of, &place);
                     if let Some(stated) = stated {
                         feature.definition = stated;
                     }
@@ -134,7 +134,7 @@ fn with_place(
     serde_json::from_value(definition).ok()
 }
 
-fn frame(at: &Placement3x4) -> Value {
+pub(super) fn frame(at: &Placement3x4) -> Value {
     let [x_axis, y_axis, z_axis, origin] = [0, 1, 2, 3].map(|c| {
         let [x, y, z] = column(at, c);
         json!({"x": x, "y": y, "z": z})

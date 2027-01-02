@@ -173,6 +173,13 @@ fn only_a_plain_loft_end_maps_and_another_is_refused_by_name() {
     assert!(point(&json!({"kind":"tangent"}))
         .unwrap_err()
         .contains("tangent"));
+    // A point picked in another component is solved in that one's coordinates.
+    let mut doc = doc.clone();
+    doc.pointer_mut(loft).unwrap()["start"] = json!({"condition":{"kind":"sharp"},
+        "point":{"resolved":{"x":0.,"y":0.,"z":9.},"resolved_in":{},"inputs":[
+            {"reference":{"kind":"picks","value":{"picks":{"kind":"named","value":[
+                {"context":{"kind":"occurrence","value":[]}}]}}}}]}});
+    assert!(operand(&doc).unwrap_err().contains("another component"));
 }
 
 #[test]

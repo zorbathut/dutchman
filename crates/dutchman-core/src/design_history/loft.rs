@@ -615,6 +615,10 @@ fn normalize(
         {
             return Err("loft point configurations are not supported yet".into());
         }
+        // Its position is then one in that component, and nothing moves it.
+        if crate::assembly::section_place::names_component(p) {
+            return Err("a loft to a point of another component is not supported yet".into());
+        }
         // A point the source names without a position is refused by the writer by name.
         let Some(position) = p.get("resolved") else {
             return Ok(json!({"kind":"point","value":{"kind":"native_point",
