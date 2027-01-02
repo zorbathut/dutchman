@@ -163,6 +163,11 @@ pub(crate) trait Host {
         Fit::Unknown
     }
 
+    /// How many bodies the steps of `prefix` end with. `None` when that was not measured.
+    fn bodies_after(&mut self, _prefix: &History) -> Option<usize> {
+        None
+    }
+
     /// Whether the two histories make the same solids. `None` when that was not measured.
     fn same_solids(&mut self, _one: &History, _other: &History) -> Option<bool> {
         None
@@ -1628,16 +1633,8 @@ fn choices(count: usize, picks: usize) -> Result<Vec<Vec<usize>>, String> {
     Ok(choices)
 }
 
-/// Refuse discovery without a proven selection for every region. Do not deduplicate
-/// centroid points: equal points need not identify equal regions.
-fn solidcraft_regions(
-    sketch: &str,
-    ctx: &Context,
-    history: &History,
-    params: &[Value],
-    check: &mut Check<'_>,
-) -> Option<Result<Vec<Value>, String>> {
-    let id = ctx.sketches.get(sketch)?.feature;
+/// The steps mapped so far, ready to replay on their own.
+pub(super) fn before(ctx: &Context, history: &History, params: &[Value]) -> History {
     let mut prefix = history.clone();
     prefix.params = params.to_vec();
     prefix.next_id = ctx.next_id;
@@ -1649,6 +1646,20 @@ fn solidcraft_regions(
         .iter()
         .map(super::sheet::SheetRule::value)
         .collect();
+    prefix
+}
+
+/// Refuse discovery without a proven selection for every region. Do not deduplicate
+/// centroid points: equal points need not identify equal regions.
+fn solidcraft_regions(
+    sketch: &str,
+    ctx: &Context,
+    history: &History,
+    params: &[Value],
+    check: &mut Check<'_>,
+) -> Option<Result<Vec<Value>, String>> {
+    let id = ctx.sketches.get(sketch)?.feature;
+    let prefix = before(ctx, history, params);
     let remaining = MEASURE_BUDGET;
     let count = check.regions(&prefix, id, remaining)?;
     Some(Err(format!(

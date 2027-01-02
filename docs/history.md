@@ -506,6 +506,12 @@ report says so. A step is never written to change every body in that case. Bodie
 such as a contour flange or some imported solids, count too. This applies to
 extrusions, revolutions, sweeps, lofts, coils, and solid primitives, and to helical sweeps that join.
 
+When no state is stored before such an extrusion, coil, or joining helical sweep, its target is still the one body
+there, if every earlier step of the part is read, those steps make exactly one body, and the finished
+part is one solid. An earlier cut can part that body without the source saying so, so SolidCraft also
+replays the steps before it and counts the bodies. If there isn't exactly one, or they can't be
+counted (with `--no-verify`, for example), the history stops before the step and the report says why.
+
 An extrusion or revolution whose target names a feature that made several bodies takes the bodies that the
 source's stored states show it changed, when they are as many as its targets and each target names
 the feature of a different one. A body that appears or vanishes across the step, or a missing

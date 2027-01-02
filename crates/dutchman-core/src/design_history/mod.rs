@@ -2299,6 +2299,7 @@ impl<'a> Plan<'a> {
             };
             report.push_coded(Severity::Info, &header.name, CODE_ONLY_BODY, what);
         }
+        let counts_on_one_body = built.is_ok() && ops::counts_on_one_body(operation, id, self);
         report_sheet_cut_options(operation, &header.name, report);
         let linked = built
             .is_ok()
@@ -2315,6 +2316,16 @@ impl<'a> Plan<'a> {
                 .and_then(Value::as_object_mut),
         ) {
             properties.insert("only_body".into(), json!(only.property()));
+        }
+        if counts_on_one_body {
+            if let Some(properties) = out
+                .features
+                .last_mut()
+                .and_then(|row| row.get_mut("source_properties"))
+                .and_then(Value::as_object_mut)
+            {
+                properties.insert("one_body".into(), json!("unread"));
+            }
         }
         if let (Some(reference), Some(properties)) = (
             linked,

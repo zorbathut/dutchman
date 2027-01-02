@@ -4879,6 +4879,23 @@ impl history::infer::Host for Measuring<'_, '_> {
         }
     }
 
+    fn bodies_after(&mut self, prefix: &history::History) -> Option<usize> {
+        if self.writer.memory_refusal().is_some() {
+            return None;
+        }
+        let cli = self
+            .writer
+            .selected_evaluator(&self.writer.verification)
+            .ok()?;
+        let _measuring = self.progress.map(|p| p.measuring());
+        let design = self
+            .writer
+            .history_design(self.model, prefix, self.step, Live::History, false)
+            .ok()?;
+        let bodies = verify::states::replay(cli.as_ref(), self.writer.timeout, &design)?;
+        Some(bodies.len())
+    }
+
     fn same_solids(&mut self, one: &history::History, other: &history::History) -> Option<bool> {
         let left = self.clock.left();
         if left.is_zero() || self.writer.memory_refusal().is_some() {

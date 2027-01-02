@@ -1209,6 +1209,40 @@ pub(super) fn only_body(output: &Value, feature: &str, plan: &Plan) -> Option<On
     .then_some(OnlyBody::First)
 }
 
+/// Whether a step whose target the reader could not read has only one body to change: every step
+/// before it is read, they make its part one body, and the finished part is one solid. The step
+/// itself states that it joins, cuts or intersects. An earlier cut that split the body is not seen
+/// here, so the writer counts the bodies before the step ([`counts_on_one_body`]).
+fn takes_the_only_body(output: &Value, feature: &str, plan: &Plan) -> bool {
+    output.get("body") == Some(&json!({"kind":"solid"}))
+        && output.pointer("/boolean/targets")
+            == Some(&json!({"kind":"selected","at":{"kind":"input"},"picks":{"kind":"unread"}}))
+        && plan.final_solids == 1
+        && !plan.stored_inputs.contains(feature)
+        && !has_input_state(feature, plan)
+        && !other_components_may_build(feature, plan)
+        && one_body_before(feature, plan)
+}
+
+/// Whether the step is written only because [`takes_the_only_body`] holds. The writer keeps it
+/// only where a replay of the steps before it ends with one body.
+pub(super) fn counts_on_one_body(operation: &Value, feature: &str, plan: &Plan) -> bool {
+    // These settle an unread target by rules of their own.
+    if matches!(kind(operation), Some("revolve" | "sweep" | "loft")) {
+        return false;
+    }
+    let Some(output) = operation.pointer("/value/output") else {
+        return false;
+    };
+    let boolean = output.get("boolean").unwrap_or(&Value::Null);
+    kind(boolean) == Some("apply")
+        && matches!(
+            boolean.get("op").and_then(kind),
+            Some("join" | "cut" | "intersect")
+        )
+        && takes_the_only_body(output, feature, plan)
+}
+
 /// The extrude whose faces a feature may name, and how far the fillets and chamfers between
 /// them can have trimmed those faces.
 fn shell_producer<'p>(feature: &str, plan: &'p Plan) -> Option<super::dress_up::Producer<'p>> {
@@ -1714,7 +1748,9 @@ fn target_op<'a, I: Iterator<Item = &'a Value>>(
     }
     if kind(boolean) == Some("apply") {
         if let Some(op @ ("join" | "cut" | "intersect")) = boolean.get("op").and_then(kind) {
-            if takes_stored_body(boolean, states()).is_some() {
+            if takes_stored_body(boolean, states()).is_some()
+                || takes_the_only_body(output, feature, plan)
+            {
                 return Ok(match op {
                     "join" => "join",
                     "cut" => "cut",
@@ -9412,6 +9448,61 @@ mod only_body_tests {
             plan.final_solids = 2;
             assert!(run(&plan).is_err());
             plan.final_solids = 1;
+        }
+    }
+
+    #[test]
+    fn an_unread_target_is_the_one_body_before_the_step() {
+        for (op, why) in [
+            (
+                "join",
+                "unread join targets are not supported yet when an earlier body may exist",
+            ),
+            (
+                "cut",
+                "its named Boolean targets are not supported yet for this operation",
+            ),
+            (
+                "intersect",
+                "its named Boolean targets are not supported yet for this operation",
+            ),
+        ] {
+            let unread = output(op, json!({"kind":"unread"}));
+            assert_eq!(extrude_op(&unread, "consumer", &part()), Ok(op));
+            // The step states its operation, so it does not wait for a confirmation of its own.
+            assert_eq!(only_body(&unread, "consumer", &part()), None);
+            // The writer counts the bodies before it instead.
+            let operation = json!({"kind":"extrude","value":{"output":unread.clone()}});
+            assert!(counts_on_one_body(&operation, "consumer", &part()));
+            let named = json!({"kind":"extrude","value":{"output":output(op, unidentified(1))}});
+            assert!(!counts_on_one_body(&named, "consumer", &part()));
+
+            let refused = |mut plan: Plan| {
+                plan.after_possible_body.insert("consumer".into());
+                extrude_op(&unread, "consumer", &plan).unwrap_err()
+            };
+            // A second solid in the finished part.
+            let mut plan = part();
+            plan.final_solids = 2;
+            assert_eq!(refused(plan), why);
+            // A second body before the step, or a step that could have made one.
+            for between in [
+                solid(json!({"kind":"new_body"})),
+                step(json!({"kind":"native","value":{}})),
+            ] {
+                let mut plan = part();
+                plan.features
+                    .insert("between".into(), Box::leak(Box::new(between)));
+                assert_eq!(refused(plan), why);
+            }
+            // A body of another component, and a stored state that lists two bodies.
+            let mut plan = part();
+            plan.owners.insert("seed".into(), Some("b".into()));
+            assert_eq!(refused(plan), why);
+            let mut plan = part();
+            plan.input_topologies =
+                vec![json!({"input_of":"consumer","bodies":["first","second"]})];
+            assert_eq!(refused(plan), why);
         }
     }
 

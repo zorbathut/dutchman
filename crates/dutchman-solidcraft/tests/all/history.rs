@@ -35082,6 +35082,22 @@ fn a_later_cut_of_a_parted_body_is_written_for_both_pieces_until_it_is_compared(
     assert!(step(&document, "Step 3").get("targets").is_none());
 }
 
+/// What the count of the bodies before a step relies on: SolidCraft lists each piece of a parted
+/// body as a body of its own.
+#[test]
+fn solidcraft_lists_both_pieces_of_a_parted_body() {
+    let _integration_test = crate::parallel_test();
+    let Some(cli) = solidcraft_from_0_69() else {
+        return;
+    };
+    let design = written(&a_parted_bar_and_a_later_cut(None, false)).0;
+    let mut found = volumes(&cli, &design);
+    found.sort_by(f64::total_cmp);
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!((found[0] - 990.0).abs() < 1e-3, "{found:?}");
+    assert!((found[1] - 999_900.0).abs() < 1.0, "{found:?}");
+}
+
 #[test]
 fn a_later_cut_that_reaches_both_pieces_of_a_parted_body_is_left_out() {
     let _integration_test = crate::parallel_test();

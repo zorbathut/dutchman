@@ -822,6 +822,32 @@ fn only_body(feature: &Value) -> Option<&'static str> {
     }
 }
 
+/// Why a step whose target body is unread, and which counts on there being only one, can't be
+/// written: the steps before it end with several bodies, or nothing could count them. An earlier
+/// cut can part a body without the source saying so.
+fn not_one_body(
+    feature: &Value,
+    ctx: &Context,
+    history: &History,
+    params: &[Value],
+    check: &mut infer::Check<'_>,
+) -> Option<String> {
+    feature.pointer("/source_properties/one_body")?;
+    if check.assumes_match() {
+        return None;
+    }
+    match check.bodies_after(&infer::before(ctx, history, params)) {
+        Some(1) => None,
+        Some(count) => Some(format!(
+            "its target body could not be read, and the steps before it end with {count} bodies"
+        )),
+        None => Some(
+            "its target body could not be read, and SolidCraft could not count the bodies before it"
+                .to_owned(),
+        ),
+    }
+}
+
 /// Why a sweep whose turn along its path is assumed can't stay unless the finished shape
 /// confirms it.
 fn assumed_turn(feature: &Value) -> Option<&'static str> {
@@ -4180,6 +4206,7 @@ fn map_into(
         let mapped = if let Some(reason) = base::undecoded_wall(feature, source_losses)
             .or_else(|| base::ambiguous_fillet_edge(feature, source_losses))
             .or_else(|| assumed.clone().filter(|_| !judged))
+            .or_else(|| not_one_body(feature, &ctx, &history, &params, check))
         {
             Err(reason)
         } else {
