@@ -195,6 +195,10 @@ pub(crate) struct History {
     /// narrowed far on the word of the stored states alone. So each stays only where a comparison
     /// confirmed the bodies ([`History::first_input_resize`]).
     pub(crate) input_resizes: BTreeSet<u64>,
+    /// Ids of the splits by flat faces whose plane also cuts the body where the faces do not
+    /// reach. SolidCraft splits by the whole plane, so a partial history keeps one only where a
+    /// stored state can show the result ([`History::first_split_beyond_tool`]).
+    pub(crate) splits_beyond_tool: BTreeSet<u64>,
     /// Source features that became SolidCraft features or needed none.
     pub(crate) mapped: usize,
     /// Of those, the ones that needed no feature: a component insert, a joint, a default plane.
@@ -1150,6 +1154,48 @@ impl History {
             let why = format!(
                 "feature \"{name}\": which way its offset moves the cylindrical faces could not \
                  be confirmed against the source's stored bodies, so it is not written yet"
+            );
+            Some((row, why))
+        })
+    }
+
+    /// The source row of the first kept split whose plane cuts its body beyond the splitting
+    /// faces, where no body stored after it can show that, and why it cannot stay. Where one
+    /// can, at the split or at a later kept step, the comparison with it decides. `confirmed`:
+    /// see [`Self::first_unconfirmed`].
+    pub(crate) fn first_split_beyond_tool(
+        &self,
+        confirmed: &BTreeSet<usize>,
+    ) -> Option<(usize, String)> {
+        if self.splits_beyond_tool.is_empty()
+            || self
+                .stored_bodies_at_end()
+                .is_some_and(|stored| !stored.is_empty())
+        {
+            return None;
+        }
+        let steps = stored_states::steps(self);
+        self.features.iter().find_map(|feature| {
+            let id = feature.get("id").and_then(Value::as_u64)?;
+            let row = *self.sources.get(&id)?;
+            let settled = || {
+                confirmed.range(row..).next().is_some()
+                    || steps.iter().any(|(_, later)| {
+                        *later >= row
+                            && self
+                                .stored_states
+                                .get(later)
+                                .is_some_and(crate::verify::states::can_differ)
+                    })
+            };
+            if !self.splits_beyond_tool.contains(&id) || settled() {
+                return None;
+            }
+            let name = feature.get("name").and_then(Value::as_str).unwrap_or("?");
+            let why = format!(
+                "feature \"{name}\": its splitting face ends before part of the body that the \
+                 face's plane crosses. SolidCraft splits by the whole plane, so it would cut that \
+                 part too; splitting a body only as far as a face reaches is not supported yet"
             );
             Some((row, why))
         })
@@ -2183,6 +2229,8 @@ pub(crate) struct Context<'a> {
     native_loft_replay_required: bool,
     /// See [`History::input_resizes`].
     input_resizes: BTreeSet<u64>,
+    /// See [`History::splits_beyond_tool`].
+    splits_beyond_tool: BTreeSet<u64>,
     /// The source bodies the history makes under their own names: (CADIR body id, name).
     named_bodies: Vec<(String, String)>,
     /// Body identities two bodies have until a later join, with the timeline ordinal of the
@@ -2413,6 +2461,7 @@ impl<'a> Context<'a> {
             offset_cylinders: Vec::new(),
             native_loft_replay_required: false,
             input_resizes: BTreeSet::new(),
+            splits_beyond_tool: BTreeSet::new(),
             named_bodies: Vec::new(),
             shared_ids: Vec::new(),
             made_alone: BTreeMap::new(),
@@ -5140,6 +5189,7 @@ fn map_into(
         .map(|sketch| (sketch.feature, [sketch.origin, sketch.x_dir, sketch.y_dir]))
         .collect();
     history.input_resizes = std::mem::take(&mut ctx.input_resizes);
+    history.splits_beyond_tool = std::mem::take(&mut ctx.splits_beyond_tool);
     history.blends = std::mem::take(&mut ctx.blends);
     history.name_split_bodies(std::mem::take(&mut ctx.split_names));
     history.group_names = std::mem::take(&mut ctx.group_names);

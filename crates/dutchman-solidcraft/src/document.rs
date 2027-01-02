@@ -850,6 +850,7 @@ mod history_tests {
             consumed: Default::default(),
             native_loft_replay_required: false,
             input_resizes: Default::default(),
+            splits_beyond_tool: Default::default(),
             open_cut_bodies: Default::default(),
             mapped: 2,
             not_needed: 0,

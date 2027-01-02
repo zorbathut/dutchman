@@ -2198,9 +2198,17 @@ fn split_bodies(source: &Value, definition: &Value, ctx: &mut Context) -> Result
         && kept.is_some()
         && cut.is_some()
         && outputs.iter().all(|body| flat_sided(ctx, body));
-    if all && by_faces && !extend && !apart {
+    let unproven = all && by_faces && !extend && !apart;
+    if unproven {
         ctx.topological_replay_required = true;
     }
+    let beyond = unproven
+        && selected_id(selection)
+            .zip(tool.pointer("/value/value"))
+            .and_then(|(body, faces)| {
+                super::face_profile::plane_cuts_beyond(source, faces, body, (origin, normal), ctx)
+            })
+            == Some(true);
     // Only one piece can be named, so which it is has to be sure.
     let base = cut
         .filter(|_| !all || pieces == 2)
@@ -2244,6 +2252,9 @@ fn split_bodies(source: &Value, definition: &Value, ctx: &mut Context) -> Result
         "split",
         json!({"body": target, "plane": plane, "body_names": [piece]}),
     );
+    if let Some(id) = out.get("id").and_then(Value::as_u64).filter(|_| beyond) {
+        ctx.splits_beyond_tool.insert(id);
+    }
     if let (Some(given), Some(feature)) = (given_name, out.get("id").and_then(Value::as_u64)) {
         ctx.split_names.push(super::SplitName {
             feature,
@@ -2872,6 +2883,88 @@ mod tests {
         // A plane has no end, and a source that states no pieces keeps its outcome.
         assert!(!replay("plane", json!("all"), across));
         assert!(!replay("faces", Value::Null, across));
+    }
+
+    #[test]
+    fn a_plane_cuts_beyond_its_faces_where_a_straight_edge_crosses_it_outside_them() {
+        type Point = [f64; 3];
+        let at = |p: Point| json!({"x": p[0], "y": p[1], "z": p[2]});
+        let middle = |a: Point, b: Point| [0usize, 1, 2].map(|n| (a[n] + b[n]) / 2.0);
+        let sample = |id: String, face: &str, a: Point, b: Point, mid: Point| {
+            let tangent = [0usize, 1, 2].map(|n| b[n] - a[n]);
+            json!({"edge": id, "faces": [face], "supports": [],
+                "start": at(a), "end": at(b), "interior": at(mid), "tangent": at(tangent)})
+        };
+        // A rectangle on x = 15 over `y` and `z`, as boundary edges of `face`.
+        let ring = |face: &str, y: [f64; 2], z: [f64; 2]| -> Vec<Value> {
+            let corners = [(y[0], z[0]), (y[1], z[0]), (y[1], z[1]), (y[0], z[1])];
+            (0..4)
+                .map(|n| {
+                    let (from, to) = (corners[n], corners[(n + 1) % 4]);
+                    let (a, b) = ([15.0, from.0, from.1], [15.0, to.0, to.1]);
+                    sample(format!("{face}-{}-{n}", y[0]), face, a, b, middle(a, b))
+                })
+                .collect()
+        };
+        let input = |mut edges: Vec<Value>, side: Value| {
+            edges.push(side);
+            json!({"id": "s", "input_of": "split", "shell_complete": true,
+                "bodies": ["before", "other"], "faces": ["tool", "second", "side"],
+                "face_owners": [{"face": "tool", "body": "other"},
+                    {"face": "second", "body": "other"}, {"face": "side", "body": "before"}],
+                "edge_geometry": edges})
+        };
+        let judged = |input: &Value, tools: &[&str], body: &str| {
+            let model = json!({"feature_input_topologies": [input]});
+            let ctx = Context::testing(&model);
+            let faces = json!({"state": "s", "faces": tools});
+            let plane = ([15.0, 5.0, 5.0], [1.0, 0.0, 0.0]);
+            let source = json!({"id": "split"});
+            super::super::face_profile::crosses_beyond(input, &source, &faces, body, plane, &ctx)
+        };
+        let line = |a: Point, b: Point| sample("side".into(), "side", a, b, middle(a, b));
+        // An edge along X at `y`, between two X.
+        let along = |y: f64, from: f64, to: f64| line([from, y, 5.0], [to, y, 5.0]);
+        let tool = || ring("tool", [0.0, 10.0], [0.0, 10.0]);
+        let plain = |side: Value| judged(&input(tool(), side), &["tool"], "before").unwrap();
+        // Beyond the face, in either direction.
+        assert!(plain(along(30.0, 10.0, 20.0)));
+        assert!(plain(along(30.0, 20.0, 10.0)));
+        // Ends before the plane, ends on it, lies in it, crosses the face, crosses its boundary.
+        assert!(!plain(along(30.0, 10.0, 14.0)));
+        assert!(!plain(along(30.0, 10.0, 15.0)));
+        assert!(!plain(line([15.0, 30.0, 0.0], [15.0, 30.0, 9.0])));
+        assert!(!plain(along(5.0, 10.0, 20.0)));
+        assert!(!plain(along(10.0, 10.0, 20.0)));
+        // A curved edge is not judged, whatever its samples look like.
+        let (a, b) = ([10.0, 30.0, 5.0], [20.0, 30.0, 5.0]);
+        let bent = sample("side".into(), "side", a, b, [15.0, 30.0, 10.0]);
+        assert!(!plain(bent));
+        let mut wavy = along(30.0, 10.0, 20.0);
+        wavy["curve_kind"] = json!("nurbs");
+        assert!(!plain(wavy));
+        // Another body's edge says nothing, nor does a state that may not be the one right
+        // before the split.
+        let mut beyond = input(tool(), along(30.0, 10.0, 20.0));
+        assert_eq!(judged(&beyond, &["tool"], "other"), Some(false));
+        beyond["shell_complete"] = json!(false);
+        assert_eq!(judged(&beyond, &["tool"], "before"), None);
+        // A hole of the face cuts nothing.
+        let holed = |y: f64| {
+            let edges = [tool(), ring("tool", [4.0, 6.0], [4.0, 6.0])].concat();
+            judged(&input(edges, along(y, 10.0, 20.0)), &["tool"], "before")
+        };
+        assert_eq!(holed(5.0), Some(true));
+        assert_eq!(holed(2.0), Some(false));
+        // Two coplanar faces: on either of them, and between them.
+        let two = |y: f64| {
+            let edges = [tool(), ring("second", [20.0, 40.0], [0.0, 10.0])].concat();
+            let input = input(edges, along(y, 10.0, 20.0));
+            judged(&input, &["tool", "second"], "before")
+        };
+        assert_eq!(two(5.0), Some(false));
+        assert_eq!(two(30.0), Some(false));
+        assert_eq!(two(15.0), Some(true));
     }
 
     #[test]

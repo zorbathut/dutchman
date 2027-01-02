@@ -315,6 +315,29 @@ const BOTH_CUT: &[[f64; 2]] = &[
     [0.0, 20.0],
 ];
 
+/// The same with a right post that ends at y = 15, before the plane of the splitting face: the
+/// face and its whole plane cut alike.
+const SHORT_POSTS: &[[f64; 2]] = &[
+    [0.0, 0.0],
+    [35.0, 0.0],
+    [35.0, 15.0],
+    [25.0, 15.0],
+    [25.0, 10.0],
+    [10.0, 10.0],
+    [10.0, 30.0],
+    [0.0, 30.0],
+];
+const SHORT_CUT: &[[f64; 2]] = &[
+    [0.0, 0.0],
+    [35.0, 0.0],
+    [35.0, 15.0],
+    [25.0, 15.0],
+    [25.0, 10.0],
+    [10.0, 10.0],
+    [10.0, 20.0],
+    [0.0, 20.0],
+];
+
 /// The records of the body `body`: `outline`, counterclockwise, from z = 0 to 10. The other ids
 /// are in `space`, and the face on side `i` of the outline has the key `i`.
 pub(super) fn plate(space: &str, body: &str, name: &str, outline: &[[f64; 2]]) -> Value {
@@ -445,11 +468,27 @@ pub(super) fn together(parts: &[&Value]) -> Value {
     out
 }
 
+/// What the right post and "Extend Splitting Tool" are in [`posts_split_by_a_short_face`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Right {
+    /// The plane of the face crosses the post, which the face does not reach.
+    Beyond,
+    /// The same with the setting on.
+    Extended,
+    /// The post ends before the plane.
+    Short,
+}
+
 /// A plate with two posts, a tool plate, and a split of the first by the side of the second that
-/// covers the left post only, with "Extend Splitting Tool" off. The body that is split keeps its
-/// id, as in Fusion. `later` adds a step Dutchman doesn't map, so that the history stops after
-/// the split. The design stores the bodies after `states`.
-fn posts_split_by_a_short_face(later: bool, states: &[usize]) -> Model {
+/// covers the left post only, with "Extend Splitting Tool" off unless `right` says otherwise. The
+/// body that is split keeps its id, as in Fusion. `later` adds a step Dutchman doesn't map, so
+/// that the history stops after the split. The design stores the bodies after `states`.
+fn posts_split_by_a_short_face(later: bool, states: &[usize], right: Right) -> Model {
+    let (outline, cut) = if right == Right::Short {
+        (SHORT_POSTS, SHORT_CUT)
+    } else {
+        (POSTS, ONE_CUT)
+    };
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../dutchman-core/tests/fixtures/generated_unit_cube.f3d");
     let mut model =
@@ -461,9 +500,9 @@ fn posts_split_by_a_short_face(later: bool, states: &[usize]) -> Model {
         "synthetic:top:body#0",
         "synthetic:tool:body#0",
     );
-    let before = plate("posts", posts, "Posts", POSTS);
+    let before = plate("posts", posts, "Posts", outline);
     let cutter = plate("tool", tool, "Tool", TOOL);
-    let after = plate("rest", posts, "Posts", ONE_CUT);
+    let after = plate("rest", posts, "Posts", cut);
     let cut_off = plate("top", top, "Posts (1)", LEFT_TOP);
     wire["geometry"] = together(&[&after, &cut_off, &cutter]);
     let mut nothing = before.clone();
@@ -485,7 +524,7 @@ fn posts_split_by_a_short_face(later: bool, states: &[usize]) -> Model {
     let xyz = |x: f64, y: f64, z: f64| json!({"x": x, "y": y, "z": z});
     let mut sketches = Vec::new();
     let mut entities = Vec::new();
-    for (n, outline) in [(1, POSTS), (2, TOOL)] {
+    for (n, outline) in [(1, outline), (2, TOOL)] {
         let id = format!("test:design:sketch#{n}");
         sketches.push(
             json!({"id": id, "owner": feature_id(n), "name": format!("Sketch {n}"),
@@ -513,7 +552,7 @@ fn posts_split_by_a_short_face(later: bool, states: &[usize]) -> Model {
     let split = json!({"kind": "split", "value": {"mode": {"kind": "by_tools",
         "targets": pick(1, "body", posts),
         "tools": {"kind": "geometry", "tools": pick(2, "face", "synthetic:tool:face#0"),
-            "extend": {"kind": "off"}},
+            "extend": {"kind": if right == Right::Extended { "extended" } else { "off" }}},
         "kept": {"kind": "all", "value": {"form": "bodies"}}},
         "native_options": {}, "source_settings": {}}});
     let unmapped = json!({"kind": "native", "value": {"kind": "f3d:Align",
@@ -589,7 +628,10 @@ pub(super) fn measured(outline: &[[f64; 2]]) -> Value {
 /// Answers as SolidCraft does for [`posts_split_by_a_short_face`]: a split cuts the whole body
 /// along its plane, both posts, and a design without a live extrude holds the source's bodies.
 #[derive(Debug)]
-struct Plates;
+struct Plates {
+    /// Whether the right post ends before the plane.
+    short: bool,
+}
 
 impl SolidCraftEvaluator for Plates {
     fn evaluate(&self, design: &[u8], _: Duration, _: &str) -> Result<Value, String> {
@@ -608,6 +650,9 @@ impl SolidCraftEvaluator for Plates {
         }
         let count = |kind: &str| live.iter().filter(|row| row["type"] == kind).count();
         let outlines = match (count("extrude"), count("split")) {
+            (0, _) | (2, 1) if self.short => vec![SHORT_CUT, LEFT_TOP, TOOL],
+            (1, _) if self.short => vec![SHORT_POSTS],
+            (_, 0) if self.short => vec![SHORT_POSTS, TOOL],
             (0, _) => vec![ONE_CUT, LEFT_TOP, TOOL],
             (1, _) => vec![POSTS],
             (_, 0) => vec![POSTS, TOOL],
@@ -630,12 +675,13 @@ impl SolidCraftEvaluator for Plates {
 fn split_posts(
     later: bool,
     states: &[usize],
+    right: Right,
     writer: &SolidCraftWriter,
 ) -> (Vec<Value>, dutchman_core::Outcome) {
     let (mut bytes, mut report) = (Vec::new(), Report::default());
     writer
         .write(
-            &posts_split_by_a_short_face(later, states),
+            &posts_split_by_a_short_face(later, states, right),
             &mut bytes,
             &mut report,
         )
@@ -660,7 +706,7 @@ fn split_step(outcome: &dutchman_core::Outcome) -> &dutchman_core::FeatureOutcom
 /// ends the history or a step after it does. The two extrudes before it are right and stay.
 fn assert_the_wrong_split_is_dropped(writer: &SolidCraftWriter) {
     for later in [false, true] {
-        let (written, outcome) = split_posts(later, &[1, 2, 3], writer);
+        let (written, outcome) = split_posts(later, &[1, 2, 3], Right::Beyond, writer);
         let split = split_step(&outcome);
         let why = split.reason.as_deref().unwrap_or_default();
         assert_eq!(split.status, FeatureStatus::Blocked, "{:?}", outcome.check);
@@ -677,16 +723,16 @@ fn assert_the_wrong_split_is_dropped(writer: &SolidCraftWriter) {
     }
 }
 
-fn scripted() -> SolidCraftWriter {
+fn scripted(short: bool) -> SolidCraftWriter {
     SolidCraftWriter::new()
-        .evaluator(Arc::new(Plates))
+        .evaluator(Arc::new(Plates { short }))
         .target_version(Some(dutchman_solidcraft::SolidCraftVersion::V0_52_0))
 }
 
 #[test]
 fn a_split_by_a_face_over_one_of_two_posts_is_not_kept_when_it_cuts_both() {
     let _integration_test = crate::parallel_test();
-    assert_the_wrong_split_is_dropped(&scripted());
+    assert_the_wrong_split_is_dropped(&scripted(false));
 }
 
 #[test]
@@ -706,19 +752,46 @@ fn solidcraft_finds_that_a_split_over_one_of_two_posts_cuts_both() {
     assert_the_wrong_split_is_dropped(&SolidCraftWriter::new().verification(verification));
 }
 
-/// Without the bodies Fusion stores after the split, nothing shows that a partial history cuts
-/// one post too many. The split stays, and the report has to say that it was not confirmed.
+/// Without the bodies Fusion stores after the split, no comparison shows that a partial history
+/// cuts one post too many. The body right before the split does: edges of the right post cross
+/// the plane beyond the face. So the history stops there, with or without a check.
 #[test]
-fn a_split_over_one_of_two_posts_without_a_stored_result_is_marked_unchecked() {
+fn a_split_over_one_of_two_posts_without_a_stored_result_is_refused() {
     let _integration_test = crate::parallel_test();
-    let (written, outcome) = split_posts(true, &[1, 2], &scripted());
-    let split = split_step(&outcome);
-    assert_eq!(split.status, FeatureStatus::Mapped, "{:?}", outcome.check);
-    assert!(split.body_unchecked, "{:?}", outcome.check);
-    assert!(written.iter().any(|row| row["type"] == "split"));
-    let said = matches!(&outcome.check, dutchman_core::Check::Partial(why)
-        if why.contains("1 rebuilt feature could not be confirmed"));
-    assert!(said, "{:?}", outcome.check);
+    let unchecked = SolidCraftWriter::new()
+        .verification(Verification::Off)
+        .target_version(Some(dutchman_solidcraft::SolidCraftVersion::V0_52_0));
+    for writer in [scripted(false), unchecked] {
+        let (written, outcome) = split_posts(true, &[1, 2], Right::Beyond, &writer);
+        let split = split_step(&outcome);
+        assert_eq!(split.status, FeatureStatus::Blocked, "{:?}", outcome.check);
+        let why = split.reason.as_deref().unwrap_or_default();
+        assert!(why.contains("ends before part of the body"), "{why}");
+        let said = matches!(&outcome.check, dutchman_core::Check::Partial(check)
+            if check.contains("ends before part of the body"));
+        assert!(said, "{:?}", outcome.check);
+        let count = |kind: &str| written.iter().filter(|row| row["type"] == kind).count();
+        assert_eq!((count("extrude"), count("split")), (2, 0), "{why}");
+    }
+}
+
+/// A right post that ends before the plane is cut by neither the face nor its plane, and with
+/// the setting on Fusion cuts along the whole plane too. The split stays, and without a stored
+/// result the report has to say that it was not confirmed.
+#[test]
+fn a_split_that_cuts_as_its_face_does_is_marked_unchecked_without_a_stored_result() {
+    let _integration_test = crate::parallel_test();
+    for right in [Right::Short, Right::Extended] {
+        let writer = scripted(right == Right::Short);
+        let (written, outcome) = split_posts(true, &[1, 2], right, &writer);
+        let split = split_step(&outcome);
+        assert_eq!(split.status, FeatureStatus::Mapped, "{:?}", outcome.check);
+        assert!(split.body_unchecked, "{right:?}: {:?}", outcome.check);
+        assert!(written.iter().any(|row| row["type"] == "split"));
+        let said = matches!(&outcome.check, dutchman_core::Check::Partial(why)
+            if why.contains("1 rebuilt feature could not be confirmed"));
+        assert!(said, "{right:?}: {:?}", outcome.check);
+    }
 }
 
 /// With the check off nobody finds the wrong cut, so the split may only be in the suppressed
@@ -730,7 +803,7 @@ fn an_unchecked_split_over_one_of_two_posts_stays_suppressed() {
         .verification(Verification::Off)
         .target_version(Some(dutchman_solidcraft::SolidCraftVersion::V0_52_0));
     for later in [false, true] {
-        let (written, outcome) = split_posts(later, &[1, 2, 3], &writer);
+        let (written, outcome) = split_posts(later, &[1, 2, 3], Right::Beyond, &writer);
         assert_eq!(outcome.mode, dutchman_core::Mode::PartialHistory);
         let split = written.iter().find(|row| row["type"] == "split").unwrap();
         assert_eq!(split["suppressed"], true, "later step {later}");

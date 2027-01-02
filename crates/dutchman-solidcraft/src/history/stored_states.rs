@@ -328,6 +328,67 @@ pub(super) mod tests {
         assert!(steps.len() == 2 && steps.values().all(|step| !step.counted && !step.complete));
     }
 
+    /// A split that cuts beyond its tool stays where a stored state can show what it made.
+    #[test]
+    fn a_split_beyond_its_tool_waits_only_for_a_state_that_can_differ() {
+        let cube = ([0.0; 3], [10.0; 3]);
+        let step = StoredStep {
+            bodies: vec![MeasuredBody {
+                id: "synthetic:body#1".to_owned(),
+                bounds: Some(StoredBox {
+                    outer: cube,
+                    inner: Some(cube),
+                }),
+                faces: None,
+                volume: None,
+                centroid: None,
+                area: None,
+                pieces: 1,
+                as_it_ends: false,
+            }],
+            counted: true,
+            complete: true,
+            may_be_short: false,
+        };
+        let with = |row: usize, step: StoredStep| History {
+            features: vec![
+                json!({"id": 1, "type": "extrude", "name": "Posts"}),
+                json!({"id": 2, "type": "split", "name": "Split"}),
+                json!({"id": 3, "type": "fillet", "name": "Fillet"}),
+            ],
+            sources: BTreeMap::from([(1, 0), (2, 1), (3, 2)]),
+            splits_beyond_tool: BTreeSet::from([2]),
+            stored_states: BTreeMap::from([(row, step)]),
+            ..History::default()
+        };
+        let refused = |history: &History, confirmed: &[usize]| {
+            let confirmed = confirmed.iter().copied().collect();
+            let found = history.first_split_beyond_tool(&confirmed);
+            found.map(|(row, _)| row)
+        };
+        // A state before the split says nothing; one after it, or after a later step, does.
+        assert_eq!(refused(&with(0, step.clone()), &[0]), Some(1));
+        for row in [1, 2] {
+            assert_eq!(refused(&with(row, step.clone()), &[]), None);
+        }
+        // A later step that was cut is no longer compared.
+        let mut cut = with(2, step.clone());
+        cut.features.pop();
+        assert_eq!(refused(&cut, &[]), Some(1));
+        // States in which no difference would count, unless one was found to match.
+        let mut short = step.clone();
+        short.may_be_short = true;
+        let mut pieces = step.clone();
+        pieces.bodies[0].pieces = 2;
+        let mut unmeasured = step;
+        unmeasured.bodies[0].bounds = None;
+        for state in [short, pieces, unmeasured] {
+            let history = with(1, state);
+            assert_eq!(refused(&history, &[]), Some(1));
+            assert_eq!(refused(&history, &[1]), None);
+        }
+    }
+
     #[test]
     fn only_a_complete_step_of_exact_bodies_proves_an_inference() {
         let cube = ([0.0; 3], [10.0; 3]);

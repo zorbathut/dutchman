@@ -459,6 +459,18 @@ pub(crate) fn compare(stored: &StoredStep, replayed: &[Replayed]) -> Agreement {
     }
 }
 
+/// Whether comparing a replay with `stored` can show that the step made a wrong body: the state
+/// holds the step's own changes, and [`compare`] can tell one of its bodies from another.
+pub(crate) fn can_differ(stored: &StoredStep) -> bool {
+    !stored.may_be_short
+        && stored.bodies.len() <= MAX_BODIES
+        && stored.bodies.iter().all(|body| body.pieces <= 1)
+        && stored
+            .bodies
+            .iter()
+            .any(|body| body.bounds.is_some() || body.volume.is_some())
+}
+
 fn compare_whole(stored: &StoredStep, replayed: &[Replayed]) -> Agreement {
     let bodies = &stored.bodies;
     if bodies.is_empty() || bodies.len().max(replayed.len()) > MAX_BODIES {

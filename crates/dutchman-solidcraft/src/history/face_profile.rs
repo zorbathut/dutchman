@@ -1635,6 +1635,148 @@ fn surface_named(kind: Option<&str>) -> String {
         .map_or_else(String::new, |kind| format!(": it is a {kind} surface"))
 }
 
+/// Two unit directions that span the plane with the unit normal `normal`.
+fn axes(normal: V3) -> Result<(V3, V3), String> {
+    let helper = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        .into_iter()
+        .min_by(|a, b| dot(*a, normal).abs().total_cmp(&dot(*b, normal).abs()))
+        .ok_or("its face has no plane")?;
+    let x = unit(cross(helper, normal)).ok_or("its face has no plane")?;
+    let y = unit(cross(normal, x)).ok_or("its face has no plane")?;
+    Ok((x, y))
+}
+
+/// The most a curved edge of `face` lies from the chords [`planar_rings`] draws for it.
+fn sagitta(face: &Boundary) -> f64 {
+    face.edges
+        .iter()
+        .map(|edge| match edge {
+            Edge::Line { .. } => 0.0,
+            Edge::Arc { radius, .. } => {
+                radius
+                    * (2.0
+                        * (edge_sweep(edge) / (4.0 * f64::from(ARC_STEPS)))
+                            .sin()
+                            .powi(2))
+            }
+            Edge::Circle { radius, .. } => {
+                radius * (2.0 * (TAU / (4.0 * f64::from(CIRCLE_STEPS))).sin().powi(2))
+            }
+            Edge::Ellipse(piece) => piece.sagitta(),
+        })
+        .fold(0.0, f64::max)
+}
+
+/// Most crossings of a splitting plane looked at to find one outside the splitting faces.
+const CROSSINGS: usize = 1024;
+
+/// Whether the plane of the flat input faces `value` selects cuts the body `body` where none of
+/// those faces reaches: a straight edge the body has right before the step crosses the plane
+/// outside all of them, or in a hole. An edge that lies in the plane, ends on it, or crosses it
+/// on a face's boundary shows nothing, and a curved edge is not judged. `None` when the state
+/// right before the step is not known whole.
+pub(super) fn plane_cuts_beyond(
+    feature: &Value,
+    value: &Value,
+    body: &str,
+    plane: (V3, V3),
+    ctx: &Context,
+) -> Option<bool> {
+    let input = ctx.states()?.input_topology(feature.get("id")?.as_str()?)?;
+    crosses_beyond(&input, feature, value, body, plane, ctx)
+}
+
+/// [`plane_cuts_beyond`], from the sampled state `input`.
+pub(super) fn crosses_beyond(
+    input: &Value,
+    feature: &Value,
+    value: &Value,
+    body: &str,
+    (origin, normal): (V3, V3),
+    ctx: &Context,
+) -> Option<bool> {
+    // An earlier state that is merely the nearest one can hold edges the body has lost since.
+    if input.get("shell_complete")?.as_bool() != Some(true) {
+        return None;
+    }
+    let rows = |key: &str| input.get(key).and_then(Value::as_array);
+    let own: std::collections::BTreeSet<&str> = rows("face_owners")?
+        .iter()
+        .filter(|owner| owner.get("body").and_then(Value::as_str) == Some(body))
+        .filter_map(|owner| owner.get("face").and_then(Value::as_str))
+        .collect();
+    let (x, y) = axes(normal).ok()?;
+    let ids = value.get("faces")?.as_array()?;
+    if ids.is_empty() || ids.len() > FACES {
+        return None;
+    }
+    // One by one, as coplanar splitting faces may share an edge.
+    let mut faces = Vec::new();
+    for id in ids {
+        let one = json!({"state": value.get("state"), "faces": [id]});
+        let boundary = boundaries(feature, &one, ctx).ok()?;
+        let [face] = boundary.as_slice() else {
+            return None;
+        };
+        let rings = planar_rings(face, origin, normal, x, y).ok()?;
+        faces.push((rings, sagitta(face)));
+    }
+    let mut crossings = 0usize;
+    for sample in rows("edge_geometry")? {
+        let of_body = sample
+            .get("faces")
+            .and_then(Value::as_array)
+            .is_some_and(|beside| {
+                let mut beside = beside.iter().filter_map(Value::as_str);
+                beside.any(|face| own.contains(face))
+            });
+        let curved = sample
+            .get("curve_kind")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| kind != "line");
+        if !of_body || curved {
+            continue;
+        }
+        let Ok(Edge::Line { start, end }) = edge(sample) else {
+            continue;
+        };
+        let (from, to) = (sub(start, origin), sub(end, origin));
+        // As flat as `plane` takes the faces to be, as far out as this edge reaches.
+        let flat = NEAR * norm(from).max(norm(to)).max(1.0);
+        let (from, to) = (dot(from, normal), dot(to, normal));
+        if from.abs() <= flat || to.abs() <= flat || (from > 0.0) == (to > 0.0) {
+            continue;
+        }
+        crossings = crossings.saturating_add(1);
+        if crossings > CROSSINGS {
+            return None;
+        }
+        let (along, gap) = (sub(end, start), from.abs() + to.abs());
+        let at = sub(add(start, scale(along, from.abs() / gap)), origin);
+        // An edge that runs almost along the plane crosses it at a less certain point.
+        let room = flat * (norm(along) / gap).max(1.0);
+        let at = [dot(at, x), dot(at, y)];
+        if faces
+            .iter()
+            .all(|(rings, sagitta)| lies_outside(rings, at, sagitta + room))
+        {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+/// Whether `p` lies outside the face bounded by `rings`, or in a hole of it, and farther than
+/// `room` from every boundary.
+fn lies_outside(rings: &[Vec<[f64; 2]>], p: [f64; 2], room: f64) -> bool {
+    rings.iter().filter(|ring| inside(ring, p)).count() % 2 == 0
+        && rings.iter().all(|ring| {
+            ring.iter()
+                .zip(ring.iter().cycle().skip(1))
+                .all(|(a, b)| segment_distance(p, *a, *b) > room)
+        })
+}
+
 fn entry_face(
     feature: &Value,
     value: &Value,
@@ -1659,31 +1801,9 @@ fn entry_face(
         return Ok(None);
     }
     circular_boundary_supported(ctx)?;
-    let helper = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
-        .into_iter()
-        .min_by(|a, b| dot(*a, normal).abs().total_cmp(&dot(*b, normal).abs()))
-        .ok_or("its face has no plane")?;
-    let x = unit(cross(helper, normal)).ok_or("its face has no plane")?;
-    let y = unit(cross(normal, x)).ok_or("its face has no plane")?;
+    let (x, y) = axes(normal)?;
     let rings = planar_rings(face, origin, normal, x, y)?;
-    let sagitta = face
-        .edges
-        .iter()
-        .map(|edge| match edge {
-            Edge::Line { .. } => 0.0,
-            Edge::Arc { radius, .. } => {
-                radius
-                    * (2.0
-                        * (edge_sweep(edge) / (4.0 * f64::from(ARC_STEPS)))
-                            .sin()
-                            .powi(2))
-            }
-            Edge::Circle { radius, .. } => {
-                radius * (2.0 * (TAU / (4.0 * f64::from(CIRCLE_STEPS))).sin().powi(2))
-            }
-            Edge::Ellipse(piece) => piece.sagitta(),
-        })
-        .fold(0.0, f64::max);
+    let sagitta = sagitta(face);
     face.area = area(face, origin, x, y)?;
     Ok(Some(EntryFace {
         point: origin,

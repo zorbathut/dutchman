@@ -2353,7 +2353,14 @@ impl SolidCraftWriter {
                 .result
                 .as_ref()
                 .is_ok_and(|history| history.stop.is_some());
-        if partial && self.selected_evaluator(&self.verification).is_ok() {
+        // Whether such a split stays depends on which states are stored, also without a check.
+        let asked = || {
+            mapping
+                .result
+                .as_ref()
+                .is_ok_and(|history| !history.splits_beyond_tool.is_empty())
+        };
+        if partial && (asked() || self.selected_evaluator(&self.verification).is_ok()) {
             history::stored_states::measure(mapping, stored, part);
         }
     }
@@ -2416,7 +2423,8 @@ impl SolidCraftWriter {
         // Each cut takes at least that step, so this ends.
         while matches!(check, Check::Partial(_))
             && (unconfirmed_offset_stop(mapping, &compared.confirmed)
-                || unconfirmed_resize_stop(mapping, &compared.confirmed))
+                || unconfirmed_resize_stop(mapping, &compared.confirmed)
+                || split_beyond_tool_stop(mapping, &compared.confirmed))
         {
             compared = Compared::default();
             check = self.partial_prefix(
@@ -5661,6 +5669,29 @@ fn unconfirmed_resize_stop(
          the original could confirm the resized body"
     );
     history::shorten(mapping, source, why);
+    true
+}
+
+/// Cuts the history before its first split that cuts more than the source did and that no stored
+/// body can show. False when it has none, or when every step is kept: then the original's
+/// finished bodies follow the split.
+fn split_beyond_tool_stop(
+    mapping: &mut history::Mapping,
+    confirmed: &std::collections::BTreeSet<usize>,
+) -> bool {
+    let stop = mapping
+        .result
+        .as_ref()
+        .ok()
+        .filter(|history| {
+            let stop = history.stop.as_deref();
+            !stop.is_some_and(|stop| stop.starts_with(ALL_KEPT))
+        })
+        .and_then(|history| history.first_split_beyond_tool(confirmed));
+    let Some((row, why)) = stop else {
+        return false;
+    };
+    history::shorten(mapping, row, why);
     true
 }
 

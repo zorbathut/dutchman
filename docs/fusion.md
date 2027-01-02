@@ -760,7 +760,10 @@ keeps the body's name in the source keeps it in SolidCraft too. A target body th
 its faces is that face's body in the input state. Input faces whose boundaries prove they lie on one plane split
 too: their plane extends through the target body. With "Extend Splitting Tool"
 off, SolidCraft has to confirm the history unless two stored pieces with flat sides show that
-the faces reach across the body. With the setting on, a Split Body by flat
+the faces reach across the body. A history that stops later in the timeline stops at the Split
+instead when a straight edge of the body crosses that plane where the faces do not reach and no
+body stored after the Split can show the result: SolidCraft would cut more than the source did.
+With the setting on, a Split Body by flat
 faces on one plane splits by that whole plane, as Fusion's extended faces do, however many pieces
 it leaves. With the setting on, a curved face, faces on several planes, a surface body, or a sketch
 as the tool stops the Split with a named reason, and the final shape is kept. A split by a surface
