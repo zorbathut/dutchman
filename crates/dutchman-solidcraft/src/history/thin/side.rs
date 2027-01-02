@@ -12,7 +12,7 @@ use super::super::sketch::{distance, Curve, Mapped, P2};
 const STRAIGHT: f64 = 1e-9;
 
 /// How far SolidCraft's solver is taken to move a point of a chain: this many millimeters, or this
-/// share of the chain's length where that is more.
+/// share of the chain's length where that is more. An estimate, not a limit SolidCraft states.
 ///
 /// SolidCraft solves a sketch again whenever it evaluates it. Constraints that hold within 1e-9
 /// move nothing, and others are solved down to rounding. Dutchman writes dimensions that are off
@@ -55,7 +55,10 @@ pub(super) fn written(
 }
 
 /// Whether SolidCraft finds the chain bent to the right. A straight chain and one that bends left
-/// both have their inside on the left, so no bend to that side is too small.
+/// both have their inside on the left, so straightening a chain that bends left turns nothing.
+///
+/// The solver could also bend a straight chain to the right, which is not refused: a dimension
+/// that is off by 1e-6 mm can give a chain of 20 mm a bend of about -2.5e-8.
 fn bends_right(chain: &Bend) -> Result<bool, String> {
     // A chain and its chord are at most twice as long as the chain, so points that move this far
     // change the area between them by no more than twice the move times the length.
