@@ -107,6 +107,13 @@ pub(super) fn state(
     }
     let mut places: BTreeMap<String, Placement3x4> = BTreeMap::new();
     selections(&definition, &mut |picks| {
+        // The reader names no component in a selection of both, so it says nothing of the sketch.
+        let drawn = picks
+            .iter()
+            .filter(|pick| sketch(pick, sketch_of).is_some());
+        if ![0, picks.len()].contains(&drawn.count()) {
+            return None;
+        }
         for pick in picks {
             let named = pick.get("context").filter(|context| !context.is_null());
             let Some(sketch) = sketch(pick, sketch_of) else {
@@ -309,8 +316,14 @@ mod tests {
         point["inputs"] = json!([{"role": {"subject": "whole", "relation": {"kind": "coincident"}},
             "reference": {"kind": "picks", "value": picks(2, Some(NEAR))}, "reversed": false}]);
         to_point["value"]["end"] = json!({"point": point});
-        assert!(solved_elsewhere(&to_point));
-        assert!(!solved_elsewhere(&loft(&[section(1, Some(NEAR))])));
+        assert!(placed(&step(to_point)).is_none());
+        assert!(placed(&step(loft(&[section(1, Some(NEAR))]))).is_some());
+        // A section of a sketch and an edge names no component, wherever the sketch is.
+        let edge = json!({"target": {"kind": "native", "value": {}},
+            "native": {"codec": "f3d", "value": {"kind": "integers", "value": [3]}}});
+        let mut mixed = section(2, None);
+        mixed["picks"]["value"].as_array_mut().unwrap().push(edge);
+        assert!(placed(&step(loft(&[section(1, Some(NEAR)), mixed]))).is_none());
     }
 
     #[test]
