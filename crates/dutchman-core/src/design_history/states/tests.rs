@@ -4557,6 +4557,42 @@ fn project_paste_with(
 const SOURCE: &str = "synthetic:source:body#0";
 
 #[test]
+fn a_paste_can_name_the_occurrence_its_source_was_picked_on() {
+    let step = |id: &str| json!([{"occurrence": id, "selector": {"kind": "single"}}]);
+    let mut operation = copy_of(Some(SOURCE));
+    operation["value"]["source"]["picks"]["value"][0]["context"] = json!({"kind": "in_context",
+        "value": {"assembly": {"definition": SCOPE},
+            "own": step("test:model:occurrence#1"), "target": step("test:model:occurrence#2")}});
+    let source = ("source", 20.0, Some(SCOPE));
+    let project = |pasted| {
+        project_paste(
+            operation.clone(),
+            Some(&[source]),
+            &[source, ("pasted", 20.0, Some(pasted))],
+        )
+    };
+    let (row, messages) = project(SCOPE);
+    let copy = &row["definition"]["value"];
+    assert_eq!(copy["kind"], "move_body", "{row} {messages}");
+    assert_eq!(copy["value"]["bodies"]["value"]["bodies"], json!([SOURCE]));
+    // In another component it is a stored body, as it is without the occurrence.
+    let (row, messages) = project(OTHER);
+    let stored = &row["definition"]["value"];
+    assert_eq!(stored["kind"], "base_feature", "{row} {messages}");
+    assert_eq!(stored["value"].get("unsourced"), None, "{row}");
+    // A body that lies elsewhere is no copy of the picked one, whichever occurrence it was on.
+    let (row, messages) = project_paste(
+        operation.clone(),
+        Some(&[source]),
+        &[source, ("pasted", 50.0, Some(SCOPE))],
+    );
+    assert_ne!(
+        row["definition"]["value"]["kind"], "move_body",
+        "{messages}"
+    );
+}
+
+#[test]
 fn a_copied_body_is_rebuilt_from_the_source_the_states_prove() {
     // With one component's owner on both sides, and with none stated, as in a part's slice.
     for owner in [None, Some(SCOPE)] {

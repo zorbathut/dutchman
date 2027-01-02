@@ -91,7 +91,10 @@ pub(crate) fn sources(operation: &Value) -> Result<Vec<String>, String> {
     picks
         .iter()
         .map(|pick| {
-            super::super::ops::refuse_stated(pick, &["target", "resolved", "native"], &[])?;
+            // The pick's context says which occurrence of the source's component it was made on. A
+            // body is the same in each, and the stored states show its component and place.
+            let known = ["target", "resolved", "native", "context"];
+            super::super::ops::refuse_stated(pick, &known, &[])?;
             match pick
                 .get("resolved")
                 .and_then(Value::as_array)
