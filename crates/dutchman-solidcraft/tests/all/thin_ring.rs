@@ -421,15 +421,38 @@ fn a_wall_beside_a_clockwise_open_chain_replays_on_the_stated_side() {
     }
     let evaluator = CliEvaluator::new(cli);
     // Left of the chain is outside its corner or arc, right is inside it.
-    let (corner, hook): (fn(&str) -> Model, fn(&str) -> Model) = (clockwise_corner, clockwise_hook);
     for (model, side, low, high, area) in [
-        (corner, "left", [0.0, -10.0], [11.0, 1.0], 21.0),
-        (corner, "right", [0.0, -10.0], [10.0, 0.0], 19.0),
+        (
+            clockwise_corner("left"),
+            "left",
+            [0.0, -10.0],
+            [11.0, 1.0],
+            21.0,
+        ),
+        (
+            clockwise_corner("right"),
+            "right",
+            [0.0, -10.0],
+            [10.0, 0.0],
+            19.0,
+        ),
         // Half a ring from 5 to 6 mm, and from 4 to 5 mm.
-        (hook, "left", [0.0, -11.0], [16.0, 1.0], 10.0 + 5.5 * PI),
-        (hook, "right", [0.0, -10.0], [15.0, 0.0], 10.0 + 4.5 * PI),
+        (
+            clockwise_hook("left"),
+            "left",
+            [0.0, -11.0],
+            [16.0, 1.0],
+            10.0 + 5.5 * PI,
+        ),
+        (
+            clockwise_hook("right"),
+            "right",
+            [0.0, -10.0],
+            [15.0, 0.0],
+            10.0 + 4.5 * PI,
+        ),
     ] {
-        let (output, _) = write(&model(side));
+        let (output, _) = write(&model);
         let measured = evaluator
             .evaluate(&output, Duration::from_secs(120), "thin-corner")
             .unwrap();
