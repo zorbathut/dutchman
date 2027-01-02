@@ -279,7 +279,7 @@ impl SolidCraftWriter {
         }
         let design = self
             .history_design(model, history, step, live, false)
-            .map_err(|_| "the steps could not be prepared for the comparison".to_owned())?;
+            .map_err(unprepared::steps)?;
         let rebuilt = live != Live::Original;
         let label = if rebuilt { "prefix" } else { "original" };
         finished::bodies(cli, self.timeout, label, &design, by_name)

@@ -48,6 +48,7 @@ mod shape;
 mod source_params;
 mod step;
 mod tolerances;
+mod unprepared;
 pub use tolerances::report as verification_tolerances;
 #[cfg(test)]
 mod testing;
@@ -1011,7 +1012,7 @@ impl SolidCraftWriter {
             }
             let design = self
                 .history_design(model, prefix, step, Live::History, false)
-                .map_err(|_| "the result could not be prepared for verification".to_owned())?;
+                .map_err(unprepared::result)?;
             if final_state {
                 let _measuring = progress.map(|p| p.measuring());
                 return match self.check_measurements(model, prefix, step, &design, progress, false)
@@ -1049,9 +1050,7 @@ impl SolidCraftWriter {
                             Err(why)
                         }
                     }
-                    Err(_) => {
-                        Err("the final solid could not be prepared for comparison".to_owned())
-                    }
+                    Err(err) => Err(unprepared::original(err)),
                 };
             }
             let stored = history
@@ -1241,7 +1240,7 @@ impl SolidCraftWriter {
     ) -> Result<(), String> {
         let design = self
             .history_design(model, prefix, step, Live::History, false)
-            .map_err(|_| "the result could not be prepared for verification".to_owned())?;
+            .map_err(unprepared::result)?;
         let (outcome, bodies) = verify::replay(cli, self.timeout, &design);
         if let verify::Outcome::Differs(why) | verify::Outcome::Unverified(why) = outcome {
             return Err(why);
@@ -1278,7 +1277,7 @@ impl SolidCraftWriter {
                 Live::History,
                 false,
             )
-            .map_err(|_| "the result could not be prepared for verification".to_owned())?;
+            .map_err(unprepared::result)?;
         verify::volume_shows(cli, self.timeout, &design, volume)
     }
 
@@ -1356,15 +1355,20 @@ impl SolidCraftWriter {
             let prefix = prefix.as_ref().unwrap_or(history);
             let design = self
                 .history_design(model, prefix, step, Live::History, false)
-                .ok()?;
+                .map_err(unprepared::result)?;
             let time = left(started);
-            (!time.is_zero()).then(|| verify::states::replay(cli.as_ref(), time, &design))?
+            if time.is_zero() {
+                // Said as `readings_spent` below.
+                return Err(String::new());
+            }
+            verify::states::replay(cli.as_ref(), time, &design)
+                .map_err(|why| unprepared::replayed(&why))
         };
-        // `None` when a replay gave no bodies.
+        // An error when a replay gave no bodies.
         let verdict = match &states {
             Some(states) if !states.after.may_be_short => replay(id).and_then(|replayed| {
                 if !change {
-                    return Some(judge_later(&states.after, &replayed));
+                    return Ok(judge_later(&states.after, &replayed));
                 }
                 let stored = states.before.as_ref().filter(|before| usable(before));
                 let earlier = match (stored, states.previous) {
@@ -1376,23 +1380,23 @@ impl SolidCraftWriter {
                     (None, Some(earlier)) => Before::Replayed(earlier),
                     (None, None) => Before::Nothing,
                 };
-                Some(judge(&before, &states.after, &replayed))
+                Ok(judge(&before, &states.after, &replayed))
             }),
-            _ => Some(Verdict::Silent),
+            _ => Ok(Verdict::Silent),
         };
         let spent = left(started).is_zero();
         // Measuring the states knows no limit of its own, and must not use up what is kept.
         let rest = readings.get();
         readings.set(rest.saturating_sub(started.elapsed()).max(rest.min(kept)));
         match verdict {
-            Some(Verdict::Confirms) => Ok(Fit::Matches(Measure {
+            Ok(Verdict::Confirms) => Ok(Fit::Matches(Measure {
                 against: dutchman_core::InferredAgainst::StoredBodies,
                 deviation: None,
             })),
-            Some(Verdict::Silent) => Ok(Fit::Unknown),
-            Some(Verdict::Refutes(why)) => Ok(Fit::Differs(why)),
-            None if spent => Ok(readings_spent()),
-            None => Err("the result could not be prepared for verification".to_owned()),
+            Ok(Verdict::Silent) => Ok(Fit::Unknown),
+            Ok(Verdict::Refutes(why)) => Ok(Fit::Differs(why)),
+            Err(_) if spent => Ok(readings_spent()),
+            Err(why) => Err(why),
         }
     }
 
@@ -1419,7 +1423,7 @@ impl SolidCraftWriter {
                 Live::History,
                 false,
             )
-            .map_err(|_| "the result could not be prepared for verification".to_owned())?;
+            .map_err(unprepared::result)?;
         let (outcome, bodies) = verify::replay(cli, self.timeout, &design);
         if let verify::Outcome::Differs(why) | verify::Outcome::Unverified(why) = outcome {
             return Err(why);
@@ -1543,7 +1547,7 @@ impl SolidCraftWriter {
         let _measuring = progress.map(|p| p.measuring());
         let design = writer
             .history_design(model, history, step, Live::History, false)
-            .map_err(|_| "the result could not be prepared for verification".to_owned())?;
+            .map_err(unprepared::result)?;
         let outcome = writer.check_measurements(model, history, step, &design, progress, true);
         if let Some(why) = bounded.refusal() {
             return Ok(Fit::Exhausted(why));
@@ -1555,7 +1559,7 @@ impl SolidCraftWriter {
             })),
             Ok(verify::Outcome::Differs(why)) => Ok(Fit::Differs(why)),
             Ok(verify::Outcome::Unverified(why)) => Err(why),
-            Err(_) => Err("the final solid could not be prepared for comparison".to_owned()),
+            Err(err) => Err(unprepared::original(err)),
         }
     }
     /// Writes the parameter names the mapping offers, each only where SolidCraft's replay
@@ -1661,7 +1665,7 @@ impl SolidCraftWriter {
                 .collect();
             let design = self
                 .history_design(model, &prefix, step, Live::History, false)
-                .map_err(|_| "the result could not be prepared for verification".to_owned())?;
+                .map_err(unprepared::result)?;
             let (outcome, bodies) = verify::replay(evaluator.as_ref(), self.timeout, &design);
             match outcome {
                 verify::Outcome::Matches => bodies
@@ -1728,7 +1732,7 @@ impl SolidCraftWriter {
         let volumes = |prefix: &history::History| -> Result<Result<Vec<f64>, String>, String> {
             let design = self
                 .history_design(model, prefix, step, Live::History, false)
-                .map_err(|_| "the result could not be prepared for verification".to_owned())?;
+                .map_err(unprepared::result)?;
             let (outcome, bodies) = verify::replay(evaluator.as_ref(), self.timeout, &design);
             match outcome {
                 verify::Outcome::Matches => bodies
@@ -1770,7 +1774,6 @@ impl SolidCraftWriter {
         cli: std::sync::Arc<dyn evaluator::SolidCraftEvaluator>,
         work: &work::Budget,
     ) -> Result<history::infer::Fit, String> {
-        let unprepared = |_| "the result could not be prepared for verification".to_owned();
         let missing = "no recorded result body at this step";
         let budget = self.timeout;
         let cli = evaluator::Counted {
@@ -1796,7 +1799,7 @@ impl SolidCraftWriter {
         prefix.features.truncate(at);
         let design = self
             .history_design(model, &prefix, step, Live::History, false)
-            .map_err(unprepared)?;
+            .map_err(unprepared::result)?;
         let (outcome, bodies, names) = verify::replay_named(&cli, budget, &design);
         if let verify::Outcome::Differs(why) | verify::Outcome::Unverified(why) = outcome {
             return Err(why);
@@ -1844,7 +1847,7 @@ impl SolidCraftWriter {
         prefix.features.truncate(at.saturating_add(1));
         let design = self
             .history_design(model, &prefix, step, Live::History, false)
-            .map_err(|_| "the result could not be prepared for verification".to_owned())?;
+            .map_err(unprepared::result)?;
         let (outcome, bodies) = verify::replay(cli, self.timeout, &design);
         match outcome {
             verify::Outcome::Matches
@@ -2834,7 +2837,7 @@ impl SolidCraftWriter {
             }
             let design = design(id)?;
             let started = dutchman_core::time::Instant::now();
-            let bodies = verify::states::replay(cli, self.timeout, &design);
+            let bodies = verify::states::replay(cli, self.timeout, &design).ok();
             expired.set(bodies.is_none() && started.elapsed() >= self.timeout);
             let bodies = bodies?;
             Some((verify::states::compare(stored, &bodies), bodies))

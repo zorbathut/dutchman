@@ -3079,6 +3079,12 @@ A join, cut, intersection, or hole that changes nothing in the replay, while the
 and after it show a changed body, stops the history at that step with the same loss. Its reason
 says `changes nothing in the rebuilt design, but in the source it changes a body's volume`.
 An unchecked step stops nothing by itself.
+A reason that says `the result could not be prepared for verification`,
+`the final solid could not be prepared for comparison` or
+`the steps could not be prepared for the comparison` goes on with the cause after a colon:
+`Dutchman could not write the design for the check`, with why, or what SolidCraft said when it
+rebuilt the result, such as `SolidCraft refused feature "Combine1"`. The cause is one line of
+limited length, and file paths in it are replaced by `a file`.
 When only the whole replay differs, the history stops after the last step that was confirmed.
 The conservative removal boundary does not identify the step that caused the difference.
 Earlier edits remain only when their source checkpoints pass: each stored body center has a

@@ -200,16 +200,33 @@ pub(super) fn read(eval: &Eval) -> Option<Vec<Replayed>> {
         .collect()
 }
 
-/// The bodies of `design` as SolidCraft replays it; `None` when it can't say.
+/// The bodies of `design` as SolidCraft replays it, or why it can't say.
 pub(crate) fn replay(
     cli: &(impl SolidCraftEvaluator + ?Sized),
     timeout: Duration,
     design: &[u8],
-) -> Option<Vec<Replayed>> {
-    match evaluate(cli, timeout, "prefix", design) {
-        Ok(Evaluation::Done(eval)) => read(&eval),
-        _ => None,
+) -> Result<Vec<Replayed>, String> {
+    match evaluate(cli, timeout, "prefix", design)? {
+        Evaluation::Done(eval) => read(&eval).ok_or_else(|| unread(&eval)),
+        Evaluation::Failed(why) => Err(why),
     }
+}
+
+/// Why [`read`] gives no bodies: the feature that failed, or a body without measurements.
+fn unread(eval: &Eval) -> String {
+    if let Some(Outcome::Differs(why) | Outcome::Unverified(why)) = timeline_outcome(eval) {
+        return why;
+    }
+    let unmeasured = "SolidCraft could not measure every body";
+    let rows = eval.raw.get("bodies").and_then(Value::as_array);
+    let error = rows.into_iter().flatten().find_map(|row| {
+        let why = row.get("error").and_then(Value::as_str)?;
+        (!why.is_empty()).then_some(why)
+    });
+    error.map_or_else(
+        || unmeasured.to_owned(),
+        |why| format!("{unmeasured}: {why}"),
+    )
 }
 
 /// How far a box corner may be off: the allowance for a box the source states exactly.
@@ -391,7 +408,7 @@ pub(crate) fn same_solids(
         replay(cli, timeout, original),
         replay(cli, timeout, history),
     ) {
-        (Some(want), Some(got)) => equal_solids(&want, &got),
+        (Ok(want), Ok(got)) => equal_solids(&want, &got),
         _ => false,
     }
 }

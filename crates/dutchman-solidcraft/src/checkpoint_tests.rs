@@ -747,6 +747,69 @@ fn an_assumed_step_is_compared_with_its_own_state_when_its_change_shows() {
     assert!(none.is_err() && !looked.get());
 }
 
+/// Answers every replay with the same evaluation, or with an error.
+#[derive(Debug)]
+struct Answer(Result<Value, String>);
+
+impl SolidCraftEvaluator for Answer {
+    fn evaluate(&self, _: &[u8], _: Duration, _: &str) -> Result<Value, String> {
+        self.0.clone()
+    }
+    fn run(&self, _: &[u8], _: &[Value], _: Duration, _: &str) -> Result<Vec<Value>, String> {
+        Err("Synthetic commands were not requested".into())
+    }
+}
+
+/// What stopped the replay, or the writing of the design for it, is in the reason.
+#[test]
+fn a_result_that_cannot_be_compared_says_what_failed() {
+    use history::stored_states::Around;
+    const START: &str = "the result could not be prepared for verification: ";
+    let (model, step, history) = stated_fixture();
+    let reason = |answer: Result<Value, String>, history: &history::History| {
+        let writer = SolidCraftWriter::new()
+            .evaluator(std::sync::Arc::new(Answer(answer)))
+            .target_version(Some(SolidCraftVersion::default()));
+        let left = ReadingTime::new(writer.timeout);
+        let states = || {
+            Some(Around {
+                before: None,
+                after: history.stored_states[&0].clone(),
+                previous: None,
+            })
+        };
+        writer
+            .own_state_fit(&model, history, (3, true), &step, states, &left)
+            .unwrap_err()
+    };
+    let refused = json!({"bodies":[],"timeline":[
+        {"name":"Synthetic combine","error":"the Boolean failed (site 7)"}]});
+    assert_eq!(
+        reason(Ok(refused), &history),
+        format!("{START}SolidCraft refused feature \"Synthetic combine\": the Boolean failed")
+    );
+    let unmeasured = json!({"bodies":[{"name":"Body","error":"nonpositive mass or volume"}],
+        "timeline":[]});
+    assert_eq!(
+        reason(Ok(unmeasured), &history),
+        format!("{START}SolidCraft could not measure every body: nonpositive mass or volume")
+    );
+    assert_eq!(
+        reason(Err("Synthetic refusal".to_owned()), &history),
+        format!("{START}SolidCraft could not check it: Synthetic refusal")
+    );
+    // Dutchman refuses to write a number this large, so SolidCraft is never asked.
+    let mut unwritable = history.clone();
+    unwritable.features[2]["depth"] = json!(1e12);
+    assert_eq!(
+        reason(Err("SolidCraft was asked".to_owned()), &unwritable),
+        format!(
+            "{START}Dutchman could not write the design for the check: it holds a number that is \
+             not finite or is too large"
+        )
+    );
+}
+
 fn set_volume(history: &mut history::History, row: usize, volume: Option<f64>) {
     let step = history.stored_states.get_mut(&row).unwrap();
     step.bodies[0].volume = volume.map(|volume| (volume, 0.0));
